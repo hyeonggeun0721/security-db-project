@@ -9,6 +9,8 @@
 
 ## 현재 상태
 
+> **2026-12-22 장애 복구 완료(상세: 히스토리)**
+
 _최종 갱신: 2026-09-08 KST (저장소 정리 — ERD 중복 제거 + README ERD 섹션 + 낡은 스크래치 파일 아카이브)_
 
 ### 프로젝트 위치 / 적용 방식
@@ -172,6 +174,57 @@ _최종 갱신: 2026-09-08 KST (저장소 정리 — ERD 중복 제거 + README 
 ---
 
 ## 히스토리
+
+### 2026-12-22 KST — 장애 보고서: pgvector pg15 라이브러리 소실로 26일간 백업·합성·매칭·알림 중단
+
+스키마/마이그레이션 변경 없음(`sql/V###` 미수정, `ALTER EXTENSION` 미실행). 확장 바이너리 재빌드 + 백업 파일 재배치만 수행.
+
+#### 타임라인 (KST)
+| 시각 | 사건 |
+|---|---|
+| 2026-11-26 03:45 | 마지막 정상 백업 `security_db_20261126_034547.dump` (28,073,075 bytes) |
+| 2026-11-26 15:41~15:53 | 장애 전 마지막 DB 쓰기(security_events·audit_log·event_threat_matches) |
+| 2026-11-26 16:01~16:02 | Homebrew `postgresql@15` 15.19 → 15.20 설치(INSTALL_RECEIPT 16:02:21). alertpoll stdout 마지막 기록 16:01 |
+| 2026-11-27 03:30 | 첫 백업 실패 `could not access file "$libdir/vector"` → 이후 매일 0바이트 덤프 생성 (총 26개) |
+| 2026-11-27 ~ 12-22 | synth/threatlink/alertpoll 매 실행 같은 오류로 exit 1. auditverify·epsssync 는 vector 미사용이라 정상 |
+| 2026-12-22 15:20~15:23 | 정상 백업 대피 → 원인 확인 → pgvector 0.8.0 소스 재빌드 → 잡 6종 수동 실행 exit 0 |
+
+#### 영향
+- **멈춘 기능(2026-11-26 16:02 ~ 2026-12-22 15:22, 약 26일)**: DB 백업(26회 실패), 합성 이벤트 생성(security_events 11-27 이후 0건), 이벤트-위협 매칭(event_threat_matches 0건), 알림 폴러(실행 자체 실패). `vector` 타입을 건드리는 모든 쿼리 실패.
+- **정상이던 것**: 해시체인 검증(audit_log 8,292행 고정 상태로 매일 OK — 쓰기가 없어 행 수가 멈춘 것), EPSS 동기화(`epss_model_date` 2026-12-21까지 매일 갱신).
+- **데이터 손실**: 없음. 실제(비-SIM) 이벤트는 2026-09-07 이후 없음 → 공백기 실데이터 유실 없음. 합성 이벤트만 미생성.
+- **백업 공백**: 2026-11-26 03:45 ~ 2026-12-22 15:22. 이 기간 DB 변경이 사실상 없어 RPO 영향은 미미.
+- **잠재 위험(이번에 차단)**: 보존정책(최신 7개 무조건 보존 + 14일 경과 삭제)상 다음 백업이 성공하는 순간 11월 정상 덤프 14개 전부와 0바이트 실패본 12개(11-27~12-08)가 삭제될 상태였음.
+
+#### 원인
+pgvector 는 Homebrew 포뮬러가 아니라(현재 포뮬러는 pg18/19 전용) **소스 빌드로 `postgresql@15` 15.19 keg 안**(`lib/postgresql/vector.so`, `share/postgresql@15/extension/vector*`)에 설치돼 있었음. 15.20 업그레이드로 keg가 교체되면서 확장 파일이 함께 사라짐. DB 카탈로그에는 `vector 0.8.0` 이 그대로 남아 있어 로드 시점에 실패.
+
+#### 복구 절차
+1. **정상 백업 대피**: `db_backups/pre_incident_20261126/` 로 크기>0 덤프 14개(11-13~11-26) + `roles_*.sql` 14개를 `mv`. `SHA256SUMS.txt` 기록. 보존정책 glob `ls -1t $BACKUP_DIR/security_db_*.dump` 은 하위 폴더를 보지 않음을 확인(매칭 0건).
+   - 작업 지시서는 `2026112*` (11-20~11-26) 만 옮기도록 했으나, 실제 정상 덤프가 11-13부터 14개 남아 있었고 전부 14일 경과라 삭제 대상이어서 **전부** 옮김.
+2. **진단**: pg15 `pkglibdir`/`sharedir/extension` 에 vector 파일 없음, brew pgvector 미설치, DB `extversion=0.8.0`, `SELECT '[1,2,3]'::vector` 실패 확인.
+3. **재빌드**: `git clone --branch v0.8.0 --depth 1 https://github.com/pgvector/pgvector.git /tmp/pgvector-0.8.0` (commit `2627c5ff`).
+   - 첫 `make` 실패: pg15 bottle 의 `pg_config` 가 존재하지 않는 `MacOSX27.sdk` 를 sysroot 로 갖고 있어 `stdio.h` 못 찾음 → `make PG_CONFIG=/opt/homebrew/opt/postgresql@15/bin/pg_config PG_SYSROOT="$(xcrun --show-sdk-path)"` 로 해결 후 `make install`.
+4. **0바이트 실패본 보존**: 5단계 백업이 12개를 지울 수 있어 26개 전부 `db_backups/failed_20261127_20261222/` 로 `mv`(삭제 안 함, 삭제 여부는 사용자 결정).
+5. **잡 재가동**: `launchctl kickstart -k` 로 backup → synth → threatlink → alertpoll → epsssync → auditverify 순차 실행.
+
+#### 검증 결과
+- `SELECT '[1,2,3]'::vector <=> '[1,2,4]'::vector` = 0.00854 ✅
+- HNSW 인덱스 2개(`idx_security_events_embedding_hnsw`, `threat_reports_embedding_idx`) `indisvalid=t` ✅
+- `threat_reports` 유사도 검색 EXPLAIN: 8행뿐이라 기본 플랜은 Seq Scan, `enable_seqscan=off` 시 `Index Scan using threat_reports_embedding_idx` ✅
+- 잡 6종 exit 0 ✅. 새 덤프 `security_db_20261222_152211.dump` 28,206,286 bytes, `pg_restore --list` 402 엔트리, 보존정책 삭제 0 ✅
+- 재가동 후 쓰기 재개: security_events +1(임베딩 완료), event_threat_matches +3, audit_log 8,292 → 8,294, `fn_verify_audit_chain()` 문제 0행 ✅
+- `pre_incident_20261126/` SHA256 28개 전부 일치, 실패본 26개 보존 ✅
+- `migrate.py status`: 적용 37 · 미적용 0 · drift 0 ✅ / `pytest tests/ -v`: 14 passed ✅
+
+#### 남은 정리 대상 (사용자 결정)
+- `db_backups/failed_20261127_20261222/` 0바이트 덤프 26개(11-27~12-22) — 삭제 후보
+- `/tmp/pgvector-0.8.0` 빌드 디렉터리
+
+#### 재발 방지 후보 (다음 단계)
+- **실패 알림 헬스체크**: 백업 실패·잡 연속 exit≠0·audit_log 행 수 정체를 alert_log/알림 채널로 통지 (이번엔 26일간 아무도 몰랐음)
+- **brew pin**: `brew pin postgresql@15` 로 의도치 않은 업그레이드 방지, 업그레이드 시 pgvector 재빌드 절차 문서화(`PG_SYSROOT` 우회 포함)
+- **실패 시 0바이트 파일 처리**: `backup_scheduled.sh` 가 pg_dump 실패 시 `$OUT` 을 남기지 않도록 하고, 보존정책이 0바이트/실패본을 MIN_KEEP 계산에서 제외하도록 수정
 
 ### 2026-09-08 KST — 저장소 정리(포트폴리오 대비): ERD 중복 제거 + README ERD 섹션 + 낡은 파일 아카이브
 
@@ -1063,3 +1116,14 @@ gh repo create security-db-project --private --source=. --remote=origin --push
   등록/해제 `for` 문 리스트에 `threatlink` 추가, numpy/scipy 경고 주석 추가, threatlink 등록
   이력 절 추가로 갱신.
 - `sql/schema_dump.sql`: 위 5번대로 재생성.
+
+### 2026-11-04 21:16 KST — Anaconda 기본 환경 라이브러리 복구 (프로젝트 파일 변경 없음)
+
+- **원인**: 다른 프로젝트(FDS)의 `pip install -r requirements.txt`가 Anaconda 기본 환경(`~/opt/anaconda3`)에서 pandas → 2.3.3, matplotlib → 3.9.4로 올리고 contourpy·importlib-resources·tzdata를 설치함. numpy 1.24.4와 어긋나 pandas 연산에서 `TypeError: Cannot convert numpy.ndarray to numpy.ndarray` 발생
+- **영향 범위**: pandas를 쓰는 건 `scripts/soc_dashboard.py`(Streamlit)뿐. launchd 자동 작업(backup/synth/auditverify/alert/epss)은 pandas 미사용이라 영향 없음, psycopg2 import 정상 확인
+- **복구**: `~/opt/anaconda3/bin/python -m pip install "matplotlib==3.5.1" "pandas==2.0.3"`
+  - matplotlib 3.5.1 = conda-meta에 남아 있던 원래 버전
+  - pandas는 원래 pip 설치라 이전 버전 기록 없음 → numpy 1.24.4·numexpr 2.8.1·bottleneck 1.3.4와 호환되고 `pandas>=1.4`·Streamlit 조건을 만족하는 2.0.3 선택
+- **검증**: 버전 `numpy 1.24.4 / pandas 2.0.3 / matplotlib 3.5.1`, `pd.DataFrame(...).describe()` 정상. `pip check`의 google-auth·spyder·daal4py·conda-verify 경고는 이번 변경과 무관한 기존 충돌이라 유지
+- **재발 방지**: FDS는 전용 가상환경(`~/fds/.venv`)에서만 패키지 설치
+- **미커밋**: 이 기록 추가분은 아직 git commit 전
