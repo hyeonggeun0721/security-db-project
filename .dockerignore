@@ -1,0 +1,18 @@
+# 저장소 루트를 빌드 컨텍스트로 쓰는 이미지(deploy/worker/Dockerfile)용.
+# 허용 목록 방식: 전부 막고 이미지에 필요한 것만 연다 — 비밀번호·인증서·덤프·로그가 컨텍스트에 들어갈 여지를 없앤다.
+*
+!requirements.txt
+!requirements.lock
+!scripts/
+!deploy/worker/
+# 위에서 연 폴더 안에서도 다시 막는 것
+scripts/__pycache__/
+**/*.pyc
+# (명시) 절대 들어가면 안 되는 것 — 허용 목록에 없지만 의도를 남긴다
+secrets/
+.env
+.env.*
+deploy/certs/
+db_backups/
+logs/
+*.dump

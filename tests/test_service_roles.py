@@ -220,3 +220,38 @@ def test_v039_service_role_denied_outside_its_job(su, role, statement):
 ], ids=["ddl", "create-role", "audit-update", "audit-delete", "audit-truncate"])
 def test_v039_service_roles_cannot_ddl_create_role_or_touch_audit_log(su, role, statement):
     assert_denied(su, role, statement)
+
+
+# ---------------------------------------------------------------------------
+# V041 — job_runs 기록 role / 백업 role (1-3)
+# ---------------------------------------------------------------------------
+def test_v041_svc_jobmon_records_and_reads_job_runs_only(su):
+    rows = run_as(su, "svc_jobmon", [
+        "INSERT INTO job_runs (job, started_at, finished_at, exit_code, host, message) "
+        "VALUES ('pytest', now(), now(), 0, 'h', 'm') RETURNING run_id",
+    ])
+    assert rows and rows[0][0] is not None
+    run_as(su, "svc_jobmon", "SELECT job, exit_code FROM job_runs")
+    for st in ("UPDATE job_runs SET exit_code = 0", "DELETE FROM job_runs",
+               "SELECT count(*) FROM security_events", "SELECT fn_purge_job_runs()"):
+        assert_denied(su, "svc_jobmon", st)
+
+
+def test_v041_svc_backup_reads_everything_but_cannot_write(su):
+    cur = su.cursor()
+    cur.execute("SELECT rolsuper, rolbypassrls, pg_has_role('svc_backup', 'pg_read_all_data', 'MEMBER') "
+                "FROM pg_roles WHERE rolname = 'svc_backup'")
+    assert cur.fetchone() == (False, True, True)
+    su.rollback()
+    run_as(su, "svc_backup", ["SELECT count(*) FROM audit_log", "SELECT count(*) FROM security_events",
+                              "SELECT count(*) FROM responses", "SELECT count(*) FROM job_runs"])
+    for st in ("DELETE FROM job_runs", "UPDATE assets SET asset_name = asset_name",
+               "CREATE TABLE public.pytest_backup_probe (x int)", "TRUNCATE audit_log"):
+        assert_denied(su, "svc_backup", st)
+
+
+def test_v041_svc_healthcheck_reads_job_runs_but_cannot_write(su):
+    run_as(su, "svc_healthcheck",
+           "SELECT job, max(finished_at) FROM job_runs WHERE exit_code = 0 GROUP BY job")
+    assert_denied(su, "svc_healthcheck",
+                  "INSERT INTO job_runs (job, started_at, finished_at, exit_code) VALUES ('x', now(), now(), 0)")

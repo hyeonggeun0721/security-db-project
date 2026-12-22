@@ -253,3 +253,59 @@ def test_dry_run_writes_no_state_or_log(tmp_path, monkeypatch):
     monkeypatch.setattr(sys, "argv", ["healthcheck.py", "--dry-run", "--state-file", str(state), "--log-file", str(log)])
     assert hc.main() == 1
     assert not log.exists() and not state.exists()
+
+
+# ---------------------------------------------------------------------------
+# container 모드 jobs 점검 (1-3, job_runs)
+# ---------------------------------------------------------------------------
+def _all_ok(now, age=dt.timedelta(minutes=1)):
+    latest = {j: (now - age, 0, "ok") for j in hc.JOB_PERIODS}
+    return latest, {j: now - age for j in hc.JOB_PERIODS}
+
+
+def test_jobs_ok_when_every_job_recently_succeeded():
+    latest, last_ok = _all_ok(NOW)
+    assert hc.eval_jobs(latest, last_ok, NOW).status == "OK"
+
+
+def test_jobs_fail_when_job_never_ran():
+    latest, last_ok = _all_ok(NOW)
+    del latest["epss"], last_ok["epss"]
+    r = hc.eval_jobs(latest, last_ok, NOW)
+    assert r.status == "FAIL" and "epss: 실행 기록 없음" in r.reason
+
+
+def test_jobs_fail_when_latest_run_failed_even_if_recent_success_exists():
+    latest, last_ok = _all_ok(NOW)
+    latest["alertpoll"] = (NOW, 1, "Traceback\npsycopg2.errors.InsufficientPrivilege: permission denied")
+    r = hc.eval_jobs(latest, last_ok, NOW)
+    assert r.status == "FAIL" and "alertpoll: 최근 실행 실패 exit=1" in r.reason and "permission denied" in r.reason
+
+
+def test_jobs_period_x2_plus_grace_boundary():
+    latest, last_ok = _all_ok(NOW)
+    limit = hc.JOB_PERIODS["threatlink"] * 2 + hc.JOB_GRACE          # 10분 × 2 + 10분 = 30분
+    last_ok["threatlink"] = NOW - limit + dt.timedelta(seconds=1)
+    assert hc.eval_jobs(latest, last_ok, NOW).status == "OK"
+    last_ok["threatlink"] = NOW - limit - dt.timedelta(seconds=1)
+    r = hc.eval_jobs(latest, last_ok, NOW)
+    assert r.status == "FAIL" and r.reason.startswith("threatlink: 마지막 성공")
+
+
+def test_job_periods_match_worker_crontab():
+    """healthcheck 의 주기 표와 deploy/worker/crontab 의 잡 목록이 어긋나지 않게"""
+    crontab = (Path(__file__).resolve().parent.parent / "deploy" / "worker" / "crontab").read_text()
+    jobs = {line.split("run_job.sh")[1].split()[0] for line in crontab.splitlines()
+            if "run_job.sh" in line and not line.lstrip().startswith("#")}
+    assert jobs == set(hc.JOB_PERIODS)
+
+
+def test_healthcheck_job_own_exit_code_does_not_self_perpetuate():
+    """healthcheck 는 점검 FAIL 이면 exit 1 — 그걸 잡 실패로 보면 영원히 FAIL(1-3 발견). 최근에 돌았는지만 본다."""
+    latest, last_ok = _all_ok(NOW)
+    latest["healthcheck"] = (NOW - dt.timedelta(minutes=5), 1, "FAIL  backup=OK jobs=FAIL ...")
+    del last_ok["healthcheck"]
+    assert hc.eval_jobs(latest, last_ok, NOW).status == "OK"
+    latest["healthcheck"] = (NOW - dt.timedelta(hours=2), 1, "...")
+    r = hc.eval_jobs(latest, last_ok, NOW)
+    assert r.status == "FAIL" and r.reason.startswith("healthcheck: 마지막 실행")

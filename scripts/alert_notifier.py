@@ -3,10 +3,13 @@
 alert_notifier.py — 여러 채널로 알림을 시도하는 모듈 (+ CLI).
 
 채널 (있는 것만, 순서대로 시도 — 하나 실패해도 다음 진행):
-  1. macOS 네이티브 알림  (osascript display notification) — 기본, 외부 의존 없음
+  1. macOS 네이티브 알림  (osascript display notification) — 맥에서만, 리눅스(컨테이너)는 자동으로 건너뜀
   2. Slack Incoming Webhook — 환경변수 SLACK_WEBHOOK_URL 있으면
   3. 이메일(SMTP)         — 환경변수 ALERT_SMTP_HOST / ALERT_SMTP_PORT / ALERT_SMTP_USER /
                              ALERT_SMTP_PASS / ALERT_SMTP_FROM / ALERT_SMTP_TO 있으면
+  4. Discord 웹훅 (1-3)   — DISCORD_WEBHOOK_URL 또는 그 값을 담은 파일 경로 DISCORD_WEBHOOK_URL_FILE
+                             (스케줄러 컨테이너는 compose secrets 파일). embed 1개, 전체 2000자 이내로 자름,
+                             타임아웃 10초 + 429/5xx/네트워크 오류 재시도. 웹훅 URL 은 어떤 로그에도 남기지 않는다.
 어떤 채널을 썼든 항상 logs/alerts.log 에 기록한다.
 
 프로그램에서:
@@ -24,6 +27,7 @@ import os
 import smtplib
 import subprocess
 import sys
+import time
 from email.mime.text import MIMEText
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
@@ -110,6 +114,86 @@ def _email(title, message):
         return False
 
 
+# --- Discord ----------------------------------------------------------------
+DISCORD_LIMIT = 2000          # 한 메시지의 표시 텍스트 상한(제목 + 본문 + 꼬리말)
+DISCORD_TIMEOUT = 10
+DISCORD_RETRIES = 3
+DISCORD_BACKOFF = 1.0         # 재시도 간격(초) 기본값. 429 는 응답의 retry_after 를 따른다(최대 10초)
+
+
+def _secret(var):
+    """환경변수 값, 없으면 VAR_FILE 이 가리키는 파일 내용. 둘 다 없으면 ''."""
+    v = os.environ.get(var, "").strip()
+    if v:
+        return v
+    path = os.environ.get(var + "_FILE", "").strip()
+    if path:
+        try:
+            with open(path, encoding="utf-8") as f:
+                return f.read().strip()
+        except OSError:
+            return ""
+    return ""
+
+
+def _discord_payload(title, message, subtitle=None, url=None):
+    """embed 1개. 제목·본문·꼬리말 합이 DISCORD_LIMIT 을 넘지 않게 본문을 자른다. 멘션은 끈다."""
+    title = (title or "")[:256]
+    footer = (subtitle or "")[:200]
+    budget = DISCORD_LIMIT - len(title) - len(footer)
+    desc = message or ""
+    if len(desc) > budget:
+        desc = desc[:max(budget - 1, 0)] + "…"
+    recovered = "복구" in title
+    embed = {"title": title, "description": desc, "color": 0x3BA55D if recovered else 0xD64045}
+    if footer:
+        embed["footer"] = {"text": footer}
+    if url:
+        embed["url"] = url
+    return {"embeds": [embed], "allowed_mentions": {"parse": []}}
+
+
+def _discord(title, message, subtitle=None, url=None):
+    hook = _secret("DISCORD_WEBHOOK_URL")
+    if not hook:
+        return False
+    if not hook.startswith(("https://", "http://")) or "\n" in hook:
+        # 파일에 URL 대신 다른 내용이 들어간 경우 — 내용은 남기지 않고 형식 문제만 기록
+        _log(f"{_now()}  discord 웹훅 값이 URL 형식이 아님 — 전송 안 함 (DISCORD_WEBHOOK_URL[_FILE] 확인)")
+        return False
+    try:
+        import requests
+    except ImportError:
+        return False
+    payload = _discord_payload(title, message, subtitle, url)
+    for attempt in range(1, DISCORD_RETRIES + 1):
+        wait = DISCORD_BACKOFF * attempt
+        try:
+            r = requests.post(hook, json=payload, timeout=DISCORD_TIMEOUT)
+        except requests.RequestException as e:
+            # 예외 문자열엔 URL 이 들어갈 수 있어 종류만 남긴다
+            _log(f"{_now()}  discord 전송 오류 {type(e).__name__} (시도 {attempt}/{DISCORD_RETRIES})")
+        else:
+            if r.status_code // 100 == 2:
+                return True
+            if r.status_code == 429:
+                try:
+                    wait = min(float(r.json().get("retry_after", wait)), 10.0)
+                except ValueError:
+                    pass
+            elif r.status_code < 500:
+                _log(f"{_now()}  discord 거부 HTTP {r.status_code} — 재시도 안 함")
+                return False
+            _log(f"{_now()}  discord HTTP {r.status_code} (시도 {attempt}/{DISCORD_RETRIES})")
+        if attempt < DISCORD_RETRIES:
+            time.sleep(wait)
+    return False
+
+
+def _now():
+    return dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+
 def notify(title, message, subtitle=None, url=None):
     """가능한 모든 채널로 알림. 실제 발송에 성공한 채널 이름 리스트 반환."""
     used = []
@@ -119,6 +203,8 @@ def notify(title, message, subtitle=None, url=None):
         used.append("slack")
     if _email(title, f"{message}" + (f"\n\n{url}" if url else "")):
         used.append("email")
+    if _discord(title, message, subtitle, url):
+        used.append("discord")
 
     ts = dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     _log(f"{ts}  channels={','.join(used) or 'NONE'}  title={title!r}  msg={message!r}")

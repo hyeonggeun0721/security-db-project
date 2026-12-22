@@ -2,7 +2,7 @@
 -- PostgreSQL database dump
 --
 
-\restrict JwFkvybb4tI8qixfcaAFOzXQWuGNHlRRo7k6xX7qtwkdSgotTtiiD8D1fOnrIet
+\restrict UdoJpfoZEcWc5GzpyKKYySZ5C1EC1ToiDcHbs4DbDBJePwmrt8IbDu8th5PGQgI
 
 -- Dumped from database version 15.20 (Homebrew)
 -- Dumped by pg_dump version 15.20 (Homebrew)
@@ -245,6 +245,23 @@ $$;
 --
 
 COMMENT ON FUNCTION public.fn_event_department(p_event_id integer) IS 'event_id -> 자산 부서 (RLS 우회 조회용). SECURITY DEFINER + search_path 고정으로 하이재킹 차단.';
+
+
+--
+-- Name: fn_purge_job_runs(interval); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.fn_purge_job_runs(p_retention interval DEFAULT '90 days'::interval) RETURNS bigint
+    LANGUAGE plpgsql SECURITY DEFINER
+    SET search_path TO 'pg_catalog', 'public', 'pg_temp'
+    AS $$
+DECLARE
+    v_deleted bigint;
+BEGIN
+    DELETE FROM job_runs WHERE finished_at < now() - p_retention;
+    GET DIAGNOSTICS v_deleted = ROW_COUNT;
+    RETURN v_deleted;
+END $$;
 
 
 --
@@ -702,6 +719,50 @@ COMMENT ON TABLE public.event_types IS 'security_events.event_type 마스터. �
 --
 
 COMMENT ON COLUMN public.event_types.is_active IS 'false = 신규 사용 비권장(과거 이벤트 참조는 유지). FK 는 이 값을 보지 않음.';
+
+
+--
+-- Name: job_runs; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.job_runs (
+    run_id bigint NOT NULL,
+    job text NOT NULL,
+    started_at timestamp with time zone NOT NULL,
+    finished_at timestamp with time zone NOT NULL,
+    exit_code integer NOT NULL,
+    host text,
+    message text,
+    CONSTRAINT chk_job_runs_time CHECK ((finished_at >= started_at)),
+    CONSTRAINT job_runs_job_check CHECK ((job ~ '^[a-z][a-z0-9_]{0,40}$'::text)),
+    CONSTRAINT job_runs_message_check CHECK (((message IS NULL) OR (length(message) <= 2000)))
+);
+
+
+--
+-- Name: TABLE job_runs; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.job_runs IS '스케줄러 잡 실행 기록(scripts/run_job.sh 가 svc_jobmon 으로 1행씩). 보존 90일(fn_purge_job_runs). healthcheck container 모드가 읽음';
+
+
+--
+-- Name: job_runs_run_id_seq; Type: SEQUENCE; Schema: public; Owner: -
+--
+
+CREATE SEQUENCE public.job_runs_run_id_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1;
+
+
+--
+-- Name: job_runs_run_id_seq; Type: SEQUENCE OWNED BY; Schema: public; Owner: -
+--
+
+ALTER SEQUENCE public.job_runs_run_id_seq OWNED BY public.job_runs.run_id;
 
 
 --
@@ -1426,6 +1487,13 @@ ALTER TABLE ONLY public.event_threat_matches ALTER COLUMN match_id SET DEFAULT n
 
 
 --
+-- Name: job_runs run_id; Type: DEFAULT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.job_runs ALTER COLUMN run_id SET DEFAULT nextval('public.job_runs_run_id_seq'::regclass);
+
+
+--
 -- Name: responses response_id; Type: DEFAULT; Schema: public; Owner: -
 --
 
@@ -1521,6 +1589,14 @@ ALTER TABLE ONLY public.event_threat_matches
 
 ALTER TABLE ONLY public.event_types
     ADD CONSTRAINT event_types_pkey PRIMARY KEY (event_type_name);
+
+
+--
+-- Name: job_runs job_runs_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.job_runs
+    ADD CONSTRAINT job_runs_pkey PRIMARY KEY (run_id);
 
 
 --
@@ -1674,6 +1750,13 @@ CREATE INDEX idx_etm_event_id ON public.event_threat_matches USING btree (event_
 --
 
 CREATE INDEX idx_etm_similarity ON public.event_threat_matches USING btree (similarity DESC);
+
+
+--
+-- Name: idx_job_runs_job_finished; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_job_runs_job_finished ON public.job_runs USING btree (job, finished_at DESC);
 
 
 --
@@ -2443,6 +2526,14 @@ GRANT ALL ON FUNCTION public.fn_event_department(p_event_id integer) TO security
 GRANT ALL ON FUNCTION public.fn_event_department(p_event_id integer) TO dept_infra;
 GRANT ALL ON FUNCTION public.fn_event_department(p_event_id integer) TO dept_dev;
 GRANT ALL ON FUNCTION public.fn_event_department(p_event_id integer) TO dept_sales;
+
+
+--
+-- Name: FUNCTION fn_purge_job_runs(p_retention interval); Type: ACL; Schema: public; Owner: -
+--
+
+REVOKE ALL ON FUNCTION public.fn_purge_job_runs(p_retention interval) FROM PUBLIC;
+GRANT ALL ON FUNCTION public.fn_purge_job_runs(p_retention interval) TO svc_maintenance;
 
 
 --
@@ -3343,6 +3434,71 @@ GRANT SELECT ON TABLE public.event_types TO svc_event_ingest;
 
 
 --
+-- Name: TABLE job_runs; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT ON TABLE public.job_runs TO security_analyst;
+GRANT ALL ON TABLE public.job_runs TO security_admin;
+GRANT SELECT ON TABLE public.job_runs TO security_manager;
+GRANT SELECT ON TABLE public.job_runs TO svc_jobmon;
+
+
+--
+-- Name: COLUMN job_runs.job; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT INSERT(job) ON TABLE public.job_runs TO svc_jobmon;
+GRANT SELECT(job) ON TABLE public.job_runs TO svc_healthcheck;
+
+
+--
+-- Name: COLUMN job_runs.started_at; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT INSERT(started_at) ON TABLE public.job_runs TO svc_jobmon;
+GRANT SELECT(started_at) ON TABLE public.job_runs TO svc_healthcheck;
+
+
+--
+-- Name: COLUMN job_runs.finished_at; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT INSERT(finished_at) ON TABLE public.job_runs TO svc_jobmon;
+GRANT SELECT(finished_at) ON TABLE public.job_runs TO svc_healthcheck;
+
+
+--
+-- Name: COLUMN job_runs.exit_code; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT INSERT(exit_code) ON TABLE public.job_runs TO svc_jobmon;
+GRANT SELECT(exit_code) ON TABLE public.job_runs TO svc_healthcheck;
+
+
+--
+-- Name: COLUMN job_runs.host; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT INSERT(host) ON TABLE public.job_runs TO svc_jobmon;
+
+
+--
+-- Name: COLUMN job_runs.message; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT INSERT(message) ON TABLE public.job_runs TO svc_jobmon;
+GRANT SELECT(message) ON TABLE public.job_runs TO svc_healthcheck;
+
+
+--
+-- Name: SEQUENCE job_runs_run_id_seq; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT ALL ON SEQUENCE public.job_runs_run_id_seq TO security_admin;
+GRANT USAGE ON SEQUENCE public.job_runs_run_id_seq TO svc_jobmon;
+
+
+--
 -- Name: TABLE vulnerabilities; Type: ACL; Schema: public; Owner: -
 --
 
@@ -4016,5 +4172,5 @@ ALTER DEFAULT PRIVILEGES FOR ROLE summer IN SCHEMA public GRANT SELECT ON TABLES
 -- PostgreSQL database dump complete
 --
 
-\unrestrict JwFkvybb4tI8qixfcaAFOzXQWuGNHlRRo7k6xX7qtwkdSgotTtiiD8D1fOnrIet
+\unrestrict UdoJpfoZEcWc5GzpyKKYySZ5C1EC1ToiDcHbs4DbDBJePwmrt8IbDu8th5PGQgI
 

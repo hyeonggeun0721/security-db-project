@@ -50,6 +50,11 @@ PG_DUMP="/opt/homebrew/opt/postgresql@15/bin/pg_dump"
 PG_DUMPALL="/opt/homebrew/opt/postgresql@15/bin/pg_dumpall"
 [ -x "$PG_DUMPALL" ] || PG_DUMPALL="$(command -v pg_dumpall)"
 
+# --- 파일 크기/수정시각: GNU(Linux, 스케줄러 컨테이너) 문법을 먼저, 안 되면 BSD(macOS) ------
+#   (리눅스의 `stat -f` 는 파일시스템 정보라 순서가 중요하다)
+fsize()  { stat -c%s "$1" 2>/dev/null || stat -f%z "$1" 2>/dev/null || echo 0; }
+fmtime() { stat -c%Y "$1" 2>/dev/null || stat -f%m "$1"; }
+
 # --- 로그 크기 로테이션 (자체 방어) ----------------------------------------
 #   무한 append 를 막는다. $LOG 가 LOG_MAX_BYTES(기본 5MB) 를 넘으면
 #   $LOG.1 ~ $LOG.<LOG_KEEP> 으로 밀어낸다. macOS(stat -f%z)/Linux(stat -c%s) 모두 지원.
@@ -57,7 +62,7 @@ PG_DUMPALL="/opt/homebrew/opt/postgresql@15/bin/pg_dumpall"
 rotate_log() {
     local f="$1" max="${LOG_MAX_BYTES:-5000000}" keep="${LOG_KEEP:-3}" i sz
     [ -f "$f" ] || return 0
-    sz="$(stat -f%z "$f" 2>/dev/null || stat -c%s "$f" 2>/dev/null || echo 0)"
+    sz="$(fsize "$f")"
     [ "$sz" -gt "$max" ] || return 0
     i="$keep"
     while [ "$i" -ge 1 ]; do
@@ -81,7 +86,7 @@ trap 'rm -f "$OUT.partial" "$ROLES_OUT.partial"' EXIT
 log "=== 백업 시작  db=$DB  ->  $(basename "$OUT") ==="
 rc=0
 "$PG_DUMP" -d "$DB" --format=custom --no-owner -f "$OUT.partial" 2>>"$LOG" || rc=$?
-SZ="$(stat -f%z "$OUT.partial" 2>/dev/null || echo 0)"
+SZ="$(fsize "$OUT.partial")"
 if [ "$rc" -eq 0 ] && [ "$SZ" -gt 0 ]; then
     mv "$OUT.partial" "$OUT"
     log "DB 백업 완료  (${SZ} bytes)"
@@ -97,8 +102,9 @@ fi
 # 진행하고, 마지막에 exit 1 로 launchd/헬스체크가 실패를 알 수 있게 한다.
 ROLES_FAILED=0
 rc=0
-"$PG_DUMPALL" --roles-only --no-role-passwords -f "$ROLES_OUT.partial" 2>>"$LOG" || rc=$?
-RSZ="$(stat -f%z "$ROLES_OUT.partial" 2>/dev/null || echo 0)"
+# -l "$DB": 기본 접속 DB(postgres) 대신 같은 DB 로 붙는다 — pgpass 에 security_db 줄만 있는 서비스 role(svc_backup)용
+"$PG_DUMPALL" -l "$DB" --roles-only --no-role-passwords -f "$ROLES_OUT.partial" 2>>"$LOG" || rc=$?
+RSZ="$(fsize "$ROLES_OUT.partial")"
 if [ "$rc" -eq 0 ] && [ "$RSZ" -gt 0 ]; then
     mv "$ROLES_OUT.partial" "$ROLES_OUT"
     log "role 정의 백업 완료  ($(basename "$ROLES_OUT"))"
@@ -122,7 +128,7 @@ prune() {  # $1 = glob 패턴
             kept=$((kept + 1))
             i=$((i + 1))
         else
-            mtime="$(stat -f%m "$f")"
+            mtime="$(fmtime "$f")"
             age_days=$(( (NOW - mtime) / 86400 ))
             if [ "$age_days" -ge "$RETENTION_DAYS" ]; then
                 rm -f "$f"; deleted=$((deleted + 1))

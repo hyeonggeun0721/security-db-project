@@ -39,6 +39,10 @@ bootstrap_role_passwords.py — 운영 role 6종의 비밀번호를 암호학적
   → secrets/pgpass(600) 의 해당 host:port:db:role 줄만 교체(다른 줄 유지). 스크립트는
     PGPASSFILE=secrets/pgpass + 잡별 *_DB_USER 로 접속한다(.env.example). 1-3 스케줄러 컨테이너에 secret 으로 마운트.
 
+  # 비밀번호는 그대로 두고 접속 주소만 다른 pgpass 를 만든다 (DB 접속·변경 없음) — 1-3 스케줄러 컨테이너용
+  python3 scripts/bootstrap_role_passwords.py --derive-pgpass localhost:5434 db:5432 \
+      --pgpass-file secrets/pgpass --derive-out secrets/pgpass_container
+
   기본은 파일로 저장하지 않는다. 출력된 비밀번호를 즉시 비밀번호 관리자(1Password 등)에
   넣어야 하며, 스크립트를 다시 돌리기 전에는 재조회할 수 없다.
   --save-to-file 은 .gitignore 로 걸린 위치(secrets/ 등)만 허용한다.
@@ -72,6 +76,8 @@ SERVICE_ROLES = [
     "svc_auditverify",
     "svc_maintenance",
     "svc_kisa_import",
+    "svc_jobmon",        # V041 잡 실행 기록(job_runs)
+    "svc_backup",        # V041 pg_dump 전용(1-4 pgBackRest 전까지)
 ]
 
 DB_NAME = os.environ.get("PGDATABASE", "security_db")
@@ -92,6 +98,22 @@ def _write_secret_file(path: str, text: str):
         f.write(text)
     os.chmod(tmp, 0o600)
     os.replace(tmp, path)
+
+
+def derive_pgpass(src_path, src_hostport, dst_hostport, out_path):
+    """src 의 host:port 줄을 dst host:port 로 바꿔 out 에 쓴다(비밀번호·role·db 그대로). 반환: 줄 수."""
+    sh, sp = src_hostport.rsplit(":", 1)
+    dh, dp = dst_hostport.rsplit(":", 1)
+    out = ["# libpq pgpass — " + dst_hostport + " 용 (bootstrap_role_passwords.py --derive-pgpass, 커밋 금지)\n"]
+    for line in open(src_path):
+        if line.startswith("#") or not line.strip():
+            continue
+        parts = line.split(":", 2)
+        if len(parts) == 3 and parts[0] == sh and parts[1] == sp:
+            rest = parts[2] if parts[2].endswith("\n") else parts[2] + "\n"
+            out.append(f"{dh}:{dp}:{rest}")
+    _write_secret_file(out_path, "".join(out))
+    return len(out) - 1
 
 
 def update_pgpass(path, host, port, database, generated):
@@ -140,6 +162,9 @@ def main():
                     help="libpq pgpass 형식으로 저장/갱신 (.gitignore 로 걸린 위치만, 600)")
     ap.add_argument("--pgpass-host", default=os.environ.get("PGHOST", "localhost"))
     ap.add_argument("--pgpass-port", default=os.environ.get("PGPORT", "5432"))
+    ap.add_argument("--derive-pgpass", nargs=2, metavar=("SRC_HOST:PORT", "DST_HOST:PORT"),
+                    help="DB 접속 없이 --pgpass-file 의 SRC 줄을 DST 주소로 복사해 --derive-out 에 쓴다(비밀번호 유지)")
+    ap.add_argument("--derive-out", metavar="PATH", default=None)
     ap.add_argument("--database", default=DB_NAME)
     ap.add_argument("--dry-run", action="store_true",
                     help="대상 role 만 출력하고 비밀번호 생성/변경을 하지 않음")
@@ -148,6 +173,15 @@ def main():
     ap.add_argument("--no-print", action="store_true",
                     help="새 비밀번호를 화면에 출력하지 않음 (--save-to-file 필수). 터미널 스크롤백·로그에 남기지 않을 때")
     a = ap.parse_args()
+
+    if a.derive_pgpass:
+        if not (a.pgpass_file and a.derive_out):
+            sys.exit("거부: --derive-pgpass 는 --pgpass-file(원본)과 --derive-out(대상)이 필요하다")
+        if not _git_ignored(a.derive_out):
+            sys.exit(f"거부: '{a.derive_out}' 가 .gitignore 로 걸려 있지 않습니다.")
+        n = derive_pgpass(a.pgpass_file, a.derive_pgpass[0], a.derive_pgpass[1], a.derive_out)
+        print(f"(파생 pgpass: {a.derive_out} — {a.derive_pgpass[0]} → {a.derive_pgpass[1]} {n}줄, chmod 600, DB 변경 없음)")
+        return
 
     if a.roles and a.service_roles:
         sys.exit("거부: --roles 와 --service-roles 는 함께 쓸 수 없다")

@@ -13,7 +13,9 @@ healthcheck.py — security_db 운영 헬스체크 + 실패 알림 (launchd 30�
 ■ 점검 항목 (각각 OK / FAIL / SKIP + 사유)
   backup       최신 security_db_*.dump 가 26h 이내·크기>0, backup.log 마지막 실행이
                '백업 종료'로 끝나고 '실패'가 없음
-  launchd      com.security-db.* 6종 등록 + 마지막 종료코드 0
+  launchd      com.security-db.* 6종 등록 + 마지막 종료코드 0          (HEALTHCHECK_MODE=launchd, 맥 기본)
+  jobs         job_runs(V041)에서 잡마다 마지막 성공이 "주기 × 2 + 10분" 안, 가장 최근 실행이 성공
+                                                                      (HEALTHCHECK_MODE=container, 스케줄러 컨테이너)
   extension    SELECT '[1,2,3]'::vector 성공 (DB 접속 실패도 FAIL) — 0-1 장애를 바로 잡는 점검
   fresh_sim    [SIM] 이벤트 최신 detected_at 2h 이내          (synth unload 면 SKIP)
   fresh_match  event_threat_matches 최신 matched_at 2h 이내    (synth/threatlink unload 면 SKIP)
@@ -65,6 +67,28 @@ DB_USER = os.environ.get("HEALTHCHECK_DB_USER") or None
 
 JOBS = ("backup", "synth", "threatlink", "alertpoll", "epsssync", "auditverify")
 LABEL_PREFIX = "com.security-db."
+
+# launchd(맥, 기본) | container(스케줄러 컨테이너 — launchd 대신 job_runs 로 잡 상태를 본다)
+MODE = os.environ.get("HEALTHCHECK_MODE", "launchd").strip().lower()
+# container 모드의 잡 → 주기(deploy/worker/crontab 과 같게). 마지막 성공이 주기 × 2 + JOB_GRACE 안이어야 OK
+JOB_PERIODS = {
+    "alertpoll": dt.timedelta(minutes=2),
+    "threatlink": dt.timedelta(minutes=10),
+    "synth": dt.timedelta(minutes=25),
+    "healthcheck": dt.timedelta(minutes=30),
+    "refresh_risk": dt.timedelta(hours=1),
+    "archive_audit": dt.timedelta(days=1),
+    "purge_job_runs": dt.timedelta(days=1),
+    "backup": dt.timedelta(days=1),
+    "auditverify": dt.timedelta(days=1),
+    "nvd_sync": dt.timedelta(days=1),
+    "epss": dt.timedelta(days=1),
+    "nvd_watch": dt.timedelta(days=1),
+}
+JOB_GRACE = dt.timedelta(minutes=10)
+# 종료 코드로 성공을 판정하지 않는 잡: healthcheck 자신. 점검이 하나라도 FAIL 이면 exit 1 이라, 이걸 "잡 실패"로
+# 보면 다음 healthcheck 가 영원히 FAIL 에서 못 벗어난다(1-3 에서 발견). 각 점검은 따로 보고되므로 여기선 "최근에 돌았는가"만 본다.
+EXIT_AGNOSTIC_JOBS = {"healthcheck"}
 
 # --- 판정 기준 (근거) ----------------------------------------------------------
 # 백업: 매일 03:30 실행 + 지연 여유 2h
@@ -192,6 +216,53 @@ def check_launchd(jobs):
                 ([f"비정상 종료: {', '.join(bad)}"] if bad else [])
         return CheckResult("launchd", "FAIL", "; ".join(parts))
     return CheckResult("launchd", "OK", f"{len(JOBS)}종 등록, 모두 exit 0")
+
+
+# --- 2'. jobs (container 모드: job_runs) ------------------------------------------
+def eval_jobs(latest, last_ok, now):
+    """
+    latest  : {job: (finished_at, exit_code, message)}  가장 최근 실행
+    last_ok : {job: finished_at}                       마지막 성공
+    → CheckResult('jobs'). 문제: 기록 없음 / 마지막 성공이 주기×2+여유 밖 / 가장 최근 실행 실패
+    """
+    problems = []
+    for job, period in JOB_PERIODS.items():
+        limit = period * 2 + JOB_GRACE
+        if job not in latest:
+            problems.append(f"{job}: 실행 기록 없음")
+            continue
+        fin, rc, msg = latest[job]
+        if job in EXIT_AGNOSTIC_JOBS:
+            if now - fin > limit:
+                problems.append(f"{job}: 마지막 실행 {fmt_td(now - fin)} 전 (기준 {fmt_td(limit)})")
+            continue
+        if rc != 0:
+            tail = (msg or "").strip().splitlines()[-1:] or [""]
+            problems.append(f"{job}: 최근 실행 실패 exit={rc} ({tail[0][:80]})")
+            continue
+        ok = last_ok.get(job)
+        if ok is None or now - ok > limit:
+            problems.append(f"{job}: 마지막 성공 {fmt_td(now - ok) + ' 전' if ok else '없음'} (기준 {fmt_td(limit)})")
+    if problems:
+        return CheckResult("jobs", "FAIL", "; ".join(problems))
+    return CheckResult("jobs", "OK", f"{len(JOB_PERIODS)}개 잡 최근 성공")
+
+
+def check_jobs(conn, conn_err, now):
+    if conn is None:
+        return CheckResult("jobs", "FAIL", f"DB 접속 실패: {conn_err}")
+    cur = conn.cursor()
+    try:
+        cur.execute("SELECT DISTINCT ON (job) job, finished_at, exit_code, message "
+                    "FROM job_runs ORDER BY job, finished_at DESC")
+        latest = {j: (f, rc, m) for j, f, rc, m in cur.fetchall()}
+        cur.execute("SELECT job, max(finished_at) FROM job_runs WHERE exit_code = 0 GROUP BY job")
+        last_ok = dict(cur.fetchall())
+    except Exception as e:
+        return _db_fail("jobs", conn, e)
+    finally:
+        cur.close()
+    return eval_jobs(latest, last_ok, now)
 
 
 # --- 3~5. DB 점검 ---------------------------------------------------------------
@@ -353,8 +424,13 @@ def _health_logger(path=HEALTH_LOG):
 
 def run_checks(backup_dir, database, now):
     awake_for = awake_duration(now)
-    jobs = launchctl_jobs()
-    results = [check_backup(backup_dir, now, awake_for), check_launchd(jobs)]
+    if MODE == "container":
+        # 스케줄러 컨테이너: crontab 의 잡은 늘 등록돼 있다고 보고(unload 개념 없음), 잡 상태는 job_runs 로 본다
+        jobs = {j: "0" for j in (*JOBS, *JOB_PERIODS)}
+        results = [check_backup(backup_dir, now, awake_for)]
+    else:
+        jobs = launchctl_jobs()
+        results = [check_backup(backup_dir, now, awake_for), check_launchd(jobs)]
 
     conn, conn_err = None, None
     try:
@@ -363,6 +439,8 @@ def run_checks(backup_dir, database, now):
     except Exception as e:
         conn_err = str(e).strip().splitlines()[0] if str(e).strip() else type(e).__name__
     # 각 DB 점검은 자체적으로 예외를 잡아 FAIL 로 바꾼다(한 점검 실패가 나머지를 막지 않음)
+    if MODE == "container":
+        results.append(check_jobs(conn, conn_err, now))
     results.append(check_extension(conn, conn_err))
     results.extend(check_freshness(conn, conn_err, jobs, now, awake_for))
     results.append(check_audit_chain(conn, conn_err))

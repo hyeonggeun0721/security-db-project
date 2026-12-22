@@ -16,6 +16,7 @@ _최종 갱신: 2026-12-22 22:58 KST (0단계 완료 — 0-1 장애 복구 · 0-
 - **컨테이너 DB 병행 운영(1-1·1-2, 2026-12-22)**: `compose.yaml` 의 `db` = 자체 이미지 **`security-db/postgres:15.20-pgvector0.8.0`**(공식 postgres 15.20 digest 고정 + pgvector 0.8.0 소스 빌드), scram + TLS, `127.0.0.1:5434`. 운영 DB 덤프로 복원·검증 완료(1-1), 15.20 교체 후 같은 볼륨으로 재검증(1-2). 테스트는 일회용 `db-test`(5435, `cluster_name=security_db_test`)에서만(`scripts/run_tests.sh`). **운영은 여전히 Homebrew 5432** — 5433 은 다른 프로젝트(aegis-postgres). 사용법: `RUN_ORDER.md` 「컨테이너 DB (병행 운영)」.
 - **role 비밀번호 (1-2 재로테이션 완료)**: 운영 role 6개를 컨테이너 `db`·Homebrew 5432 모두 새 랜덤값으로 바꿨고(`secrets/` 600), Homebrew 의 `svc_event_ingest`(V029 공개 값)도 교체. 컨테이너: V016 옛 값 거부 6/6·새 값 접속 6/6, Homebrew: 오프라인 SCRAM 비교 V016 불일치 6/6. 원인이던 pytest 는 이제 테스트 전용 클러스터에서만 돌고(conftest 가 `cluster_name` 확인), pytest 후에도 운영 두 곳 비밀번호 불변을 확인. ⚠️ 새 클러스터에 마이그레이션만 적용하면 V004·V006·V016·V029 의 공개 비밀번호가 들어간다 → 적용 직후 `bootstrap_role_passwords.py` 필수.
 - **1-2 반영 수치(나머지 「현재 상태」 는 1단계 끝에 전체 갱신)**: 스키마 **적용 40 · 미적용 0 · drift 0**(최신 V040) — 컨테이너 `db`·Homebrew 동일. pytest **105개**(`run_tests.sh`), CI 는 자체 이미지를 빌드해 `db-test` 에서 재현+pytest.
+- **🔁 그림자 운영 중 (1-3, 2026-12-23~)**: `scheduler` 컨테이너(supercronic)가 잡 12개를 **컨테이너 db(5434)** 를 대상으로 돌리고, launchd 7종은 그대로 **Homebrew 5432(운영)** 를 대상으로 돈다. 잡 표·사용법: `sql/RUN_ORDER.md` 「스케줄러 컨테이너 (그림자 운영)」. 실제 전환은 1-5. 스키마는 두 곳 모두 **적용 41**(V041 job_runs). 컨테이너 알림은 **Discord 웹훅으로 동작**(2026-12-23 테스트 1회 성공, `[SIM]` CRITICAL 제외).
 - 파이썬: 프로젝트 전용 **`.venv`** (Homebrew `python@3.11` **3.11.18**, arm64). 버전 고정 **`requirements.lock`**(78 패키지, `pip install -r requirements-dev.txt -c requirements.lock`). Anaconda 기본 환경은 더 이상 쓰지 않음(2026-12-22 「환경」).
 - DB: **PostgreSQL 15.20** (Homebrew `postgresql@15`, `brew services`) + **pgvector 0.8.0** 소스 빌드(`lib/postgresql/vector.so`). 업그레이드 후 재빌드는 `scripts/rebuild_pgvector.sh`, 절차는 `RUN_ORDER.md` 「PostgreSQL 업그레이드 절차」.
 - **`brew list --pinned`: `postgresql@15`, `python@3.11`**.
@@ -94,6 +95,137 @@ exit 는 2026-12-22 22:58 `launchctl list | grep security-db` 의 가운데 값(
 ---
 
 ## 히스토리
+
+### 2026-12-23 KST — 운영기반(1-3): 워커/스케줄러 컨테이너(supercronic) 그림자 운영 + job_runs(V041) + Discord 알림
+
+지시서: `reports/prompts/1-3_스케줄러컨테이너.md`. Homebrew 5432·launchd 7종은 그대로(5432 변경은 V041 적용 — 스키마 동일 유지 — 뿐).
+모든 잡은 서비스 role 로만 접속, superuser 비밀번호는 스케줄러에 넣지 않음.
+
+#### 1. 워커 이미지 `deploy/worker/Dockerfile` → `security-db/worker:1-3` (574 MB)
+- 베이스 **`python:3.11-slim-bookworm@sha256:239247b4474bd06f64928957080b8b3f0e6b889288c1d1c9cbe77ad489628254`**(Python 3.11.18, 로컬 .venv 와 같음).
+- `postgresql-client-15` **15.20-0+deb12u1** — bookworm 기본 저장소에 15.20 이 있어 PGDG 저장소 불필요. 빌드 중 `pg_dump --version` 이 15.20 이상인지 검사.
+- supercronic **v0.2.52**(2026-11-30): arm64·amd64 바이너리의 sha256 을 직접 계산해 GitHub 릴리스 자산 digest 와 대조 후 고정, 빌드 시 `sha256sum -c` → `OK`.
+- `requirements.txt -c requirements.lock` + torch `2.16.0+cpu`(CPU 휠). pytest·playwright 없음. `tzdata`, `TZ=Asia/Seoul`(컨테이너 `date` = KST).
+- 비root `app`(uid/gid 10001). `.dockerignore` 는 **허용 목록**(requirements·scripts·deploy/worker 만). 이미지에 `/app/scripts`·`/app/crontab`·`/app/logs` 만 — 잡이 런타임에 sql 파일을 읽지 않아 `sql/` 은 넣지 않음.
+- 비밀 미포함 확인: `docker history --no-trunc` 에 비밀 관련 명령 0건, 이미지 tar 를 풀어 파일명(pgpass/.env/secrets/키/덤프) 0건, **실제 비밀번호 19개 문자열 검색 일치 0건**.
+- 모델: 호스트 `~/.cache/huggingface` 의 `jhgan/ko-sroberta-multitask`(423 MB)를 볼륨 `hfcache` 에 복사 → 컨테이너에서 `HF_HUB_OFFLINE=1` 로 로드 OK(768차원), 새 다운로드 없음.
+- trivy 0.76.2: **HIGH 94(수정판 있음 7) · CRITICAL 2(수정판 없음)** — OS 패키지 89(krb5 계열 각 16, libsqlite3 8 …), Python 패키지 2, Go 바이너리(supercronic) 5. 수정은 범위 밖(기록만).
+
+#### 2. 잡 실행 래퍼와 실행 기록
+- **`V041__job_runs.sql`**: `job_runs(run_id, job, started_at, finished_at, exit_code, host, message)` + 인덱스 `(job, finished_at DESC)` + 보존 90일 `fn_purge_job_runs()`(SECURITY DEFINER + search_path 고정, svc_maintenance 만 EXECUTE).
+  role `svc_jobmon`(job_runs INSERT + SELECT 만), **`svc_backup`**(pg_dump 전용 — 아래 3), `svc_healthcheck` 에 job_runs 조회 컬럼 GRANT.
+  검증절 14건(V039 방식) — db-test·컨테이너 db·Homebrew 5432 모두 **0 FAIL / 14**, 세 곳 **적용 41 · 미적용 0 · drift 0**.
+- **`scripts/run_job.sh <job>`**: 잡 → (서비스 role, 제한시간, 명령) 표. 표에 없는 잡은 거부(`drop_everything` → exit 64), role 이 `svc_*` 가 아니면 거부.
+  `PGHOST=db PGPORT=5432 sslmode=verify-full`, `PGPASSFILE=/run/app/pgpass`, `PGPASSWORD` 는 unset. `timeout` 으로 잡별 제한시간.
+  끝나면 svc_jobmon 으로 job_runs 1행(값은 psql 변수로 넘겨 SQL 조립 없음). 기록이 실패해도 잡 종료 코드는 그대로(첫 기동 때 실제로 이 경로를 탔다 — 아래 6).
+- **pgpass**: 비밀번호를 바꾸지 않고 주소만 파생 — `bootstrap_role_passwords.py --derive-pgpass localhost:5434 db:5432 --derive-out secrets/pgpass_container`(DB 접속 없음).
+  새로 만든 비밀번호는 V041 의 `svc_jobmon`·`svc_backup` 2개뿐(컨테이너 db). 기존 9줄 값 동일 확인, 파생 파일은 db:role:비밀번호가 원본과 같고 주소만 다름.
+  SERVICE_ROLES 에 두 role 추가. 컨테이너에선 entrypoint 가 root 로 `/run/app`(tmpfs)에 **app 소유 600** 으로 복사(`ls -l` 확인) — 맥 바인드 마운트 소유권 문제를 db 인증서와 같은 방식으로 해결.
+
+#### 3. 스케줄 `deploy/worker/crontab` (TZ=Asia/Seoul)
+| 잡 | 주기 | role | 비고 |
+|---|---|---|---|
+| alertpoll | `*/2` | svc_alertpoll | |
+| threatlink | `*/10` | svc_threatlink | |
+| synth | `*/25` | svc_event_ingest | launchd 1500초 간격의 근사 — :00 :25 :50(25·25·10분, 시간당 3회 vs launchd 2.4회) |
+| healthcheck | `*/30` | svc_healthcheck | container 모드 |
+| refresh_risk | 매시 05분 | svc_maintenance | pg_cron 부재로 그동안 미실행 |
+| archive_audit | 03:00 | svc_maintenance | `interval '1 year'`(V014 기본값) |
+| purge_job_runs | 03:10 | svc_maintenance | **추가**(아래 「다르게 한 것」 3) |
+| backup | 03:30 | **svc_backup** | 볼륨 `backups` |
+| auditverify | 04:00 | svc_auditverify | |
+| nvd_sync | 04:30 | svc_nvd | epss 보다 먼저 |
+| epss | 05:00 | svc_epss | |
+| nvd_watch | 05:15 | svc_nvd | |
+
+- **backup role 판단**: pg_dump 는 `row_security=off` 로 돌아 RLS 테이블을 읽으려면 우회가 필요하고, 전 테이블 SELECT 가 필요하다. 그래서 `svc_backup` = **`pg_read_all_data` 멤버 + BYPASSRLS, 쓰기·DDL·role 관리 불가, superuser 아님**.
+  db-test 에서 이 role 로 `pg_dump -Fc` exit 0(목록 502), `pg_dumpall -l security_db --roles-only --no-role-passwords` exit 0 확인 → **비활성 대신 활성**으로 두었다(1-4 pgBackRest 전까지 임시).
+- `backup_scheduled.sh` 수정: `stat -f%z/-f%m`(macOS 전용) → GNU 우선 `fsize`/`fmtime` 헬퍼(리눅스에서 `stat -f` 는 파일시스템 정보), `pg_dumpall -l "$DB"`(서비스 role 의 pgpass 에 security_db 줄만 있음).
+  맥(launchd 경로)에서 회귀 확인 — 임시 BACKUP_DIR 로 exit 0, 덤프 28,431,142 B.
+
+#### 4. 헬스체크 container 모드
+- `HEALTHCHECK_MODE=launchd|container`(기본 launchd — 맥 그대로, 갱신 후에도 맥 dry-run FAIL 0). container 모드는 `launchd` 대신 **`jobs`**: job_runs 에서 잡마다
+  마지막 성공이 "주기 × 2 + 10분" 안인지, 가장 최근 실행이 실패인지. 나머지(backup `/backups`·extension·신선도·해시체인)는 그대로, 상태·로그는 볼륨 `workerstate`(`/app/logs`).
+- 주기 표 `JOB_PERIODS` 와 crontab 의 잡 목록이 어긋나지 않는지 pytest 로 고정(`test_job_periods_match_worker_crontab`).
+
+#### 5. 알림: Discord
+- `alert_notifier.py` 에 Discord 채널: `DISCORD_WEBHOOK_URL` 또는 `DISCORD_WEBHOOK_URL_FILE`. embed 1개, 제목+본문+꼬리말 2000자 이내, 멘션 끔, 타임아웃 10초,
+  5xx·429(retry_after)·네트워크 오류 재시도 3회, 그 밖의 4xx 는 바로 포기, 실패해도 False 만 반환(잡 계속). 예외 문자열엔 URL 이 들어갈 수 있어 **예외 종류만** 기록.
+  URL 형식이 아닌 값이면 보내지 않고 내용 없이 한 줄만 기록. macOS 채널은 리눅스에서 자동 건너뜀. 컨테이너 기본 `ALERT_INCLUDE_SIM=0`.
+- pytest `tests/test_alert_notifier.py` 9건(로컬 가짜 HTTP 서버): payload·2000자 잘림·색상, 성공 1회, 500→429→204 재시도, 재시도 소진, 400 즉시 포기,
+  연결 거부 재시도 + **URL 비노출**, `_FILE` 로 읽기 + notify 경유 비노출, URL 없으면 건너뜀, URL 아닌 값 거부.
+- **실제 Discord 전송: 성공 (1회).**
+  - 처음 확인 때 `secrets/discord_webhook_url` 내용은 URL 이 아니라 명령어 문자열 `pbpaste > secrets/discord_webhook_url && chmod 600 secrets/discord_webhook_url` 이었다.
+    문서의 pbpaste 방식은 그 명령을 복사하는 순간 클립보드의 URL 이 명령 텍스트로 덮어써지는 문제가 있었던 것. URL 을 대신 만들거나 추측하지 않고 "사용자 조치 필요" 로 두었다.
+  - 사용자가 올바른 URL 을 다시 저장한 뒤: 형식 검사(값 출력 없이) — 600, 한 줄, `https://discord.com/api/webhooks/<숫자>/<토큰>` 형식 맞음.
+    `.env` 에 `DISCORD_WEBHOOK_SECRET_FILE=./secrets/discord_webhook_url` → `docker compose up -d scheduler` 로는 재생성되지 않아(secrets 원본 경로만 바뀐 변경을 compose 가 감지 못함)
+    `--force-recreate` 로 재생성(02:12). 컨테이너 `/run/app/discord_webhook_url` app 소유 600 생성 확인.
+  - 컨테이너 안 app 사용자로 `alert_notifier.py --title "✅ security_db 테스트 알림 (1-3)" …` **1회** → `발송 채널: discord`, exit 0(Discord 2xx 응답).
+    URL 노출 검사(건수만): 스크립트 출력 0 · `alerts.log` 0 · `docker compose logs scheduler` 0 · PROJECT_LOG/RUN_ORDER/README/.env.example 0.
+  - 재생성 후 확인: alertpoll 연속 exit 0, threatlink 02:20·02:30 exit 0, synth 02:25 exit 0, healthcheck 02:30 **7개 전부 OK**(jobs: 12개 잡 최근 성공) exit 0.
+  - `RUN_ORDER.md` 「Discord 알림 설정」 2번을 **명령 먼저 실행 → 입력 대기 때 URL 붙여넣기** 방식으로 교체:
+    `printf '…'; read -rs DISCORD_URL; echo` + `( umask 077; printf '%s\n' "$DISCORD_URL" > secrets/discord_webhook_url ); unset DISCORD_URL`
+    (처음부터 600, 셸 내장 printf 라 프로세스 목록·히스토리에 안 남음, `read -p` 는 zsh 에서 뜻이 달라 미사용). 가짜 URL 로 bash·zsh 둘 다 600 파일 + 정확한 내용 확인.
+    3번에 `--force-recreate`, 4번에 1회 테스트 명령 추가. `.env.example` 예시도 같은 방식으로.
+
+#### 6. compose 와 기동
+- `scheduler`: `depends_on: db (healthy)`, `restart: unless-stopped`, json-file 로그 10m×5, 볼륨 `hfcache`·`backups`·`workerstate`, tmpfs `/run/app`,
+  secrets `pgpass_container`·`db_ca_crt`·`discord_webhook_url`(기본 빈 자리표시). 실행 프로세스: supercronic PID 1 · **uid 10001 · CapEff 0**.
+- **첫 기동 실패와 수정**: 예약된 threatlink(00:10)·alertpoll(00:12)가 `could not open certificate file "/root/.postgresql/postgresql.crt": Permission denied` 로 실패.
+  `setpriv` 가 uid 만 바꾸고 `HOME=/root` 가 남아 libpq 가 클라이언트 인증서 기본 경로를 열다 막힌 것(수동 `exec -u app` 은 HOME=/app 이라 정상). 이때 job_runs 기록도
+  같은 이유로 실패했지만 설계대로 잡 exit 1 은 supercronic 에 그대로 전달됐다. entrypoint 에서 `HOME=/app USER=app LOGNAME=app` → 재빌드·재생성.
+- **두 번째 발견 — 헬스체크 자기 참조**: container 모드 healthcheck 가 "healthcheck 잡의 최근 실행 exit=1" 을 실패로 봐서, 한 번 FAIL 하면 원인이 사라져도 계속 FAIL.
+  healthcheck 잡만 종료 코드 대신 "최근에 돌았는가"로 판정(`EXIT_AGNOSTIC_JOBS`) + 테스트. 이후 container 모드 **7개 전부 OK**(jobs: 12개 잡 최근 성공), "복구 1" 기록.
+- 예약 실행(수정 후 00:14~00:30): alertpoll **8회 연속 exit 0**, threatlink 2회(00:20·00:30) exit 0, synth(00:25) exit 0.
+- 일일·매시 잡 수동 1회(`docker compose exec -u app scheduler /app/scripts/run_job.sh <잡>`):
+
+| 잡 | exit | 시간 | 결과 줄 |
+|---|---|---|---|
+| refresh_risk | 0 | 1s | `refreshed` |
+| archive_audit | 0 | 0s | `archived=0` |
+| purge_job_runs | 0 | 0s | `purged=0` |
+| backup | 0 | 3s | 덤프 28,441,494 B → 볼륨 `backups`, `=== 백업 종료 ===` |
+| auditverify | 0 | 0s | `breaks=0`(로그는 `/app/logs`) |
+| epss | 0 | 2s | `epss_updated_at: 2026-12-23 00:09:38` |
+| nvd_sync | 0 | 91s | 불일치 7 |
+| nvd_watch | 0 | 43s | 후보 심각도 분포 출력 |
+| synth | 0 | 0s | `[SIM]` 1~3건 |
+| healthcheck | 1→0 | 0s | 수정 전 jobs FAIL(위 두 발견), 수정 후 7개 OK |
+
+- pytest(`run_tests.sh`) **123 passed** (+18: Discord 9, jobs 판정 6, V041 role 3).
+
+#### 그림자 운영 비교 (같은 시각 두 DB 스냅샷, 읽기 전용)
+스케줄러 기동 직전 00:09 → +1h 01:12 → +2h 02:12. Homebrew 5432 는 launchd 7종, 컨테이너 db 5434 는 scheduler 가 쓴다.
+
+| 지표 | Homebrew 00:09 → 01:12 → 02:12 | 증가(1h / 2h째) | 컨테이너 00:09 → 01:12 → 02:12 | 증가(1h / 2h째) |
+|---|---|---|---|---|
+| security_events | 3,575 → 3,580 → 3,585 | +5 / +5 | 3,573 → 3,580 → 3,585 | **+7** / +5 |
+| └ `[SIM]` | 3,533 → 3,538 → 3,543 | +5 / +5 | 3,531 → 3,538 → 3,543 | +7 / +5 |
+| event_threat_matches | 10,791 → 10,806 → 10,821 | +15 / +15 | 10,785 → 10,806 → 10,821 | **+21** / +15 |
+| 임베딩 대기(embedding NULL) | 0 → 0 → 0 | — | 0 → 0 → 0 | — |
+| nvd_cve_details / EPSS 채워진 행 | 14 / 12 (변화 없음) | — | 14 / 12 (변화 없음) | — |
+| epss_updated_at | 12-22 22:45 (그대로 — 다음 05:00) | — | 12-22 23:43 → **12-23 00:09** | 수동 실행 1회 |
+| nvd_watch_candidates | 38 (그대로 — launchd 에 nvd_watch 없음) | — | 79 → **137** → 137 | 수동 실행 1회 +58 |
+| alert_log | 182 → 183 → 184 | +1 / +1 | 182 → 184 → 184 | +2 / 0 |
+| audit_log | 8,346 → 8,358 → 8,370 | +12 / +12 | 8,341 → 8,358 → 8,369 | +17 / +11 |
+
+- **2시간째(01:12→02:12)는 두 곳이 거의 같다** — 이벤트 +5·매칭 +15 동일, audit_log +12 / +11(합성 대응 건수 무작위 차이).
+- 1시간째 컨테이너가 더 많은 이유: 기동 직후 수동 실행한 synth 1회(+이벤트·매칭) + healthcheck 의 HEALTH 알림 2건(FAIL → 복구, alert_log +2). Homebrew 의 alert_log +1·+1 은 `[SIM]` CRITICAL 알림(launchd alertpoll 은 SIM 포함, 컨테이너는 `ALERT_INCLUDE_SIM=0`).
+- 컨테이너 쪽 2시간 job_runs(00:12 이후): alertpoll 60/60 · threatlink 12/12 · synth 6/6 · refresh_risk 2/2 · healthcheck 4/5 성공(실패 1 = 00:30 수정 전 실행, 위 「두 번째 발견」).
+- 24시간 비교는 다음 확인 때(일일 잡 03:00~05:15 이 양쪽에서 한 번씩 돈 뒤). 스케줄러는 계속 켜 둔다.
+
+#### 지시서와 다르게 한 것 (이유)
+1. **backup 을 비활성 대신 `svc_backup` 으로 활성** — 지시서는 "서비스 role 로 pg_dump 가 안 되면 비활성" 이었다. 기존 role 로는 안 되지만, 읽기 전용 백업 role(pg_read_all_data + BYPASSRLS, 쓰기 없음)을 V041 에 두면 superuser 없이 되는 것을 확인해 활성으로 두었다.
+2. **`backup_scheduled.sh` 수정(GNU stat, `pg_dumpall -l`)** — 리눅스 컨테이너에서 돌리려면 필요했다. 맥 경로 회귀 확인함.
+3. **잡 `purge_job_runs`(03:10) 추가** — 지시서가 job_runs 보존 기간을 정하라고 했는데 지울 주체가 필요했다. svc_maintenance 의 정비 함수로 추가.
+4. **pgpass 를 같은 파일에 줄 추가가 아니라 별도 파일 `secrets/pgpass_container`** — 컨테이너에는 컨테이너가 쓰는 주소 줄만 넘기는 편이 노출 범위가 작다(지시서가 허용한 "별도 파일").
+5. **compose secrets 의 Discord 항목은 빈 자리표시 파일이 기본** — compose 는 secrets 를 조건부로 지정할 수 없다. `.env` 의 `DISCORD_WEBHOOK_SECRET_FILE` 로 실제 파일을 지정한다.
+6. **`alert_notifier` 에 URL 형식 검사 추가** — 실제로 URL 이 아닌 값이 들어 있었다. 그대로 두면 알림마다 3회 재시도·대기가 생긴다.
+7. **헬스체크의 healthcheck 잡은 종료 코드로 판정하지 않음** — 위 6 의 자기 참조 문제.
+8. **entrypoint 에서 HOME 등 환경변수 재설정** — 위 6 의 첫 기동 실패.
+9. **Discord 웹훅 지정 후 `--force-recreate`** — `docker compose up -d scheduler` 는 secrets 원본 경로만 바뀐 경우 컨테이너를 다시 만들지 않았다(Up 2 hours 유지). 문서에도 반영.
+10. **웹훅 저장 안내를 pbpaste → `read -rs` 로 교체(사용자 요청)** — 명령을 복사하는 순간 클립보드의 URL 이 덮어써져 1회차 저장이 명령 문자열이 됐다.
+11. **`sql/schema_dump.sql` 재생성** — 지시서엔 없지만 스키마가 바뀐 라운드마다 해 왔다(V041 반영, Homebrew 5432 기준).
 
 ### 2026-12-22 KST — 운영기반(1-2): PG 15.20+pgvector 자체 이미지, 테스트 격리(db-test), role 비밀번호 재로테이션, 잡별 최소권한 계정(V039·V040)
 

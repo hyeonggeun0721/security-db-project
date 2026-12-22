@@ -2,7 +2,8 @@
 #
 # 1-1: 서비스 `db` — 기존 Homebrew DB(5432)와 **병행**으로 뜨는 컨테이너 DB. 처음부터 scram-sha-256 + TLS.
 # 1-2: `db` 이미지를 자체 빌드(postgres 15.20 + pgvector 0.8.0)로 교체, 테스트 전용 `db-test`(profile test) 추가.
-#      이후 단계에서 워커/스케줄러·백업·대시보드 서비스를 추가한다.
+# 1-3: 워커/스케줄러 `scheduler`(supercronic) — **그림자 운영**: 모든 잡이 컨테이너 db 를 대상으로 돈다.
+#      Homebrew DB + launchd 7종은 그대로(실제 전환은 1-5). 이후 단계에서 백업(pgBackRest)·대시보드를 추가한다.
 #
 # 준비:  bash scripts/gen_dev_certs.sh      # deploy/certs/ (개발용 자체 서명, 커밋 금지)
 #        cp .env.example .env 후 POSTGRES_PASSWORD 등 채우기   # .env 커밋 금지
@@ -82,5 +83,62 @@ services:
       - ./deploy/postgres/pg_hba.conf:/etc/postgresql/pg_hba.conf:ro
       - ./deploy/certs:/certs-src:ro
 
+  # 워커/스케줄러 — 잡마다 서비스 role(V039·V041)로만 접속, superuser 비밀번호 없음
+  scheduler:
+    build:
+      context: .
+      dockerfile: deploy/worker/Dockerfile
+    image: security-db/worker:1-3
+    container_name: security-db-scheduler
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      TZ: Asia/Seoul
+      PGHOST: db
+      PGPORT: "5432"
+      PGDATABASE: security_db
+      PGSSLROOTCERT: /run/app/ca.crt
+      PGPASSFILE: /run/app/pgpass
+      HEALTHCHECK_MODE: container
+      BACKUP_DIR: /backups
+      # [SIM] CRITICAL 시연 이벤트 알림은 Discord 에 보내지 않는다(헬스체크·감사체인 알림은 항상 보냄)
+      ALERT_INCLUDE_SIM: "0"
+      DISCORD_WEBHOOK_URL_FILE: /run/app/discord_webhook_url
+    # 런타임에만 넘기는 비밀(이미지·볼륨에 남지 않음). entrypoint 가 /run/app(tmpfs)에 app 소유 600 으로 복사
+    secrets:
+      - source: pgpass_container
+        target: pgpass
+      - source: db_ca_crt
+        target: ca_crt
+      - source: discord_webhook_url
+        target: discord_webhook_url
+    tmpfs:
+      - /run/app:mode=0700
+    volumes:
+      - hfcache:/hfcache          # 임베딩 모델 캐시(HF_HUB_OFFLINE=1). 처음 한 번 호스트 캐시에서 채움
+      - backups:/backups          # backup 잡의 pg_dump 결과 (1-4 pgBackRest 전까지)
+      - workerstate:/app/logs     # 헬스체크 상태·로그, alerts.log, audit_verify.log
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+
+secrets:
+  # 서비스 role 비밀번호 — localhost:5434 의 secrets/pgpass 에서 주소만 db:5432 로 파생(값 동일)
+  pgpass_container:
+    file: ./secrets/pgpass_container
+  db_ca_crt:
+    file: ./deploy/certs/ca.crt
+  # Discord 웹훅(선택): 사용자가 secrets/discord_webhook_url(600) 을 만들고 .env 에
+  # DISCORD_WEBHOOK_SECRET_FILE=./secrets/discord_webhook_url 을 넣는다. 없으면 빈 자리표시 파일 → 채널 건너뜀
+  discord_webhook_url:
+    file: ${DISCORD_WEBHOOK_SECRET_FILE:-./deploy/worker/no_discord_webhook}
+
 volumes:
   pgdata:
+  hfcache:
+  backups:
+  workerstate:

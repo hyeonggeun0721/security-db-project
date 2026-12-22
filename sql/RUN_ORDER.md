@@ -644,6 +644,79 @@ docker compose restart db                       # 시작 명령이 deploy/certs 
 - 키는 호스트에 600 으로 두고, 컨테이너가 시작할 때 root 단계에서 `postgres:postgres 600` 으로 복사한다
   (맥 바인드 마운트는 uid 999 소유권을 그대로 보여주지 않고, PostgreSQL 은 키 파일 소유자·권한을 검사한다).
 
+## 스케줄러 컨테이너 (그림자 운영) — 1-3, 2026-12-23
+
+> ⚠️ **그림자 운영 중**: 같은 잡이 두 곳에서 돈다 — launchd 7종 → Homebrew 5432(운영), `scheduler` 컨테이너 → 컨테이너 `db`(5434).
+> 두 DB 는 서로 독립이라 행 수가 조금씩 달라진다(합성 이벤트 무작위 등). 실제 전환(최종 덤프 → launchd 종료)은 1-5 에서 한 번에.
+> **외부 API 를 두 곳에서 하루 두 번씩 부른다** — NVD(nvd_sync 04:30 + nvd_watch 05:15, 키 없으면 요청당 6초)·FIRST EPSS(05:00).
+> 호출량이 작아(CVE 12개) 제한에 걸리진 않지만, 전환 전까지만 이 상태로 둔다.
+
+구성: `deploy/worker/Dockerfile`(python:3.11-slim-bookworm digest 고정, `requirements.txt -c requirements.lock`, torch CPU 휠,
+`postgresql-client-15` 15.20, supercronic v0.2.52 sha256 검증, 비root `app`(uid 10001)) · `deploy/worker/crontab` ·
+`deploy/worker/entrypoint.sh`(root 로 secrets 를 `/run/app`(tmpfs)에 app 소유 600 으로 복사 → `HOME=/app` 으로 app 권한으로 내려감) ·
+`scripts/run_job.sh`(잡 → 서비스 role·명령·제한시간, 결과를 `job_runs`(V041)에 기록) · `.dockerignore`(허용 목록: scripts·requirements·deploy/worker 만).
+런타임 비밀은 compose `secrets:` 로만: `secrets/pgpass_container`(주소만 `db:5432` 인 pgpass), `deploy/certs/ca.crt`, Discord 웹훅(선택).
+
+| 잡 | 주기 (TZ=Asia/Seoul) | DB role | 비고 |
+|---|---|---|---|
+| alertpoll | 2분 | svc_alertpoll | 컨테이너는 `ALERT_INCLUDE_SIM=0` — `[SIM]` CRITICAL 은 알림 안 함 |
+| threatlink | 10분 | svc_threatlink | 모델은 `hfcache` 볼륨(`HF_HUB_OFFLINE=1`) |
+| synth | `*/25` (:00 :25 :50) | svc_event_ingest | launchd 1500초 간격의 근사 — 25·25·10분, 시간당 3회(launchd 2.4회) |
+| healthcheck | 30분 | svc_healthcheck | `HEALTHCHECK_MODE=container` — launchd 대신 `jobs` 점검(job_runs) |
+| refresh_risk | 매시 05분 | svc_maintenance | `fn_refresh_risk_score()` — pg_cron 이 없어 그동안 미실행 |
+| archive_audit | 03:00 | svc_maintenance | `fn_archive_audit_log(interval '1 year')` — V014 기본값 |
+| purge_job_runs | 03:10 | svc_maintenance | `fn_purge_job_runs()` — job_runs 90일 보존(V041) |
+| backup | 03:30 | svc_backup | `pg_dump` → 볼륨 `backups`. `pg_read_all_data` + BYPASSRLS, 쓰기 없음(V041). 1-4 pgBackRest 전까지 임시 |
+| auditverify | 04:00 | svc_auditverify | 손상 시 알림은 svc_alertpoll 로 |
+| nvd_sync | 04:30 | svc_nvd | epss 보다 먼저(PENDING 정리 순서) — 지금까지 수동이던 것 |
+| epss | 05:00 | svc_epss | |
+| nvd_watch | 05:15 | svc_nvd | 지금까지 수동이던 것 |
+
+### 기동 / 확인
+```
+python scripts/bootstrap_role_passwords.py --derive-pgpass localhost:5434 db:5432 \
+    --pgpass-file secrets/pgpass --derive-out secrets/pgpass_container        # 비밀번호 변경 없이 주소만 파생
+docker compose build scheduler && docker compose up -d scheduler
+docker compose logs -f scheduler                       # 잡 출력은 [잡이름] 접두사, 종료 줄 "[잡] 종료 exit=N"
+docker compose exec -u app scheduler /app/scripts/run_job.sh epss     # 잡 1개 수동 실행 (반드시 -u app)
+# 최근 실행 기록
+PGHOST=localhost PGPORT=5434 PGSSLMODE=verify-full PGSSLROOTCERT=deploy/certs/ca.crt PGPASSFILE=secrets/pgpass PGUSER=svc_jobmon \
+  psql -d security_db -c "SELECT job, exit_code, finished_at FROM job_runs ORDER BY finished_at DESC LIMIT 20"
+```
+- 첫 기동 때 한 번, 호스트의 모델 캐시를 `hfcache` 볼륨에 복사한다(1GB 재다운로드 방지):
+```
+M=models--jhgan--ko-sroberta-multitask
+docker compose run --rm --no-deps --entrypoint sh -v "$HOME/.cache/huggingface/hub/$M:/src:ro" scheduler \
+  -c "mkdir -p /hfcache/hub && cp -a /src /hfcache/hub/$M && chown -R app:app /hfcache"
+```
+- `run_job.sh` 는 표에 없는 잡 이름을 거부(exit 64)하고, 잡 결과 기록(svc_jobmon)이 실패해도 잡의 종료 코드를 그대로 돌려준다.
+- 헬스체크(container 모드)의 `jobs` 점검: 잡마다 마지막 성공이 "주기 × 2 + 10분" 안이고 가장 최근 실행이 성공이어야 OK.
+  일일 잡은 새로 기동한 직후 기록이 없으면 FAIL — 수동으로 1회씩 돌려 두거나 다음 날까지 기다린다.
+
+### 잡 하나만 멈추기
+`deploy/worker/crontab` 에서 그 줄 앞에 `#` → `docker compose up -d --build scheduler`(crontab 은 이미지에 들어간다).
+급할 땐 컨테이너째 `docker compose stop scheduler`(다른 잡도 멈춤). healthcheck 의 `JOB_PERIODS` 에서도 그 잡을 빼야 `jobs` 점검이 FAIL 하지 않는다
+(`tests/test_healthcheck.py::test_job_periods_match_worker_crontab` 가 둘의 불일치를 잡는다).
+
+### Discord 알림 설정 (사용자가 할 일)
+1. Discord 에서 알림 받을 채널 → **채널 편집 → 연동 → 웹후크 → 새 웹후크** → 이름 지정 → **웹후크 URL 복사**
+2. 저장소 루트의 터미널에서 **아래 명령을 먼저 실행**하고, 입력 대기 상태가 되면 그때 URL 을 붙여 넣고 Enter (화면에 표시되지 않는다):
+   ```
+   printf '웹훅 URL 붙여넣기 후 Enter: '; read -rs DISCORD_URL; echo
+   ( umask 077; printf '%s\n' "$DISCORD_URL" > secrets/discord_webhook_url ); unset DISCORD_URL
+   ```
+   - 명령을 먼저 실행하는 이유: `pbpaste > …` 방식은 그 명령을 복사하는 순간 클립보드의 URL 이 명령 텍스트로 덮어써져,
+     URL 대신 명령 문자열이 파일에 저장된다(1-3 에서 실제로 발생).
+   - `umask 077` 로 처음부터 600 으로 만들고, 셸 내장 `printf` 로 써서 URL 이 프로세스 목록·셸 히스토리에 남지 않는다.
+     bash·zsh(맥 기본) 둘 다 동작한다(`read -p` 는 zsh 에서 뜻이 달라 쓰지 않음).
+   - 파일 내용은 `https://discord.com/api/webhooks/…` 한 줄이어야 한다. URL 이 아닌 값이면 `alert_notifier.py` 가 보내지 않고 "URL 형식이 아님" 만 기록한다.
+3. `.env` 에 `DISCORD_WEBHOOK_SECRET_FILE=./secrets/discord_webhook_url` → `docker compose up -d --force-recreate scheduler`
+   (secrets 원본 경로만 바뀐 경우 compose 가 변경을 감지하지 못해 `--force-recreate` 가 필요하다 — 1-3 에서 확인)
+4. 1회 테스트(값은 출력되지 않는다):
+   `docker compose exec -u app scheduler python /app/scripts/alert_notifier.py --title "테스트" --message "연결 확인"` → `발송 채널: discord`
+- 웹훅 URL 은 비밀번호와 같다(아는 사람은 누구나 채널에 글을 쓸 수 있음). 커밋·로그 금지 — `alert_notifier.py` 는 URL 을 어떤 로그에도 남기지 않고,
+  URL 형식이 아닌 값이면 보내지 않는다. 메시지는 embed 1개·2000자 이내, 실패 시 재시도 3회(429 는 retry_after) 후 포기 — 잡은 계속 돈다.
+
 ## 운영 검증 (2026-09-07 수행)
 
 - **복구 드릴**: `db_backups/` 최신 덤프를 `security_db_restore_test` 로 `pg_restore` →

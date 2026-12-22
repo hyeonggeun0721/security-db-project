@@ -1,0 +1,77 @@
+#!/bin/bash
+# =====================================================================
+# run_job.sh <job> — 스케줄러 컨테이너(deploy/worker)에서 잡 1개 실행 + job_runs 기록 (1-3)
+#
+#   - 잡 이름으로 실행 명령과 DB role(서비스 role, V039·V041)을 고른다. 표에 없는 이름은 거부(exit 64).
+#   - 접속: PGHOST=db PGPORT=5432 sslmode=verify-full, 비밀번호는 PGPASSFILE(secrets → /run/app/pgpass).
+#     superuser 는 쓰지 않는다. PGPASSWORD 는 지운다.
+#   - 끝나면 svc_jobmon 으로 job_runs 에 1행(job, 시작·종료, exit_code, host, 출력 마지막 부분).
+#     기록이 실패해도 잡 자체의 종료 코드를 그대로 돌려준다.
+#   - 출력은 줄마다 [job] 접두사를 붙여 stdout 으로(docker logs).
+#
+# 사용 (컨테이너 안):  /app/scripts/run_job.sh alertpoll
+#        (호스트에서):  docker compose exec scheduler /app/scripts/run_job.sh epss
+# 잡 표·주기: deploy/worker/crontab, sql/RUN_ORDER.md 「스케줄러 컨테이너(그림자 운영)」
+# =====================================================================
+set -uo pipefail
+
+JOB="${1:-}"
+APP="${APP_DIR:-/app}"
+PY="${PYTHON:-python}"
+S="$APP/scripts"
+
+# 잡 → (role, 제한시간 초, 명령)
+case "$JOB" in
+    alertpoll)      ROLE=svc_alertpoll;    LIMIT=300;  CMD=("$PY" "$S/alert_poller.py") ;;
+    threatlink)     ROLE=svc_threatlink;   LIMIT=900;  CMD=("$PY" "$S/event_threat_linker.py") ;;
+    synth)          ROLE=svc_event_ingest; LIMIT=300;  CMD=("$PY" "$S/generate_synthetic_events.py") ;;
+    healthcheck)    ROLE=svc_healthcheck;  LIMIT=300;  CMD=("$PY" "$S/healthcheck.py" --backup-dir "${BACKUP_DIR:-/backups}") ;;
+    backup)         ROLE=svc_backup;       LIMIT=3600; CMD=(/bin/bash "$S/backup_scheduled.sh") ;;
+    auditverify)    ROLE=svc_auditverify;  LIMIT=1800; CMD=(/bin/bash "$S/verify_audit_chain.sh") ;;
+    nvd_sync)       ROLE=svc_nvd;          LIMIT=3600; CMD=("$PY" "$S/nvd_sync.py") ;;
+    epss)           ROLE=svc_epss;         LIMIT=900;  CMD=("$PY" "$S/epss_sync.py") ;;
+    nvd_watch)      ROLE=svc_nvd;          LIMIT=3600; CMD=("$PY" "$S/nvd_watch.py") ;;
+    refresh_risk)   ROLE=svc_maintenance;  LIMIT=900;  CMD=(psql -X -q -v ON_ERROR_STOP=1 -Atc "SELECT 'refreshed', fn_refresh_risk_score()") ;;
+    # 보존 1년 = fn_archive_audit_log 의 기본값(V014 코드·주석, PERFORMANCE_NOTES.md)
+    archive_audit)  ROLE=svc_maintenance;  LIMIT=900;  CMD=(psql -X -q -v ON_ERROR_STOP=1 -Atc "SELECT 'archived=' || fn_archive_audit_log(interval '1 year')") ;;
+    purge_job_runs) ROLE=svc_maintenance;  LIMIT=300;  CMD=(psql -X -q -v ON_ERROR_STOP=1 -Atc "SELECT 'purged=' || fn_purge_job_runs()") ;;
+    *)
+        echo "run_job.sh: 알 수 없는 잡 '$JOB' — deploy/worker/crontab 의 잡 이름만 허용" >&2
+        exit 64 ;;
+esac
+case "$ROLE" in svc_*) ;; *) echo "run_job.sh: 서비스 role 이 아님($ROLE) — 거부" >&2; exit 64 ;; esac
+
+# --- 접속 설정 (서비스 role 전용) -----------------------------------------
+unset PGPASSWORD
+export PGHOST="${PGHOST:-db}" PGPORT="${PGPORT:-5432}" PGDATABASE="${PGDATABASE:-security_db}"
+export PGSSLMODE=verify-full PGSSLROOTCERT="${PGSSLROOTCERT:-/run/app/ca.crt}" PGPASSFILE="${PGPASSFILE:-/run/app/pgpass}"
+export PGUSER="$ROLE" PGCONNECT_TIMEOUT=10
+export SYNTH_DB_USER="$ROLE" THREATLINK_DB_USER="$ROLE" EPSS_DB_USER="$ROLE" NVD_DB_USER="$ROLE" \
+       HEALTHCHECK_DB_USER="$ROLE" AUDITVERIFY_DB_USER="$ROLE" KISA_IMPORT_DB_USER="$ROLE" \
+       ALERTPOLL_DB_USER=svc_alertpoll                    # auditverify 가 손상 시 부르는 alert_poller 는 svc_alertpoll
+export BACKUP_DIR="${BACKUP_DIR:-/backups}"
+
+# --- 실행 ---------------------------------------------------------------
+OUT="$(mktemp)"
+trap 'rm -f "$OUT"' EXIT
+START="$(date -Iseconds)"
+echo "[$JOB] 시작 role=$ROLE host=$PGHOST:$PGPORT"
+timeout --kill-after=30 "$LIMIT" "${CMD[@]}" > "$OUT" 2>&1
+RC=$?
+sed "s/^/[$JOB] /" "$OUT"
+END="$(date -Iseconds)"
+[ "$RC" -eq 124 ] && echo "[$JOB] 제한시간 ${LIMIT}s 초과로 중단"
+echo "[$JOB] 종료 exit=$RC"
+
+# --- 기록 (svc_jobmon) — 실패해도 잡 결과는 바꾸지 않는다 ---------------------
+MSG="$(tail -n 20 "$OUT" | tail -c 1500)"
+if ! PGUSER=svc_jobmon psql -X -q -v ON_ERROR_STOP=1 \
+        -v job="$JOB" -v st="$START" -v ft="$END" -v rc="$RC" -v host="$(hostname)" -v msg="$MSG" <<'SQL' >/dev/null 2>"$OUT.rec"
+INSERT INTO job_runs (job, started_at, finished_at, exit_code, host, message)
+VALUES (:'job', :'st'::timestamptz, :'ft'::timestamptz, :'rc'::int, :'host', :'msg');
+SQL
+then
+    echo "[$JOB] ⚠ job_runs 기록 실패: $(head -c 300 "$OUT.rec")" >&2
+fi
+rm -f "$OUT.rec"
+exit "$RC"
