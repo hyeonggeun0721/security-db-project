@@ -33,7 +33,8 @@ healthcheck.py — security_db 운영 헬스체크 + 실패 알림 (launchd 30�
 사용:
   python3 scripts/healthcheck.py                 # 점검 + 알림 + 상태파일/로그 기록
   python3 scripts/healthcheck.py --dry-run       # 알림·상태파일·로그 기록 없이 결과만 출력
-  python3 scripts/healthcheck.py --backup-dir /tmp/x --state-file /tmp/s.json   # 테스트용 경로
+  python3 scripts/healthcheck.py --backup-dir /tmp/x --state-file /tmp/s.json --log-file /tmp/h.log   # 테스트용 경로
+  (테스트는 반드시 --state-file / --log-file 을 임시 경로로 — 운영 상태·로그를 오염시키지 않게)
 종료코드: FAIL 이 없으면 0, 하나라도 있으면 1.
 환경변수: PGDATABASE (기본 security_db)
 """
@@ -334,14 +335,15 @@ def record_alert_log(conn, name, action, reason, channels, now):
         cur.close()
 
 
-def _health_logger():
-    lg = logging.getLogger("healthcheck")
+def _health_logger(path=HEALTH_LOG):
+    path = Path(path)
+    lg = logging.getLogger(f"healthcheck:{path}")
     lg.setLevel(logging.INFO)
     lg.propagate = False
     if not lg.handlers:
-        HEALTH_LOG.parent.mkdir(exist_ok=True)
+        path.parent.mkdir(parents=True, exist_ok=True)
         # alert_notifier 와 같은 방식: 5MB 씩 5개까지 회전
-        h = RotatingFileHandler(HEALTH_LOG, maxBytes=5_000_000, backupCount=5, encoding="utf-8")
+        h = RotatingFileHandler(path, maxBytes=5_000_000, backupCount=5, encoding="utf-8")
         h.setFormatter(logging.Formatter("%(message)s"))
         lg.addHandler(h)
     return lg
@@ -370,6 +372,7 @@ def main():
     ap.add_argument("--dry-run", action="store_true", help="알림·상태파일·로그 기록 없이 결과만 출력")
     ap.add_argument("--state-file", default=str(DEFAULT_STATE_FILE))
     ap.add_argument("--backup-dir", default=str(DEFAULT_BACKUP_DIR))
+    ap.add_argument("--log-file", default=str(HEALTH_LOG), help="한 줄 요약 로그 경로 (테스트는 임시 경로로)")
     ap.add_argument("--database", default=DB_NAME)
     a = ap.parse_args()
 
@@ -427,7 +430,7 @@ def main():
                 f"| 알림 FAIL {len(new_fail)} 복구 {len(recovered)}{db_note}")
         if fails:
             line += "  | " + "; ".join(f"{r.name}: {r.reason}" for r in fails)
-        _health_logger().info(line)
+        _health_logger(a.log_file).info(line)
         print(line)
         return 1 if fails else 0
     finally:

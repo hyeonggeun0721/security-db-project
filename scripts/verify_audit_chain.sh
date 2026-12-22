@@ -74,7 +74,7 @@ else
     } >> "$LOG"
 
     # 실시간 알림 (dedup 은 alert_poller 가 alert_log 로 처리)
-    PYBIN="/Users/summer/opt/anaconda3/bin/python3"
+    PYBIN="$PROJECT_DIR/.venv/bin/python"          # 프로젝트 전용 .venv (2026-12-22 anaconda 에서 교체)
     [ -x "$PYBIN" ] || PYBIN="$(command -v python3)"
     PGDATABASE="$DB" "$PYBIN" "$PROJECT_DIR/scripts/alert_poller.py" --source audit --database "$DB" \
         >> "$LOG" 2>&1 || echo "$TS  [WARN] alert_poller 호출 실패" >> "$LOG"

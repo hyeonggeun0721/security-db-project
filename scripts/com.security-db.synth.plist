@@ -5,11 +5,10 @@
     <key>Label</key>
     <string>com.security-db.synth</string>
 
-    <!-- psycopg2 가 설치된 인터프리터 사용 (/usr/bin/python3 에는 없음).
-         `which python3` 결과에 맞춰 경로 조정. -->
+    <!-- 프로젝트 전용 .venv (python 3.11, requirements.lock 고정). 2026-12-22 anaconda 에서 교체 -->
     <key>ProgramArguments</key>
     <array>
-        <string>/Users/summer/opt/anaconda3/bin/python3</string>
+        <string>/Users/summer/security_db_project/.venv/bin/python</string>
         <string>/Users/summer/security_db_project/scripts/generate_synthetic_events.py</string>
     </array>
 
@@ -25,7 +24,7 @@
         <key>PGDATABASE</key>
         <string>security_db</string>
         <key>PATH</key>
-        <string>/Users/summer/opt/anaconda3/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+        <string>/Users/summer/security_db_project/.venv/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
     </dict>
 
     <!-- launchd 로그는 TCC 비보호 경로 (~/Desktop 은 백그라운드 에이전트 접근 제한) -->

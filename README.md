@@ -47,8 +47,12 @@ V001 의 핵심 6개 테이블과 관계다: `assets`(자산) · `vulnerabilitie
 ## 사전 요구사항
 
 - **PostgreSQL 15+** 와 **pgvector** 확장 (`CREATE EXTENSION vector;` 가능해야 함).
-  로컬 개발은 Homebrew `postgresql@15` + `pgvector` 로 검증됨.
-- **Python 3.10+** (임베딩 스크립트는 `sentence-transformers` + PyTorch 를 쓰므로 메모리 여유 권장).
+  로컬 개발은 Homebrew `postgresql@15`(pin) + pgvector **소스 빌드**로 검증됨. Homebrew `pgvector`
+  포뮬러는 다른 PostgreSQL 메이저 버전을 끌어오므로 쓰지 않는다 — 설치·업그레이드 후에는
+  `bash scripts/rebuild_pgvector.sh` (절차: [`sql/RUN_ORDER.md`](sql/RUN_ORDER.md) 「PostgreSQL 업그레이드 절차」).
+- **Python 3.11** — 프로젝트 전용 가상환경 `.venv` 에서만 쓴다(로컬은 Homebrew `python@3.11`, pin).
+  정확한 버전은 `requirements.lock`(로컬 `pip freeze`)으로 고정하고 CI 도 같은 lock 으로 설치한다.
+  임베딩 스크립트는 `sentence-transformers` + PyTorch 를 쓰므로 메모리 여유 권장.
 - `psql` 이 `PATH` 에 있어야 한다 (`scripts/migrate.py` 가 psql 래퍼다).
 
 ---
@@ -60,9 +64,10 @@ V001 의 핵심 6개 테이블과 관계다: `assets`(자산) · `vulnerabilitie
 createdb security_db
 psql -d security_db -c "CREATE EXTENSION IF NOT EXISTS vector;"
 
-# 2) 파이썬 의존성
-pip install -r requirements.txt          # 운영 파이프라인용
-# pip install -r requirements-dev.txt    # (선택) 스크린샷 자동화 등 개발 보조
+# 2) 파이썬 가상환경 + 의존성 (lock 으로 버전 고정). 이후 명령은 전부 venv 활성화 상태 기준
+python3.11 -m venv .venv                 # Homebrew: "$(brew --prefix python@3.11)/bin/python3.11" -m venv .venv
+source .venv/bin/activate
+pip install -r requirements-dev.txt -c requirements.lock   # 운영 의존성 + pytest/playwright
 
 # 3) 스키마 적용 — V001 부터 최신까지 한 흐름으로
 python3 scripts/migrate.py up
@@ -84,7 +89,8 @@ streamlit run scripts/soc_dashboard.py
 
 ## 주요 스크립트 / 자동화
 
-`scripts/` 의 파이썬·쉘 스크립트 중 상시 도는 것은 launchd(macOS) job 6종이다. Linux 로 옮길
+`scripts/` 의 파이썬·쉘 스크립트 중 상시 도는 것은 launchd(macOS) job 7종이다. 파이썬 job 은
+전부 `/Users/summer/security_db_project/.venv/bin/python` 으로 실행한다(plist 에 절대경로). Linux 로 옮길
 때의 systemd/cron 대응은 [`sql/SYSTEMD_DEPLOYMENT_GUIDE.md`](sql/SYSTEMD_DEPLOYMENT_GUIDE.md) 참고.
 
 | launchd job | 주기 | 스크립트 | 하는 일 |
@@ -95,6 +101,7 @@ streamlit run scripts/soc_dashboard.py
 | `com.security-db.auditverify` | 매일 04:00 | `verify_audit_chain.sh` | `fn_verify_audit_chain()` — 해시체인 깨지면 ALERT + 알림 |
 | `com.security-db.epsssync` | 매일 05:00 | `epss_sync.py` | FIRST.org EPSS 악용확률 재동기화 |
 | `com.security-db.alertpoll` | 2분마다 | `alert_poller.py` | 최근 CRITICAL 이벤트 / 감사체인 손상 폴링 → `alert_notifier` 발송 |
+| `com.security-db.healthcheck` | 30분마다 + 로그인 시 | `healthcheck.py` | 위 6종 잡·최신 백업·`vector` 동작·파이프라인 신선도·해시체인 점검 → 실패 시 하루 1번, 복구 시 1번 알림 |
 
 그 외 수동 실행 스크립트: `nvd_sync.py`(NVD CVE 적재), `kisa_scanner.py` + `import_kisa_results.py`
 (KISA U-01~U-72 설정 점검), `generate_embeddings.py`(threat_reports 임베딩),
@@ -109,7 +116,7 @@ streamlit run scripts/soc_dashboard.py
 V033 제약 / V036 SIM 정리 / V037 비밀번호 로테이션 기록)를 자동 pass/fail 로 옮긴 것.
 
 ```bash
-pip install -r requirements-dev.txt
+source .venv/bin/activate                # 퀵스타트 2) 의 venv
 pytest tests/ -v
 ```
 

@@ -175,6 +175,89 @@ _최종 갱신: 2026-09-08 KST (저장소 정리 — ERD 중복 제거 + README 
 
 ## 히스토리
 
+### 2026-12-22 KST — 환경: 프로젝트 전용 .venv(python 3.11) + requirements.lock + launchd 경로 교체 + CI 검증절 잡음 제거
+
+지시서: `reports/prompts/0-3_가상환경.md`. 자동 실행 잡이 Anaconda 기본 환경(3.9, x86_64/Rosetta)에서 돌아 11월에
+다른 프로젝트 설치로 대시보드가 깨졌던 문제를 없애고, 로컬·CI 버전을 맞춘다. 스키마 변경 없음. Anaconda 기본 환경에는
+설치·삭제 없음(읽기만: 버전 조회, 임베딩 비교 1회).
+
+#### 1. python@3.11 + .venv
+- `HOMEBREW_NO_INSTALL_UPGRADE=1 brew install python@3.11` → **3.11.18 (arm64)** 신규 설치. 이미 설치된 의존 포뮬러(openssl 등)는 올리지 않도록 환경변수를 붙였다. `postgresql@15` 15.20 그대로.
+- `brew pin python@3.11` → `brew list --pinned` = `postgresql@15`, `python@3.11` ✅
+- `$(brew --prefix python@3.11)/bin/python3.11 -m venv .venv` → pip 26.3.1 → `pip install -r requirements-dev.txt` exit 0, 78 패키지, `pip check` 문제 없음. `.gitignore` 에 `.venv/` 이미 있음.
+- 임베딩 모델: `HF_HUB_OFFLINE=1` 로 `jhgan/ko-sroberta-multitask` 로드 성공(768차원), `~/.cache/huggingface` 크기 변화 0 KB → **기존 캐시 재사용, 새 다운로드 없음**.
+
+| 패키지 | 전 (anaconda base) | 후 (.venv) |
+|---|---|---|
+| Python | 3.9.20 (x86_64) | 3.11.18 (arm64) |
+| psycopg2-binary | 2.9.12 | 2.9.13 |
+| streamlit | 1.50.0 | 1.69.0 |
+| pandas | 2.0.3 | 3.1.2 |
+| torch | 2.2.2 | 2.16.0 |
+| sentence-transformers | 5.1.2 | 6.3.0 |
+| pytest | 7.1.1 | 9.2.0 |
+| (참고) numpy / transformers | 1.24.4 / 4.57.6 | 2.4.6 / 5.27.1 |
+
+#### 2. 버전 고정
+- `requirements.lock` = `.venv/bin/pip freeze` 78줄 + 헤더(생성일·Python 3.11.18·macOS arm64·`pip install -r requirements.txt -c requirements.lock` 사용법). `requirements*.txt` 의 하한선 방식은 그대로.
+- CI: `pip install -r requirements-dev.txt -c requirements.lock`. torch 만 먼저 `--index-url https://download.pytorch.org/whl/cpu` 로 설치(lock 의 `torch==` 값을 읽어 씀) — PyPI 기본 torch 는 리눅스에서 CUDA 휠 수 GB 를 끌어온다. `2.16.0+cpu` 는 `torch==2.16.0` 을 만족.
+- **리눅스 설치 불가로 CI 에서 제외한 패키지: 없음** (pyobjc 류 macOS 전용 패키지가 lock 에 없음). 별도 "개발 의존성 설치" 단계는 위 단계로 합침.
+
+#### 3. 새 환경 검증 (잡 교체 전)
+- `.venv/bin/python scripts/migrate.py status` → `적용됨 38 · 미적용 0 · drift 0` ✅
+- `.venv/bin/python -m pytest tests/ -v` → `31 passed` ✅
+- 스크립트 1회씩 (전부 exit 0, 출력에 Traceback/Error 0줄):
+  - `healthcheck.py --dry-run` → 7개 OK
+  - `generate_synthetic_events.py --dry-run` → 미리보기 후 "(dry-run) 실제 INSERT 는 수행하지 않았습니다."
+  - `event_threat_linker.py --dry-run` → "신규 임베딩 1건 · THREAT_REPORT 매칭 0건 · PAST_EVENT 매칭 0건 (dry-run, 실제 DB 반영 없음)"
+  - `alert_poller.py --dry-run` → events 0건 / audit 깨진행 0
+  - `epss_sync.py` (dry-run 옵션 없음) → **실행해도 안전하다고 판단**: 매일 05:00 잡과 같은 동작이고, 대상이 CVE 12개라 FIRST API 요청 1회, 같은 값을 덮어쓰는 idempotent UPSERT. 결과 "epss 채워진 행 12, PENDING 0".
+- 대시보드: `.venv/bin/streamlit run scripts/soc_dashboard.py --server.port 8502 --server.headless true` + 이번 세션 한정 임시 비밀번호/bcrypt 해시(파일 권한 600, 확인 후 삭제) → `_shoot_dashboard.py` 결과 `OK login`, 전체 + 섹션 **9개 전부 OK**(a·b·f·c·d·e·h·g·i), `stException=0 stError=0`, exit 0. Streamlit 서버 로그 31줄에 warning/error 없음. 스크린샷 2장(a, i)을 직접 열어 렌더 확인 후 서버 종료.
+- 임베딩 일치 (event 1 = 실제 이벤트, event 4138 = [SIM]):
+
+| event | cos(3.9, 3.11) | cos(3.11, DB 저장 벡터) | cos(3.9, DB 저장 벡터) |
+|---|---|---|---|
+| 1 | 1.000000 | 1.000000 | 1.000000 |
+| 4138 | 1.000000 | 1.000000 | 1.000000 |
+
+  → 기준 0.999 이상, **기존 벡터 그대로 사용**. (anaconda 쪽은 x86_64 TensorFlow import 가 AVX 오류로 멈춰, `event_threat_linker.py` 와 같은 `USE_TF=0 USE_TORCH=1` 을 비교 스크립트에 넣고 실행)
+
+#### 4. 잡 교체
+- `grep -rn anaconda scripts/` → plist 5개(synth·threatlink·alertpoll·epsssync·healthcheck)의 `ProgramArguments`·`PATH` + `verify_audit_chain.sh` 의 `PYBIN`. backup·auditverify plist 는 `/bin/bash` 라 python 경로 없음. 교체 후 남은 `anaconda` 는 교체 이력 주석 6줄뿐.
+- 교체 전 `~/Library/LaunchAgents` 복사본 7개가 저장소 사본과 전부 동일함을 확인.
+- 하나씩 unload → 복사 → load → `kickstart -k` → `launchctl list`:
+
+| 잡 | 결과 | 멈춘 시간(대략) |
+|---|---|---|
+| alertpoll | exit 0, `.venv/bin/python` | 2초 |
+| synth | exit 0 | 2초 |
+| threatlink | exit 0 (모델 로딩 포함) | 6초 |
+| epsssync | exit 0 | 3초 |
+| healthcheck | exit 0 (load 시 RunAtLoad + kickstart 2회 실행) | 12초 |
+| backup / auditverify | plist 변경 없음, kickstart exit 0 | — |
+
+- 교체 후 `healthcheck.py --dry-run` → **7개 전부 OK** ✅. threatlink `.err.log` 의 새 줄은 모델 로딩 진행 표시뿐(예전 anaconda scipy `UserWarning` 은 더 안 생김).
+
+#### 5. 0-2 후속 정리
+- **헬스체크 로그 분리**: `healthcheck.py --log-file`(기본 `logs/healthcheck.log`) 추가. `tests/test_healthcheck.py` 에 autouse 픽스처를 넣어 모듈의 운영 경로 상수(`HEALTH_LOG`, `DEFAULT_STATE_FILE`)를 tmp_path 로 교체. 0-2 의 수동 시나리오(2회 FAIL→알림 1번, OK 전환→복구 1번)와 dry-run 무기록을 `main()` 수준 pytest 2개로 자동화(임시 `--state-file`/`--log-file`, notify 는 가짜로 호출 수만 셈). 결과 `19 passed`, 운영 로그 마지막 줄 변화 없음 확인.
+- 운영 로그의 테스트 4줄(2~5번째 줄, 15:45:44~15:45:45) 앞에 `[TEST] ` 를 붙임. 줄 수 13 → 13 (삭제 없음).
+- **CI 잡음 정리**: `migrate.py up --skip-verify`. `sql/RUN_ORDER.md` 에 「CI 에서 빠지는 검증」 표 추가 — 검증절이 있는 19개 파일 중 pytest 가 대신하지 않는 항목을 마이그레이션별로 정리하고, 각 항목에 수동 확인 방법과 주의(V010 은 라이브 실행 금지, V014 시드는 audit_log 에 2행을 남김, V035 "[3]" 은 지금은 거짓이 정상 등)를 적음. V028 수동 쿼리는 라이브에서 0 확인.
+- push 후 CI 로그 `password authentication failed` 줄 수: 아래 「CI 결과」(별도 커밋).
+
+#### 6. 문서
+- README: 사전 요구사항을 Python 3.11 + `.venv` + `requirements.lock`, pgvector 소스 빌드(`rebuild_pgvector.sh`)로 수정. 퀵스타트 2) = `python3.11 -m venv .venv` → `source .venv/bin/activate` → `pip install -r requirements-dev.txt -c requirements.lock`. launchd 표에 healthcheck 행 추가(6종 → 7종), 테스트 실행 절도 venv 기준으로.
+- RUN_ORDER: 「적용 방법」 첫머리에 "`python3 scripts/...` 예시는 venv 활성화 상태 기준" 한 줄. launchd 등록/해제 루프에 healthcheck 추가, 「주의」의 anaconda 인터프리터 설명을 `.venv` 로 교체.
+- 스크린샷: 3번 확인 과정에서 `screenshots/soc_*.png` 7장이 현재 데이터로 갱신되고 f·h·i 3장이 새로 생겨 함께 커밋함(포트폴리오용 이미지 — 이전 이미지가 필요하면 `git checkout HEAD~1 -- screenshots/`).
+
+#### 지시서와 다르게 한 것 (이유)
+1. **`brew install` 에 `HOMEBREW_NO_INSTALL_UPGRADE=1` 을 붙임** — `brew install` 은 기본적으로 이미 깔린 의존 포뮬러도 올린다. postgresql@15 가 링크한 openssl 등이 바뀌는 것을 피하려고.
+2. **CI `setup-python` 은 `3.11`(마이너)까지만 고정** — 패치 `3.11.18` 까지 적으면 러너 이미지에 그 버전이 없을 때 CI 가 실패한다. 패키지 버전은 lock 으로 맞추므로 패치 차이는 영향이 작다.
+3. **`_shoot_dashboard.py` 수정** — V037 로그인 게이트 이전에 만든 스크립트라 로그인을 못 했고 섹션도 6개(f·h·i 빠짐)만 찍었다. "로그인 후 전 섹션 확인" 을 하려면 필요했다: 비밀번호를 `SOC_DASHBOARD_SHOOT_PW` 환경변수로만 받아 로그인, 9개 섹션, `stException`/에러 박스 검사 후 실패 시 exit 1.
+4. **README 퀵스타트에 `python3 -m venv` 대신 `python3.11 -m venv`** — 이 Mac 에서 `python3` 는 PATH 상 anaconda 3.9 로 잡힐 수 있다. 3.9 로 venv 를 만들면 lock(3.11 기준)과 어긋난다.
+5. **CI 의 "개발 의존성(pytest) 설치" 단계 삭제** — 지시대로 `-r requirements-dev.txt -c requirements.lock` 으로 바꾸면 dev 파일이 운영 의존성을 포함하므로 두 번째 설치 단계가 할 일이 없다.
+6. **시나리오 테스트를 pytest 로 옮김** — 0-2 의 헬스체크 시나리오는 손으로 친 셸 명령이라 "임시 로그 경로를 쓰게 바꿀" 파일이 없었다. 다시 돌려도 운영 로그·실제 알림을 건드리지 않게 `main()` 수준 테스트로 만들었다.
+7. **`logs/alerts.log` 의 0-2 테스트 알림 2줄은 손대지 않음** — 지시서가 healthcheck.log 만 지정했다.
+
 ### 2026-12-22 KST — 재발방지(V038): 헬스체크+실패알림, 백업 실패본 처리, pgvector 재빌드 스크립트, brew pin
 
 지시서: `reports/prompts/0-2_재발방지.md`. 0-1 장애의 핵심("26일간 실패했는데 아무도 몰랐다")을 없애는 라운드.

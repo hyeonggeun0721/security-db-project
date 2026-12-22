@@ -5,10 +5,10 @@
     <key>Label</key>
     <string>com.security-db.epsssync</string>
 
-    <!-- psycopg2 + requests 가 있는 인터프리터 -->
+    <!-- 프로젝트 전용 .venv (python 3.11, requirements.lock 고정). 2026-12-22 anaconda 에서 교체 -->
     <key>ProgramArguments</key>
     <array>
-        <string>/Users/summer/opt/anaconda3/bin/python3</string>
+        <string>/Users/summer/security_db_project/.venv/bin/python</string>
         <string>/Users/summer/security_db_project/scripts/epss_sync.py</string>
     </array>
 
@@ -29,7 +29,7 @@
         <key>PGDATABASE</key>
         <string>security_db</string>
         <key>PATH</key>
-        <string>/Users/summer/opt/anaconda3/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+        <string>/Users/summer/security_db_project/.venv/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
     </dict>
 
     <key>StandardOutPath</key>

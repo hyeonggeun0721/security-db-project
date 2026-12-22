@@ -24,6 +24,9 @@
 
 ## 적용 방법: `scripts/migrate.py`
 
+> 이 문서의 `python3 scripts/...` 예시는 **프로젝트 `.venv` 활성화 상태(`source .venv/bin/activate`) 기준**이다.
+> launchd job 은 `.venv/bin/python` 절대경로로 실행한다(2026-12-22 anaconda 에서 교체).
+
 sql/ 의 마이그레이션은 `V<번호>__<이름>.sql` 로 번호가 매겨져 있고, **`migrate.py`** 로 적용한다.
 
 ```
@@ -68,6 +71,48 @@ python3 scripts/migrate.py baseline --up-to NNN   # 기존 DB 채택: V001~VNNN 
 전부 옮긴 게 아니다. `migrate.py up`(검증절 포함) 출력이나 파일을 직접 봐야 하는 항목이
 대부분이다(예: V018 의 CASCADE 전파 테스트, V023 의 backfill 통계, V024/V025 의 권한·매트뷰
 출력 등).
+
+2026-12-22 추가: V032/V038 `alert_log` — `alert_type` CHECK 가 `HEALTH` 를 받고 같은 `ref_key` 는 dedup,
+목록 밖 값(`BOGUS`)은 거부(`23514`) → `tests/test_healthcheck.py` (스크래치 DB).
+
+### CI 에서 빠지는 검증 (2026-12-22, CI `migrate.py up --skip-verify`)
+
+CI 는 2026-12-22부터 `migrate.py up --skip-verify` 로 본문(스키마)만 적용한다. 이유:
+V014·V015·V024 검증절의 `\! psql -d security_db -U <role>` 서브셸이 CI 컨테이너(scram 인증)에서
+비밀번호 없이 role 로 접속하다 `password authentication failed` 42줄을 남겼다 — 즉 CI 에서 이
+검증은 **원래도 실제로 확인되지 않고 있었다.** 또 검증절은 `ON_ERROR_STOP=0` 이라 어떤 결과든 CI 를
+실패시킨 적이 없으므로, 이 변경으로 없어지는 CI 판정 기준은 없다. CI 의 판정은 그대로
+① 빈 DB 전체 적용 성공 ② `미적용 0 · drift 0` ③ pytest 전체 통과다.
+
+아래는 pytest 가 대신하지 **않는** 검증절 — 마이그레이션을 새로 적용하거나 권한/제약을 바꿨을 때
+로컬에서 직접 확인한다. 로컬은 trust 인증이라 `\!` 서브셸이 동작한다.
+
+**공통 방법**: 해당 파일의 검증절만 뽑아 psql 로 실행하고 출력의 "거부 기대 / 0 이어야 정상" 문구와 대조.
+
+```
+awk '/^-- @migrate:verify/{f=1} f' sql/V014__audit_log_hardening.sql | psql -X -d security_db -v ON_ERROR_STOP=0
+```
+
+| 마이그레이션 | CI 에서 빠지는 검증 (pytest 미대체) | 수동 확인 방법 / 주의 |
+|---|---|---|
+| V010 | 트랜잭션 COMMIT/ROLLBACK 데모 (이벤트 22/27 상태 변화) | 확인 불필요 — 스키마 검증이 아닌 학습용 데모. 라이브 데이터 건수를 고정값(responses 18/events 30)으로 비교하므로 **라이브에서 실행 금지** |
+| V014 | `audit_log` 권한이 INSERT/SELECT 만, security_admin UPDATE·security_analyst DELETE·security_manager TRUNCATE 거부, 소유자 UPDATE 도 트리거가 차단, 보존정책 함수 무해 실행 | 공통 방법. 4개 시도가 전부 `permission denied`/트리거 ERROR 여야 정상. 주의: 시드 단계가 responses 1건을 UPDATE 후 원복해 `audit_log` 에 2행이 실제로 남는다(해시체인은 정상 연장) |
+| V015 | dept_dev·dept_sales 부서 격리, 세션변수 override, security_manager 전체 접근 (dept_infra 만 pytest) | 공통 방법(읽기 전용). 부서별 건수가 "부서별 분포" 표의 기대값과 같아야 정상 |
+| V018 | vulnerabilities 삭제 시 av CASCADE + `security_events.vuln_id` SET NULL, 이벤트 삭제 시 responses CASCADE + `threat_reports.related_event_id` SET NULL, `ON UPDATE CASCADE` 전파 (RESTRICT 2건만 pytest) | 공통 방법. 전부 `BEGIN..ROLLBACK` 안이라 데이터 안 남음 |
+| V019 | 없는 부서명 INSERT FK 거부, 부서 개명 ON UPDATE CASCADE, 사용 중 부서 DELETE RESTRICT | 공통 방법(`BEGIN..ROLLBACK`) |
+| V024 | dept_infra 의 `assets.ip_address` 컬럼 거부·`SELECT *` 거부·`vw_assets_dept` 정상, security_manager 는 ip_address 조회 가능 | 공통 방법(읽기 전용). ip_address 2건이 `permission denied` 여야 정상 |
+| V026 | role 별 연결 제한·세션 파라미터, dept_infra `statement_timeout` 15초 취소 | 공통 방법. 16초 sleep 이 15초에 `canceling statement` 로 끝나야 정상(약 16초 걸림) |
+| V027 | 새 event_type 등록·사용, 목록 밖 유형 FK 거부, security_analyst 의 event_types INSERT 거부 | 공통 방법(`BEGIN..ROLLBACK`) |
+| V028 | 기존 responses 전체가 타이밍 규칙 만족(위반 0) — 트리거 동작 자체는 pytest | `SELECT count(*) FROM responses r JOIN security_events e USING (event_id) WHERE r.action_date < e.detected_at;` → 0 |
+| V029 | svc_event_ingest 의 event_types INSERT 거부, security_events SELECT 거부, 참조 테이블만 읽기 (INSERT 허용/거부는 pytest) | 공통 방법(`BEGIN..ROLLBACK`) |
+| V030 | SCAN 행은 cve_id 없이 `finding_ref` 필수 CHECK, `vw_asset_risk_score` 조회 | 공통 방법(`BEGIN..ROLLBACK`) |
+| V031 | `epss_score` 범위 CHECK, `vw_priority_vulnerabilities` 조회 | 공통 방법(`BEGIN..ROLLBACK`) |
+| V033 | PAST_EVENT 자기 자신 참조 CHECK 거부, embedding 컬럼 + HNSW 인덱스 존재 (dedup·target CHECK 는 pytest) | 공통 방법. HNSW 는 `healthcheck.py` 의 `extension` 점검과 별개 — `\d security_events` 로 `idx_security_events_embedding_hnsw` 확인 |
+| V034 | 캠페인 이벤트 12건·responses 12건·`threat_reports.related_event_id` 8건 연결 | 데이터 확인용. 대시보드 i-0 표에 정답 8쌍이 보이면 정상 |
+| V035 | embedding 컬럼 `vector(768)`, HNSW 재생성, COMMENT | `\d security_events`, `\d threat_reports`. 주의: "[3] 임베딩 전부 비워짐" 은 적용 직후에만 참 — 지금 라이브에서는 거짓이 정상 |
+| V036 | THREAT_REPORT 매칭이 전부 실제 이벤트, PAST_EVENT 는 보존 (SIM 발 0건은 pytest) | 공통 방법(읽기 전용) |
+| V037 | 옛 V016 비밀번호로 로그인 실패 (코멘트·scram 은 pytest) | 로컬 trust 에서는 비밀번호를 안 봐서 확인 불가 — scram 인증 서버(TLS_SSL_GUIDE 적용 후)에서 공통 방법 |
+| V014·V023·V034~V036 | 해시체인 무결성 (0행) | `healthcheck.py` 의 `audit_chain` 점검이 30분마다 라이브에서 대신함 |
 
 ## forward-only 마이그레이션 정책
 
@@ -385,15 +430,15 @@ python3 scripts/event_threat_linker.py                            # 임베딩/�
 ### 등록 / 해제 / 확인
 
 ```
-# 등록 (여섯 개)
+# 등록 (일곱 개)
 cp scripts/com.security-db.*.plist ~/Library/LaunchAgents/
-for j in backup synth threatlink auditverify epsssync alertpoll; do launchctl load ~/Library/LaunchAgents/com.security-db.$j.plist; done
+for j in backup synth threatlink auditverify epsssync alertpoll healthcheck; do launchctl load ~/Library/LaunchAgents/com.security-db.$j.plist; done
 
 # 스케줄이 살아있는지 확인 (가운데 숫자 = 마지막 종료코드, 0 이면 정상)
 launchctl list | grep security-db
 
 # 즉시 1회 실행
-for j in backup synth threatlink auditverify epsssync alertpoll; do launchctl start com.security-db.$j; done
+for j in backup synth threatlink auditverify epsssync alertpoll healthcheck; do launchctl start com.security-db.$j; done
 
 # 로그 확인
 tail -f db_backups/backup.log
@@ -402,17 +447,18 @@ tail -f ~/Library/Logs/security-db-synth.out.log
 tail -f ~/Library/Logs/security-db-threatlink.out.log
 tail -f ~/Library/Logs/security-db-alertpoll.out.log
 tail -f logs/alerts.log            # 알림 발송 이력 (모든 채널)
+tail -f logs/healthcheck.log       # 헬스체크 한 줄 요약 (30분마다)
 
 # 해제
-for j in backup synth threatlink auditverify epsssync alertpoll; do launchctl unload ~/Library/LaunchAgents/com.security-db.$j.plist; done
+for j in backup synth threatlink auditverify epsssync alertpoll healthcheck; do launchctl unload ~/Library/LaunchAgents/com.security-db.$j.plist; done
 rm ~/Library/LaunchAgents/com.security-db.*.plist
 ```
 
 주의:
-- `com.security-db.{synth,threatlink,epsssync,alertpoll}.plist` 의 `ProgramArguments` 는 **psycopg2(+requests,
-  그리고 threatlink 는 sentence-transformers)가 설치된 인터프리터**(`/Users/summer/opt/anaconda3/bin/python3`)를
-  가리킨다. `which python3` 결과가 다르면 맞춰야 한다. threatlink `.err.log` 에는 anaconda numpy 1.24 ↔ scipy
-  버전 불일치 `UserWarning` 한 줄이 남지만 동작에는 영향 없음(임베딩 라이브러리는 numpy 만 사용).
+- `com.security-db.{synth,threatlink,epsssync,alertpoll,healthcheck}.plist` 의 `ProgramArguments` 는 프로젝트
+  전용 가상환경 **`/Users/summer/security_db_project/.venv/bin/python`** 을 가리킨다(2026-12-22, anaconda 기본
+  환경에서 교체 — 다른 프로젝트 설치에 휘둘리지 않게). `.venv` 를 다시 만들면 경로가 같으므로 plist 수정은 불필요.
+  `verify_audit_chain.sh` 가 해시체인 손상 시 부르는 `alert_poller.py` 도 같은 `.venv` 를 쓴다.
 - `alertpoll` 은 macOS 네이티브 알림이 기본. `EnvironmentVariables` 에 `SLACK_WEBHOOK_URL` /
   `ALERT_SMTP_*` 를 넣으면 해당 채널도 자동 시도한다. `ALERT_INCLUDE_SIM=0` 이면 `[SIM]` CRITICAL 은 알림 제외.
 - `epss_sync` 가 만든 `nvd_status='PENDING'` 행은 `nvd_sync.py` 실행 시 SYNCED 로 정리된다

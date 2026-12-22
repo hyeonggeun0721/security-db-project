@@ -1,7 +1,9 @@
 """
 scripts/healthcheck.py 판정 로직 단위 테스트.
 
-라이브 DB·launchctl·실제 알림은 건드리지 않는다:
+라이브 DB·launchctl·실제 알림·운영 로그는 건드리지 않는다:
+  - 운영 경로(logs/healthcheck.log, logs/healthcheck_state.json)는 autouse 픽스처가 모듈 상수를
+    tmp_path 로 바꿔 끼워서 어떤 테스트도 쓸 수 없다. 시나리오 테스트는 --log-file/--state-file 도 임시 경로.
   - 파일 점검(backup)은 tmp_path 의 가짜 덤프/로그로 판정한다.
   - 시간 기준·상태 전이·launchctl 파싱은 순수 함수에 가짜 입력을 넣는다.
   - alert_log 기록(V038 'HEALTH')만 기존 스크래치 DB 픽스처(su)를 쓴다 — 테스트 끝에 rollback.
@@ -16,6 +18,13 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
 import healthcheck as hc  # noqa: E402
+
+@pytest.fixture(autouse=True)
+def _no_production_paths(tmp_path, monkeypatch):
+    """운영 로그/상태 파일 경로를 임시 경로로 교체 — 기본값으로 떨어져도 운영 파일은 안전."""
+    monkeypatch.setattr(hc, "HEALTH_LOG", tmp_path / "default_healthcheck.log")
+    monkeypatch.setattr(hc, "DEFAULT_STATE_FILE", tmp_path / "default_state.json")
+
 
 KST = dt.timezone(dt.timedelta(hours=9))
 NOW = dt.datetime(2026, 12, 22, 15, 0, tzinfo=KST)
@@ -209,3 +218,38 @@ def test_v038_alert_log_still_rejects_unknown_type(su):
     with pytest.raises(psycopg2.errors.CheckViolation) as ei:
         cur.execute("INSERT INTO alert_log (alert_type, ref_key, summary) VALUES ('BOGUS', 'x', 's')")
     assert ei.value.pgcode == CHECK_VIOLATION
+
+
+# ---------------------------------------------------------------------------
+# 시나리오 (0-2 수동 시나리오를 자동화): 2회 연속 FAIL -> 알림 1번, OK 전환 -> 복구 1번
+#   main() 을 임시 --state-file / --log-file 로 돌리고, 점검 결과와 notify 는 가짜로 바꾼다.
+# ---------------------------------------------------------------------------
+def test_scenario_dedup_and_recovery_uses_temp_paths(tmp_path, monkeypatch):
+    sent = []
+    monkeypatch.setattr(hc, "notify", lambda title, msg, **kw: sent.append(title) or ["test"])
+    status = {"backup": "FAIL"}
+    monkeypatch.setattr(hc, "run_checks", lambda backup_dir, database, now: (
+        [hc.CheckResult("backup", status["backup"], "가짜"), hc.CheckResult("launchd", "OK", "가짜")], None))
+    log, state = tmp_path / "hc.log", tmp_path / "state.json"
+    argv = ["healthcheck.py", "--state-file", str(state), "--log-file", str(log)]
+    monkeypatch.setattr(sys, "argv", argv)
+
+    assert hc.main() == 1 and hc.main() == 1
+    assert len(sent) == 1 and "FAIL 1건" in sent[0], "같은 날 2회 FAIL 이면 알림은 1번"
+    status["backup"] = "OK"
+    assert hc.main() == 0 and hc.main() == 0
+    assert len(sent) == 2 and "복구됨" in sent[1], "복구 알림은 1번"
+
+    lines = log.read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 4 and "alert_log=DB없음(상태파일만)" in lines[0]
+    assert not hc.HEALTH_LOG.exists(), "기본(운영) 로그 경로에는 쓰지 않아야 한다"
+
+
+def test_dry_run_writes_no_state_or_log(tmp_path, monkeypatch):
+    monkeypatch.setattr(hc, "notify", lambda *a, **kw: pytest.fail("dry-run 인데 notify 호출"))
+    monkeypatch.setattr(hc, "run_checks", lambda backup_dir, database, now: (
+        [hc.CheckResult("backup", "FAIL", "가짜")], None))
+    log, state = tmp_path / "hc.log", tmp_path / "state.json"
+    monkeypatch.setattr(sys, "argv", ["healthcheck.py", "--dry-run", "--state-file", str(state), "--log-file", str(log)])
+    assert hc.main() == 1
+    assert not log.exists() and not state.exists()

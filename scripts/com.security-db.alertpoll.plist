@@ -5,10 +5,10 @@
     <key>Label</key>
     <string>com.security-db.alertpoll</string>
 
-    <!-- psycopg2 가 있는 인터프리터. `which python3` 결과가 다르면 맞출 것. -->
+    <!-- 프로젝트 전용 .venv (python 3.11, requirements.lock 고정). 2026-12-22 anaconda 에서 교체 -->
     <key>ProgramArguments</key>
     <array>
-        <string>/Users/summer/opt/anaconda3/bin/python3</string>
+        <string>/Users/summer/security_db_project/.venv/bin/python</string>
         <string>/Users/summer/security_db_project/scripts/alert_poller.py</string>
     </array>
 
@@ -24,7 +24,7 @@
         <key>PGDATABASE</key>
         <string>security_db</string>
         <key>PATH</key>
-        <string>/Users/summer/opt/anaconda3/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+        <string>/Users/summer/security_db_project/.venv/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
         <!-- [SIM] CRITICAL 이벤트도 알림 (0 이면 제외). 문구에 [SIM] 표기됨 -->
         <key>ALERT_INCLUDE_SIM</key>
         <string>1</string>
