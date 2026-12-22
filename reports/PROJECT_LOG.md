@@ -244,6 +244,13 @@ _최종 갱신: 2026-09-08 KST (저장소 정리 — ERD 중복 제거 + README 
 - **CI 잡음 정리**: `migrate.py up --skip-verify`. `sql/RUN_ORDER.md` 에 「CI 에서 빠지는 검증」 표 추가 — 검증절이 있는 19개 파일 중 pytest 가 대신하지 않는 항목을 마이그레이션별로 정리하고, 각 항목에 수동 확인 방법과 주의(V010 은 라이브 실행 금지, V014 시드는 audit_log 에 2행을 남김, V035 "[3]" 은 지금은 거짓이 정상 등)를 적음. V028 수동 쿼리는 라이브에서 0 확인.
 - push 후 CI 로그 `password authentication failed` 줄 수: 아래 「CI 결과」(별도 커밋).
 
+#### CI 결과 (push 후, 별도 커밋)
+- `gh run list --limit 1` (`855b6f3`): **`completed success`** migrate-check, run 51074035093, 2m43s.
+- `password authentication failed`: **0줄** (직전 라운드 42줄) ✅
+- 로그 확인: torch `2.16.0+cpu` (cp311 manylinux, 223 MB) CPU 휠 설치 → `적용됨 38 · 미적용 0 · drift 0` → `OK: 빈 DB 재현 성공, drift 없음` → pytest **`33 passed`**.
+- torch 단계가 의존성으로 `filelock 4.6.1`·`MarkupSafe 3.0.3` 을 먼저 깔았지만, 다음 `-c requirements.lock` 단계가 lock 값(`4.7.0`·`3.0.4`)으로 교체함을 확인(`Attempting uninstall` 2건) — 최종 환경은 lock 과 일치.
+- 로그의 `ERROR: update or delete on table "assets"/"staff" violates foreign key constraint` 2줄은 pytest V018 RESTRICT 테스트가 일부러 일으킨 거부의 서버 로그(정상).
+
 #### 6. 문서
 - README: 사전 요구사항을 Python 3.11 + `.venv` + `requirements.lock`, pgvector 소스 빌드(`rebuild_pgvector.sh`)로 수정. 퀵스타트 2) = `python3.11 -m venv .venv` → `source .venv/bin/activate` → `pip install -r requirements-dev.txt -c requirements.lock`. launchd 표에 healthcheck 행 추가(6종 → 7종), 테스트 실행 절도 venv 기준으로.
 - RUN_ORDER: 「적용 방법」 첫머리에 "`python3 scripts/...` 예시는 venv 활성화 상태 기준" 한 줄. launchd 등록/해제 루프에 healthcheck 추가, 「주의」의 anaconda 인터프리터 설명을 `.venv` 로 교체.
