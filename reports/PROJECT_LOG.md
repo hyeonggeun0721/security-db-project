@@ -117,6 +117,11 @@ exit 는 2026-12-22 22:58 `launchctl list | grep security-db` 의 가운데 값(
 3. **README 「테스트 실행」 첫 문장도 수정** — 지시서 범위(아키텍처·문서 지도·launchd 표) 밖이지만 "8가지" 가 현재 33개와 정면으로 어긋나 한 문장만 고쳤다.
 4. **「남은 이슈」 의 소소한 정리 대상**(테스트 알림 1건, chaintest 로그 흔적, alerts.log 테스트 2줄, 알림 채널 macOS 만)은 7개 한계 어디에도 맞지 않아 「알려진 한계」 의 "기타(정리 대상) → 1단계" 한 줄로 묶었다. bge-m3 미채택은 한계가 아닌 결정 기록이라 "→ 4단계 재검토" 로 남겼다.
 
+#### CI 결과 (push 후, 별도 커밋)
+- 이번 라운드 커밋 **`8998557`** ("문서: 0단계 완료 — 현재 상태 전체 갱신 + 로드맵").
+- `gh run list --limit 1`: **`completed success`** migrate-check, run 51076319111, 2m12s. 로그: `password authentication failed` 0줄, `적용됨 38 · 미적용 0 · drift 0`, pytest `33 passed`.
+- 참고: 이 지시서 파일(`reports/prompts/0-4_현재상태정리.md`)은 0-3 의 CI 기록 커밋 `310e81e` 시점에 이미 폴더에 있어 그 커밋의 `git add -A` 에 함께 들어갔다.
+
 ### 2026-12-22 KST — 환경: 프로젝트 전용 .venv(python 3.11) + requirements.lock + launchd 경로 교체 + CI 검증절 잡음 제거
 
 지시서: `reports/prompts/0-3_가상환경.md`. 자동 실행 잡이 Anaconda 기본 환경(3.9, x86_64/Rosetta)에서 돌아 11월에
