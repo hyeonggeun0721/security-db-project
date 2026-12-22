@@ -25,6 +25,8 @@ import requests
 from psycopg2.extras import execute_values
 
 DB_NAME = os.environ.get("PGDATABASE", "security_db")
+# 잡 전용 최소권한 role(V039). 없으면 libpq 기본(PGUSER/OS 사용자) — 비밀번호는 PGPASSFILE(secrets/pgpass)
+DB_USER = os.environ.get("EPSS_DB_USER") or None
 EPSS_URL = "https://api.first.org/data/v1/epss"
 REQUEST_TIMEOUT = 30
 SLEEP_SEC = 1.0            # 공개 API — 배치 간 예의상 대기
@@ -87,7 +89,7 @@ def main():
     ap.add_argument("--database", default=DB_NAME)
     a = ap.parse_args()
 
-    conn = psycopg2.connect(dbname=a.database)
+    conn = psycopg2.connect(dbname=a.database, user=DB_USER)
     conn.autocommit = False
     cur = conn.cursor()
 

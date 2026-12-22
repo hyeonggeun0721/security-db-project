@@ -36,6 +36,8 @@ import psycopg2
 from psycopg2.extras import execute_values
 
 DB_NAME = os.environ.get("PGDATABASE", "security_db")
+# 잡 전용 최소권한 role(V039). 없으면 libpq 기본(PGUSER/OS 사용자) — 비밀번호는 PGPASSFILE(secrets/pgpass)
+DB_USER = os.environ.get("KISA_IMPORT_DB_USER") or None
 PROJ = Path(__file__).resolve().parent.parent
 SCAN_DIR = PROJ / "reports" / "kisa_scans"
 
@@ -120,7 +122,7 @@ def main():
         print("\n(dry-run) DB 변경 없음.")
         return
 
-    conn = psycopg2.connect(dbname=a.database)
+    conn = psycopg2.connect(dbname=a.database, user=DB_USER)
     conn.autocommit = False
     try:
         cur = conn.cursor()

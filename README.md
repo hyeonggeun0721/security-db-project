@@ -112,19 +112,20 @@ streamlit run scripts/soc_dashboard.py
 
 ## 테스트 실행
 
-`tests/` 는 pytest 회귀 스위트다(33개). 마이그레이션 검증절(`-- @migrate:verify`) 중 보안·무결성상
+`tests/` 는 pytest 회귀 스위트다(103개). 마이그레이션 검증절(`-- @migrate:verify`) 중 보안·무결성상
 중요한 것(V018 FK RESTRICT / V023 감사 해시체인 / V028 시간 무결성 / V029·V015 RLS /
-V033 제약 / V036 SIM 정리 / V037 비밀번호 로테이션 기록 / V038 alert_log)과 `healthcheck.py` 판정 로직을
-자동 pass/fail 로 확인한다.
+V033 제약 / V036 SIM 정리 / V037 비밀번호 로테이션 기록 / V038 alert_log / V039 서비스 role 최소권한)과
+`healthcheck.py` 판정 로직을 자동 pass/fail 로 확인한다.
 
 ```bash
-source .venv/bin/activate                # 퀵스타트 2) 의 venv
-pytest tests/ -v
+bash scripts/run_tests.sh                # 테스트 전용 컨테이너(db-test)를 띄우고 pytest 후 내린다 (Docker 필요)
 ```
 
-- **라이브 `security_db` 는 건드리지 않는다.** 세션마다 전용 스크래치 DB `security_db_pytest`
-  를 새로 만들어(`migrate.py up --skip-verify`) 거기서만 돌고, 끝나면 DROP 한다. 접속 가능한
-  DB 이름이 상수로 박혀 있어 다른 DB 로 향할 수 없다.
+- **운영 클러스터(Homebrew 5432, 컨테이너 `db`)에서 pytest 를 직접 돌리지 않는다.** role 은 클러스터 전체
+  객체라 스크래치 DB 마이그레이션이 운영 role 비밀번호를 공개된 값으로 바꾼다(1-1 에서 발견). `conftest.py` 가
+  `SHOW cluster_name` 이 `security_db_test` 가 아니면 아무것도 바꾸지 않고 멈춘다.
+- 테스트 클러스터 안에서 세션마다 스크래치 DB `security_db_pytest` 를 새로 만들어(`migrate.py up --skip-verify`)
+  거기서만 돌고, 끝나면 DROP 한다.
 - `psql` 이 `PATH` 에 있어야 한다(스크래치 DB 프로비저닝에 씀). 디버깅 시
   `PYTEST_KEEP_DB=1 pytest ...` 로 스크래치 DB 를 남길 수 있다.
 - CI(`migrate-check.yml`)가 매 push/PR 마다 이 스위트도 함께 돌린다.
@@ -144,7 +145,9 @@ pytest tests/ -v
 | `.github/workflows/migrate-check.yml` | `requirements.lock` 설치 + 빈 DB 전체 마이그레이션 재현(`--skip-verify`) + drift 0 + pytest 자동 검증 (CI) |
 | `reports/prompts/` | 단계별 작업 지시서 보관 (0-1 장애복구 ~ 0-4 현재상태정리 …) |
 | `compose.yaml` | 컨테이너 DB(`db`, scram+TLS) — 1-1 부터 Homebrew DB 와 병행 운영. 사용법: `RUN_ORDER.md` 「컨테이너 DB (병행 운영)」 |
-| `deploy/` | 컨테이너 설정: `postgres/`(postgresql.conf·pg_hba.conf), `certs/`(개발용 TLS 인증서 — `scripts/gen_dev_certs.sh` 로 생성, 커밋 안 함) |
+| `deploy/` | 컨테이너 설정: `postgres/`(Dockerfile — postgres 15.20 + pgvector 0.8.0 자체 이미지, postgresql.conf·pg_hba.conf), `certs/`(개발용 TLS 인증서 — `scripts/gen_dev_certs.sh` 로 생성, 커밋 안 함) |
+| `scripts/run_tests.sh` | 테스트 전용 일회용 클러스터(`db-test`)에서 pytest — 운영 클러스터 pytest 금지. 사용법: `RUN_ORDER.md` 「컨테이너 DB」 |
+| `secrets/` | 비밀번호 파일(600, 커밋 안 함): role 비밀번호, 잡별 서비스 role 의 libpq `pgpass`. 권한 표: `RUN_ORDER.md` 「서비스 role (V039)」 |
 
 > 프로젝트 초기 단계의 스냅샷/스크래치 출력은 [`reports/archive/`](reports/archive/) 에 있다(활성 문서 아님, 낡았을 수 있음).
 

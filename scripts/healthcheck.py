@@ -60,6 +60,8 @@ DEFAULT_BACKUP_DIR = PROJ / "db_backups"
 DEFAULT_STATE_FILE = PROJ / "logs" / "healthcheck_state.json"
 HEALTH_LOG = PROJ / "logs" / "healthcheck.log"
 DB_NAME = os.environ.get("PGDATABASE", "security_db")
+# 잡 전용 최소권한 role(V039). 없으면 libpq 기본(PGUSER/OS 사용자) — 비밀번호는 PGPASSFILE(secrets/pgpass)
+DB_USER = os.environ.get("HEALTHCHECK_DB_USER") or None
 
 JOBS = ("backup", "synth", "threatlink", "alertpoll", "epsssync", "auditverify")
 LABEL_PREFIX = "com.security-db."
@@ -356,7 +358,7 @@ def run_checks(backup_dir, database, now):
 
     conn, conn_err = None, None
     try:
-        conn = psycopg2.connect(dbname=database, connect_timeout=5,
+        conn = psycopg2.connect(dbname=database, user=DB_USER, connect_timeout=5,
                                 options="-c statement_timeout=60000")
     except Exception as e:
         conn_err = str(e).strip().splitlines()[0] if str(e).strip() else type(e).__name__

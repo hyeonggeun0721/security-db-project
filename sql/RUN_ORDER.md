@@ -74,6 +74,9 @@ python3 scripts/migrate.py baseline --up-to NNN   # 기존 DB 채택: V001~VNNN 
 
 2026-12-22 추가: V032/V038 `alert_log` — `alert_type` CHECK 가 `HEALTH` 를 받고 같은 `ref_key` 는 dedup,
 목록 밖 값(`BOGUS`)은 거부(`23514`) → `tests/test_healthcheck.py` (스크래치 DB).
+2026-12-22(1-2) 추가: V039 서비스 role — 각 role 이 자기 잡의 SQL 은 성공하고 다른 테이블 쓰기·DELETE·DDL·
+감사로그 수정·role 생성은 `42501` 로 거부, superuser 는 `postgres` 하나 → `tests/test_service_roles.py`(70건).
+테스트는 `scripts/run_tests.sh` 로 테스트 전용 클러스터(`db-test`)에서만 돈다.
 
 ### CI 에서 빠지는 검증 (2026-12-22, CI `migrate.py up --skip-verify`)
 
@@ -506,7 +509,7 @@ brew list --pinned                         # postgresql@15 확인
 - 4)에서 `ALTER EXTENSION vector UPDATE` 는 하지 않는다. 확장 버전을 올리는 건 별도 작업으로 다룬다.
 - 5)가 FAIL 이면 6)으로 가지 말고 원인부터 본다. 백업 FAIL 은 2) 결과, `extension` FAIL 은 4) 결과를 확인한다.
 
-## 컨테이너 DB (병행 운영) — 1-1, 2026-12-22
+## 컨테이너 DB (병행 운영) — 1-1·1-2, 2026-12-22
 
 > ⚠️ **지금은 PostgreSQL 이 이 맥에 여러 개 떠 있다.** 포트를 반드시 확인하고 쓴다.
 >
@@ -514,15 +517,18 @@ brew list --pinned                         # postgresql@15 확인
 > |---|---|---|
 > | **5432** | Homebrew `postgresql@15` (`security_db`) | **운영** — launchd 잡 7종이 여기에 쓴다. trust 인증 |
 > | **5434** | 이 저장소 `compose.yaml` 의 `db` (`security-db-postgres`) | **검증용 병행 DB** — scram + TLS |
+> | 5435 | `compose.yaml` 의 `db-test` (profile `test`, `cluster_name=security_db_test`, tmpfs) | **pytest 전용 일회용** — `run_tests.sh` 가 띄웠다 내림 |
 > | 5433 | 다른 프로젝트 컨테이너 `aegis-postgres` (pg17) | **이 프로젝트와 무관 — 접속 금지** |
 >
 > 컨테이너 포트는 `.env` 의 `PG_CONTAINER_PORT`(기본 5433, 이 맥은 5433 충돌로 5434). 셸에 `PGPORT`/`PGHOST` 를
 > **전역 export 하지 않는다** — 명령마다 앞에 붙이고, 쓰기·삭제 전에 대상 포트를 출력해 확인한다.
 
-구성: `compose.yaml`(서비스 `db` 하나) · `deploy/postgres/postgresql.conf`(바꾸는 항목만) ·
-`deploy/postgres/pg_hba.conf`(trust 없음, `hostssl`/`local` 만 scram, 비SSL `host` 는 reject) ·
-`deploy/certs/`(TLS, 커밋 금지) · `.env`(관리자 비밀번호, 커밋 금지). 이미지는
-`pgvector/pgvector:0.8.0-pg15@sha256:1dec32aa…`(PG 15.14, vector 0.8.0 — 운영 DB extversion 과 같음).
+구성: `compose.yaml`(서비스 `db`, 테스트용 `db-test`) · `deploy/postgres/Dockerfile`(자체 이미지) ·
+`deploy/postgres/postgresql.conf`(바꾸는 항목만) · `deploy/postgres/pg_hba.conf`(trust 없음, `hostssl`/`local` 만 scram,
+비SSL `host` 는 reject) · `deploy/certs/`(TLS, 커밋 금지) · `.env`(관리자·테스트 비밀번호, 커밋 금지) ·
+`secrets/pgpass`(서비스 role 비밀번호, 커밋 금지). 이미지는 **자체 빌드 `security-db/postgres:15.20-pgvector0.8.0`**
+(공식 `postgres:15.20-bookworm@sha256:d779f60c…` + pgvector 0.8.0 소스 빌드 — 운영 DB extversion 과 같음).
+1-1 의 `pgvector/pgvector:0.8.0-pg15`(PG 15.14)는 15.15~15.20 보안 수정이 빠져 1-2 에서 교체했다.
 
 ### 기동 / 정지
 ```
@@ -544,7 +550,7 @@ psql "postgresql://postgres@localhost:5434/security_db?sslmode=verify-full&sslro
 ```
 - `localhost` 는 `::1` 을 먼저 시도해 `Connection refused` 한 줄을 찍은 뒤 `127.0.0.1` 로 붙는다(포트는 IPv4 에만 바인딩). 오류 판단은 마지막 줄을 본다.
 - `sslmode=disable` 은 `pg_hba.conf rejects connection … no encryption` 으로 거부된다(의도).
-- 운영 role(`security_*`, `dept_*`, `svc_*`)과 `summer` 는 복원 시 비밀번호 없이 넘어와 로그인할 수 없다 — 1-2 에서 잡별 계정과 함께 정리.
+- 운영 role 6개와 서비스 role 9개는 1-2 에서 비밀번호를 새로 설정했다(`secrets/` 아래 600 파일·`secrets/pgpass`). `summer` 는 컨테이너에서 `NOSUPERUSER NOLOGIN`, superuser 는 `postgres` 하나.
 
 ### 복원 절차 (운영 DB 덤프 → 컨테이너)
 ```
@@ -562,11 +568,71 @@ env $C pg_restore -d security_db --no-owner /tmp/sdb_restore/security_db_<ts>.du
 - roles 파일에는 같은 Homebrew 클러스터의 다른 프로젝트 role(`course_*`, `svc_fds_scorer`)도 들어 있다 — 비밀번호가 없어 로그인 불가, 무해.
 - 덤프가 `--no-owner` 라 복원된 객체 소유자는 `postgres` 다(운영 DB 는 `summer`).
 
-### 주의: 컨테이너에 pytest 를 돌리면 운영 role 비밀번호가 V016 값으로 바뀐다
-pytest 의 스크래치 DB 프로비저닝(`migrate.py up`)이 V016 을 다시 실행하고, role 은 **클러스터 전체** 객체라
-`security_*`·`dept_*` 6개 role 비밀번호가 V016 의 공개된 값(`…#Tmp-2026!chg`)으로 덮인다(1-1 에서 발견 —
-Homebrew 운영 DB 도 같은 이유로 현재 V016 값이다). 컨테이너에서 pytest 를 돌린 뒤에는
-`ALTER ROLE <role> PASSWORD NULL` 로 되돌린다. 근본 수정(테스트 격리·role 비밀번호 관리)은 1-2.
+### 테스트는 `scripts/run_tests.sh` 로만 — 운영 클러스터에서 pytest 금지
+```
+bash scripts/run_tests.sh                 # db-test 기동(--wait) → pytest tests/ -v → db-test 정지·삭제(tmpfs 폐기)
+bash scripts/run_tests.sh -k service_roles  # 추가 인자는 pytest 로
+```
+- **왜**: pytest 의 스크래치 DB 프로비저닝(`migrate.py up`)이 V004·V006·V016·V029 를 다시 실행하고, role 은
+  **클러스터 전체** 객체라 같은 클러스터의 운영 role 비밀번호가 마이그레이션에 적힌 공개 값으로 덮인다
+  (1-1 에서 발견 — Homebrew 운영 DB 의 6개 role 이 V016 값이었다. 1-2 에서 재로테이션).
+- **안전장치**: `tests/conftest.py` 가 어떤 쓰기보다 먼저 `SHOW cluster_name` 을 보고 `security_db_test` 가 아니면
+  `pytest.exit` 한다. Homebrew 5432·컨테이너 `db` 에 직접 pytest 를 돌려도 "no tests ran" 으로 멈추고 아무것도 바뀌지 않는다(1-2 에서 두 곳 확인).
+- 정리에 `docker compose down` 을 쓰지 않는다 — `db` 까지 내려간다. `run_tests.sh` 는 `db-test` 만 stop/rm 한다.
+- CI(`migrate-check.yml`)도 같은 이미지를 빌드해 `db-test` 에서 마이그레이션 재현 + `run_tests.sh` 를 돈다.
+
+### 컨테이너 DB 이미지 빌드·업그레이드 (1-2)
+`deploy/postgres/Dockerfile` — 멀티스테이지. build 단계에서 이미지의 `postgresql-15` 와 **같은 패키지 버전**의
+`postgresql-server-dev-15` 로 pgvector `v0.8.0` 을 `make OPTFLAGS=""` 빌드하고, 최종 이미지에는 `lib/`(vector.so·bitcode)와
+`extension/` 파일만 복사한다(빌드 도구 없음).
+```
+# PG 마이너 업그레이드 (예: 15.20 → 15.21)
+#  1) Docker Hub 에서 postgres:15.21-bookworm 의 digest 확인
+docker pull postgres:15.21-bookworm && docker image inspect postgres:15.21-bookworm --format '{{index .RepoDigests 0}}'
+#  2) Dockerfile 의 ARG PG_IMAGE 태그·digest, compose.yaml 의 image 태그(15.21-pgvector0.8.0)를 교체
+#  3) 컨테이너 DB 덤프를 임시 폴더에 먼저 뜬다 (pg_dump -Fc)
+#  4) 빌드 → 재기동 (같은 볼륨 — 같은 메이저 안의 마이너 업그레이드라 데이터 형식 동일)
+docker compose build db && docker compose up -d db
+#  5) 확인: SELECT version() / extversion 0.8.0 / HNSW indisvalid / fn_verify_audit_chain() 0행 / migrate.py status
+bash scripts/run_tests.sh
+```
+- pgvector 버전을 올릴 때는 `ARG PGVECTOR_VERSION` 과 함께 `ALTER EXTENSION vector UPDATE` 를 별도 작업으로 다룬다(운영 DB 와 함께).
+- 1-2 스캔(trivy 0.76.2, HIGH/CRITICAL): 자체 이미지 HIGH 127·CRITICAL 4 (PostgreSQL·libpq 관련 0) / 이전 `0.8.0-pg15` HIGH 359·CRITICAL 23 (PostgreSQL·libpq 관련 114). 남은 것은 Go stdlib(gosu)·krb5·sqlite·libxml2 등 베이스 OS 패키지 — 수정은 별도 범위.
+
+### 서비스 role (V039) 과 `secrets/pgpass`
+잡마다 `LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS` role 을 두고 코드가 실제로 쓰는 것만 GRANT 했다.
+RLS 테이블은 BYPASSRLS 대신 role 별 정책(`p_events_svc_*`, `p_assets_svc_*`)을 추가했다.
+
+| role | 잡/스크립트 | 읽기 | 쓰기 | 실행 | 연결·시간 제한 |
+|---|---|---|---|---|---|
+| `svc_event_ingest` (V029) | synth `generate_synthetic_events.py` | assets(id·name·dept), event_types, staff(id·name) | security_events·responses INSERT (RLS `[SIM]` 강제) + 시퀀스 | — | 3 · 15s |
+| `svc_threatlink` | `event_threat_linker.py` | security_events(event_id·description·embedding), threat_reports(report_id·title·embedding), event_threat_matches | security_events UPDATE(embedding), event_threat_matches INSERT + 시퀀스 | — | 2 · 60s |
+| `svc_alertpoll` | `alert_poller.py` (auditverify 손상 알림 포함) | security_events(7컬럼), assets(id·name), alert_log, audit_log | alert_log INSERT(6컬럼)·UPDATE(channels) + 시퀀스 | fn_verify_audit_chain | 2 · 30s |
+| `svc_epss` | `epss_sync.py` | vulnerabilities(cve_id), nvd_cve_details, vw_priority_vulnerabilities | nvd_cve_details INSERT(cve_id·nvd_status·epss 4)·UPDATE(epss 4) | — | 2 · 30s |
+| `svc_nvd` | `nvd_sync.py`, `nvd_watch.py` | vulnerabilities(cve_id), nvd_cve_details, vw_cvss_nvd_mismatch, nvd_watch_candidates | nvd_cve_details INSERT/UPDATE(NVD 컬럼), nvd_watch_candidates INSERT/UPDATE | — | 2 · 60s |
+| `svc_healthcheck` | `healthcheck.py` | security_events(description·detected_at), event_threat_matches(matched_at), nvd_cve_details(epss_model_date), audit_log, alert_log(id·type·ref_key) | alert_log INSERT(6컬럼) + 시퀀스 | fn_verify_audit_chain | 2 · 60s |
+| `svc_auditverify` | `verify_audit_chain.sh` | audit_log | — | fn_verify_audit_chain | 2 · 120s |
+| `svc_maintenance` | 정비(1-3 스케줄러) | — | — | fn_archive_audit_log(interval), fn_refresh_risk_score() — 둘 다 SECURITY DEFINER + search_path 고정 | 1 · 10min |
+| `svc_kisa_import` | `import_kisa_results.py` | assets(id·name), scan_runs, vulnerabilities, asset_vulnerabilities | assets INSERT(5컬럼), scan_runs·vulnerabilities·asset_vulnerabilities INSERT/UPDATE(필요 컬럼) + 시퀀스 | — | 2 · 60s |
+| `security_manager` (V004) | SOC 대시보드 | 대시보드 테이블·뷰 전부 SELECT | audit_log INSERT ⚠️(V014 설계 — 대시보드에는 불필요, 회수 후보) | — | 15 · 30s |
+
+- 모든 서비스 role 은 다른 테이블 쓰기·DELETE·DDL·감사로그 수정·role 생성이 거부된다(`tests/test_service_roles.py`, V039 검증절 20건).
+- 비밀번호는 마이그레이션에 넣지 않는다. 설정·갱신:
+```
+# 컨테이너 db (5434) — 서비스 role 9개, 해당 host:port:db 줄만 교체
+PGHOST=localhost PGPORT=5434 PGUSER=postgres PGSSLMODE=verify-full PGSSLROOTCERT=deploy/certs/ca.crt \
+  python scripts/bootstrap_role_passwords.py --database security_db --service-roles \
+    --pgpass-file secrets/pgpass --pgpass-host localhost --pgpass-port 5434 --no-print
+```
+- 스크립트는 코드에 비밀번호 없이 `PGPASSFILE=secrets/pgpass` + 잡별 `*_DB_USER`(.env.example) 로 접속한다:
+```
+PGHOST=localhost PGPORT=5434 PGSSLMODE=verify-full PGSSLROOTCERT=deploy/certs/ca.crt PGPASSFILE=secrets/pgpass \
+  HEALTHCHECK_DB_USER=svc_healthcheck python scripts/healthcheck.py --dry-run
+```
+- `*_DB_USER` 를 비우면 libpq 기본(OS 사용자 `summer`)으로 접속 — **지금 launchd 잡(Homebrew 5432, trust)은 이 상태 그대로**다.
+  잡 전환은 1-3(스케줄러 컨테이너)에서 `secrets/pgpass` 를 secret 으로 마운트해 한다.
+- ⚠️ 새 클러스터에 마이그레이션만 적용하면 V004·V006·V016·V029 의 공개된 비밀번호가 role 에 들어간다. 적용 직후
+  `bootstrap_role_passwords.py`(운영 role 6개)와 `--service-roles`(9개)를 반드시 실행한다.
 
 ### 인증서 재생성
 ```

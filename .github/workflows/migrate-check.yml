@@ -1,11 +1,14 @@
 name: migrate-check
 
-# (1) 빈 DB 에 V001~최신 마이그레이션을 한 흐름으로 재현하고 drift 0 / 미적용 0 을 검증.
-#     (RUN_ORDER.md 의 "빈 DB 에 up 하면 전체가 한 흐름으로 적용된다" 를 CI 로 자동 확인)
-# (2) pytest 회귀 스위트(tests/) 실행 — conftest 가 별도 스크래치 DB(security_db_pytest)를
-#     그 컨테이너 안에 만들어 8가지 보안/무결성 검증절을 자동 pass/fail 로 확인.
+# (0) 자체 DB 이미지(deploy/postgres/Dockerfile: postgres 15.20 + pgvector 0.8.0 소스 빌드)를 빌드한다.
+#     → 이미지 빌드 자체도 CI 가 검증한다(1-2).
+# (1) 그 이미지로 띄운 테스트 전용 클러스터(compose db-test, cluster_name=security_db_test, tmpfs)의
+#     빈 DB 에 V001~최신 마이그레이션을 한 흐름으로 재현하고 drift 0 / 미적용 0 을 검증.
+# (2) pytest 회귀 스위트(tests/)를 scripts/run_tests.sh 로 같은 db-test 에서 실행 — conftest 가
+#     cluster_name 을 확인한 뒤 스크래치 DB(security_db_pytest)를 만들어 검증한다. 로컬과 같은 경로.
+# 접속은 로컬과 같이 scram + TLS(sslmode=verify-full, CI 에서 만든 일회용 자체 서명 인증서).
 #
-# 범위: 스키마 재현성 + pytest. sentence-transformers 임베딩 모델 로딩/다운로드가 필요한
+# 범위: 이미지 빌드 + 스키마 재현성 + pytest. sentence-transformers 임베딩 모델 로딩/다운로드가 필요한
 #       스크립트(event_threat_linker.py 등)는 CI 에서 실행하지 않는다(너무 무겁다).
 
 on:
@@ -18,28 +21,6 @@ jobs:
   migrate-reproduce:
     runs-on: ubuntu-latest
 
-    services:
-      postgres:
-        image: pgvector/pgvector:pg15   # pgvector 내장 PostgreSQL 15
-        env:
-          POSTGRES_USER: postgres
-          POSTGRES_PASSWORD: postgres
-          POSTGRES_DB: postgres
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd "pg_isready -U postgres"
-          --health-interval 5s
-          --health-timeout 5s
-          --health-retries 20
-
-    env:
-      PGHOST: localhost
-      PGPORT: "5432"
-      PGUSER: postgres
-      PGPASSWORD: postgres
-      PGDATABASE: security_db
-
     steps:
       - uses: actions/checkout@v4
 
@@ -47,6 +28,20 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y postgresql-client
+
+      # 일회용 비밀번호(마스킹)와 개발용 인증서 — 커밋된 값이 아니라 이 실행에서만 만든다.
+      - name: 일회용 시크릿 + TLS 인증서
+        run: |
+          for k in POSTGRES_PASSWORD PG_TEST_PASSWORD; do
+            v="$(python3 -c 'import secrets;print(secrets.token_urlsafe(32))')"
+            echo "::add-mask::$v"
+            echo "$k=$v" >> "$GITHUB_ENV"
+          done
+          echo "PG_TEST_PORT=5435" >> "$GITHUB_ENV"
+          bash scripts/gen_dev_certs.sh
+
+      - name: 자체 DB 이미지 빌드 (postgres 15.20 + pgvector 0.8.0)
+        run: docker compose --profile test build db-test
 
       - uses: actions/setup-python@v5
         with:
@@ -64,25 +59,34 @@ jobs:
           pip install "torch==${TORCH_VER}" --index-url https://download.pytorch.org/whl/cpu
           pip install -r requirements-dev.txt -c requirements.lock
 
-      - name: DB 생성 + pgvector 확장
+      - name: 테스트 클러스터 기동 (db-test)
         run: |
+          docker compose --profile test up -d --wait db-test
+          docker compose --profile test ps db-test
+
+      # --skip-verify: 검증절의 `\! psql -d security_db -U <role>` 서브셸이 비밀번호 없이 role 로 접속하다
+      # `password authentication failed` 를 남긴다(검증도 실제로 안 됨). 검증절은 ON_ERROR_STOP=0 이라
+      # 원래 CI 판정에 쓰이지 않았다. 빠지는 검증과 수동 확인 방법: sql/RUN_ORDER.md 「CI 에서 빠지는 검증」.
+      - name: 빈 DB 에 전체 마이그레이션 재현 (V001 -> 최신, 본문만) + drift 0 / 미적용 0
+        env:
+          PGHOST: localhost
+          PGUSER: postgres
+          PGSSLMODE: verify-full
+        run: |
+          export PGPORT="$PG_TEST_PORT" PGPASSWORD="$PG_TEST_PASSWORD" PGSSLROOTCERT="$PWD/deploy/certs/ca.crt"
+          test "$(psql -d postgres -Atc 'SHOW cluster_name')" = security_db_test
           psql -v ON_ERROR_STOP=1 -d postgres  -c "CREATE DATABASE security_db;"
           psql -v ON_ERROR_STOP=1 -d security_db -c "CREATE EXTENSION IF NOT EXISTS vector;"
-
-      # --skip-verify: 검증절의 `\! psql -d security_db -U <role>` 서브셸이 CI(scram)에서 비밀번호 없이
-      # 접속하다 `password authentication failed` 를 남긴다(검증도 실제로 안 됨). 검증절은 ON_ERROR_STOP=0 이라
-      # 원래 CI 판정에 쓰이지 않았다. 빠지는 검증과 수동 확인 방법: sql/RUN_ORDER.md 「CI 에서 빠지는 검증」.
-      - name: 전체 마이그레이션 적용 (V001 -> 최신, 본문만)
-        run: python3 scripts/migrate.py up --skip-verify
-
-      - name: drift 0 / 미적용 0 검증
-        run: |
-          python3 scripts/migrate.py status | tee /tmp/migrate-status.txt
+          psql -d security_db -Atc "SELECT 'server ' || version(); SELECT 'vector ' || extversion FROM pg_extension WHERE extname='vector'"
+          python3 scripts/migrate.py up --skip-verify --database security_db
+          python3 scripts/migrate.py status --database security_db | tee /tmp/migrate-status.txt
           if ! grep -qE '미적용 0 · drift 0' /tmp/migrate-status.txt; then
             echo "::error::migrate.py status 가 '미적용 0 · drift 0' 이 아님 — 마이그레이션 재현 실패"
             exit 1
           fi
           echo "OK: 빈 DB 재현 성공, drift 없음"
 
-      - name: pytest 회귀 스위트 (별도 스크래치 DB security_db_pytest)
-        run: python3 -m pytest tests/ -v
+      - name: pytest 회귀 스위트 (scripts/run_tests.sh — db-test, 끝나면 db-test 정리)
+        env:
+          PYTHON: python3
+        run: bash scripts/run_tests.sh

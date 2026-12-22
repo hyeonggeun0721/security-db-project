@@ -9,10 +9,17 @@ pytest 회귀 스위트 — 마이그레이션 검증절(-- @migrate:verify) 중
   - _connect() 는 그 외 dbname 을 받으면 RuntimeError 를 던진다. "security_db" 는 명시적으로 차단.
   - 테스트/픽스처 어디에도 dbname 을 인자로 바꿀 여지를 두지 않았다.
 
-■ 접속 자격증명: 로컬은 trust 라 불필요. CI(원격/scram)는 libpq 표준 PG* 환경변수
-  (PGHOST/PGPORT/PGUSER/PGPASSWORD)를 psycopg2 가 알아서 읽는다.
+■ 테스트 전용 클러스터에서만 돈다 (1-2): role 은 클러스터 전체 객체라, 스크래치 DB 를 만들며 V016 이
+  다시 실행되면 **같은 클러스터의 운영 role 비밀번호가 V016 값으로 바뀐다**(1-1 에서 발견).
+  그래서 scratch_db 는 어떤 DB 작업보다 먼저 `SHOW cluster_name` 만 실행해 값이 TEST_CLUSTER_NAME
+  ("security_db_test", compose 의 db-test 가 설정)이 아니면 아무것도 바꾸지 않고 pytest.exit 한다.
+  실행은 scripts/run_tests.sh (db-test 를 띄우고 pytest 후 내림).
+
+■ 접속 자격증명: libpq 표준 PG* 환경변수(PGHOST/PGPORT/PGUSER/PGPASSWORD/PGSSLMODE/PGSSLROOTCERT)를
+  psycopg2 가 알아서 읽는다(run_tests.sh / CI 가 db-test 값으로 지정).
 
 ■ 세션 픽스처 scratch_db:
+  0) cluster_name 확인 — 테스트 클러스터가 아니면 즉시 중단(쓰기 전)
   1) security_db_pytest 를 DROP(있으면) 후 CREATE ... TEMPLATE template0
   2) CREATE EXTENSION vector
   3) python3 scripts/migrate.py up --database security_db_pytest --skip-verify
@@ -34,6 +41,7 @@ import pytest
 SCRATCH_DB = "security_db_pytest"
 LIVE_DB_FORBIDDEN = "security_db"     # 라이브 — 절대 접속 금지
 MAINT_DB = "template1"               # CREATE/DROP DATABASE 발행 전용 (항상 존재)
+TEST_CLUSTER_NAME = "security_db_test"   # compose db-test 의 -c cluster_name — 이 클러스터에서만 실행
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
@@ -63,6 +71,24 @@ def _subprocess_env():
     return env
 
 
+def _assert_test_cluster():
+    """어떤 쓰기보다 먼저: 접속한 클러스터가 테스트 전용인지 확인. 아니면 세션 전체를 멈춘다."""
+    conn = _connect(MAINT_DB)
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SHOW cluster_name")
+            name = cur.fetchone()[0]
+    finally:
+        conn.close()
+    if name != TEST_CLUSTER_NAME:
+        pytest.exit(
+            f"안전장치: cluster_name={name!r} — 테스트 전용 클러스터({TEST_CLUSTER_NAME!r})가 아니라 중단한다. "
+            "운영 클러스터에서 돌리면 스크래치 DB 마이그레이션(V016)이 클러스터 전체 role 비밀번호를 바꾼다. "
+            "scripts/run_tests.sh 로 실행할 것.",
+            returncode=2,
+        )
+
+
 def _drop_scratch():
     maint = _connect(MAINT_DB)
     maint.autocommit = True
@@ -80,6 +106,8 @@ def _drop_scratch():
 
 @pytest.fixture(scope="session")
 def scratch_db():
+    # ---------- guard (쓰기 전) ----------
+    _assert_test_cluster()
     # ---------- provision ----------
     _drop_scratch()
     maint = _connect(MAINT_DB)

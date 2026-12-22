@@ -36,6 +36,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from alert_notifier import notify  # noqa: E402
 
 DB_NAME = os.environ.get("PGDATABASE", "security_db")
+# 잡 전용 최소권한 role(V039). 없으면 libpq 기본(PGUSER/OS 사용자) — 비밀번호는 PGPASSFILE(secrets/pgpass)
+DB_USER = os.environ.get("ALERTPOLL_DB_USER") or None
 INCLUDE_SIM = os.environ.get("ALERT_INCLUDE_SIM", "1").strip() not in ("0", "false", "no", "")
 
 
@@ -127,7 +129,7 @@ def main():
     ap.add_argument("--dry-run", action="store_true")
     a = ap.parse_args()
 
-    conn = psycopg2.connect(dbname=a.database)
+    conn = psycopg2.connect(dbname=a.database, user=DB_USER)
     conn.autocommit = False
     try:
         cur = conn.cursor()

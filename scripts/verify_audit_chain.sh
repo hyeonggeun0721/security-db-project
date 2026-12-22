@@ -26,6 +26,10 @@ LOG_DIR="$PROJECT_DIR/logs"
 LOG="$LOG_DIR/audit_verify.log"
 
 PSQL="/opt/homebrew/opt/postgresql@15/bin/psql"
+# 잡 전용 최소권한 role(V039, svc_auditverify). 없으면 libpq 기본(PGUSER/OS 사용자). 비밀번호는 PGPASSFILE.
+# 손상 시 부르는 alert_poller.py 는 ALERTPOLL_DB_USER(svc_alertpoll)를 따로 쓴다.
+USER_ARGS=()
+[ -n "${AUDITVERIFY_DB_USER:-}" ] && USER_ARGS=(-U "$AUDITVERIFY_DB_USER")
 [ -x "$PSQL" ] || PSQL="$(command -v psql)"
 
 # --- 로그 크기 로테이션 (자체 방어) ----------------------------------------
@@ -50,7 +54,7 @@ rotate_log "$LOG"
 TS="$(date '+%Y-%m-%d %H:%M:%S')"
 
 # 깨진 행 수
-BREAKS="$("$PSQL" -d "$DB" -tAc 'SELECT count(*) FROM fn_verify_audit_chain()' 2>>"$LOG")"
+BREAKS="$("$PSQL" ${USER_ARGS[@]+"${USER_ARGS[@]}"} -d "$DB" -tAc 'SELECT count(*) FROM fn_verify_audit_chain()' 2>>"$LOG")"
 RC=$?
 
 if [ "$RC" -ne 0 ] || [ -z "$BREAKS" ]; then
@@ -58,7 +62,7 @@ if [ "$RC" -ne 0 ] || [ -z "$BREAKS" ]; then
     exit 3
 fi
 
-AUDIT_ROWS="$("$PSQL" -d "$DB" -tAc 'SELECT count(*) FROM audit_log' 2>/dev/null)"
+AUDIT_ROWS="$("$PSQL" ${USER_ARGS[@]+"${USER_ARGS[@]}"} -d "$DB" -tAc 'SELECT count(*) FROM audit_log' 2>/dev/null)"
 
 if [ "$BREAKS" -eq 0 ]; then
     echo "$TS  OK    db=$DB  audit_log 행=$AUDIT_ROWS  해시체인 무결 (breaks=0)" >> "$LOG"
@@ -67,7 +71,7 @@ else
     {
         echo "$TS  *** ALERT *** db=$DB  해시체인 손상 감지! breaks=$BREAKS  (audit_log 행=$AUDIT_ROWS)"
         echo "$TS  *** ALERT *** 깨진 지점 상세:"
-        "$PSQL" -d "$DB" -c \
+        "$PSQL" ${USER_ARGS[@]+"${USER_ARGS[@]}"} -d "$DB" -c \
           "SELECT audit_id, problem, left(expected_hash,16) AS expected, left(stored_hash,16) AS stored FROM fn_verify_audit_chain()" \
           2>&1 | sed "s/^/$TS  *** ALERT *** /"
         echo "$TS  *** ALERT *** 조치: 마지막 정상 백업으로 대조, 변경 이력/OS 로그 확인. audit_log 는 append-only 이어야 함."

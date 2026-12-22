@@ -25,6 +25,8 @@ import psycopg2
 from psycopg2.extras import execute_values
 
 DB_NAME = os.environ.get("PGDATABASE", "security_db")   # ETL: 로컬 trust 로 소유자 접속(읽기/쓰기).
+# 잡 전용 최소권한 role(V039). 없으면 libpq 기본(PGUSER/OS 사용자) — 비밀번호는 PGPASSFILE(secrets/pgpass)
+DB_USER = os.environ.get("NVD_DB_USER") or None
 # 운영 시엔 비밀번호를 코드에 넣지 말고 PGPASSWORD/PGUSER/PGHOST 환경변수나 ~/.pgpass(chmod 600) 사용.
 NVD_URL = "https://services.nvd.nist.gov/rest/json/cves/2.0"
 
@@ -110,7 +112,7 @@ ON CONFLICT (cve_id) DO UPDATE SET
 def main():
     print(f"NVD API 키: {'사용 (요청 간 0.6s)' if API_KEY else '미사용 (요청 간 6s)'}")
 
-    conn = psycopg2.connect(dbname=DB_NAME)
+    conn = psycopg2.connect(dbname=DB_NAME, user=DB_USER)
     conn.autocommit = False
     cur = conn.cursor()
 

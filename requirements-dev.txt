@@ -6,7 +6,7 @@
 
 # --- 자동 회귀 테스트 (tests/) ---
 #     스크래치 DB(security_db_pytest)에서만 돈다. 라이브 security_db 는 안 건드린다.
-#     실행:  pytest tests/ -v
+#     실행:  bash scripts/run_tests.sh   (테스트 전용 컨테이너 db-test 에서만 — 운영 클러스터에서 pytest 금지)
 pytest>=7.4
 
 # --- 대시보드 스크린샷 자동화 (scripts/_shoot_dashboard.py) ---

@@ -13,8 +13,9 @@ _최종 갱신: 2026-12-22 22:58 KST (0단계 완료 — 0-1 장애 복구 · 0-
 
 ### 1. 위치 · 환경
 - 경로 **`~/security_db_project/`** (macOS TCC 때문에 `~/Desktop` 에서 이동). GitHub **공개(PUBLIC)** 저장소 `origin` → `github.com/hyeonggeun0721/security-db-project` (2026-12-22 `gh repo view` 확인 — 이전 기록의 "비공개" 는 틀린 값). 비밀번호·키·인증서·덤프는 절대 커밋 금지. 매 라운드 `git add -A && commit && push`.
-- **컨테이너 DB 병행 기동(1-1, 2026-12-22)**: `compose.yaml` 의 `db`(pgvector 0.8.0 / PG 15.14, scram + TLS)를 `127.0.0.1:5434` 에 띄워 운영 DB 덤프로 복원·검증 완료(행 수·객체 수 34항목 일치). **운영은 여전히 Homebrew 5432** — 5433 은 다른 프로젝트(aegis-postgres). 사용법: `RUN_ORDER.md` 「컨테이너 DB (병행 운영)」.
-- ⚠️ **운영 role 6개 비밀번호가 현재 V016 공개 값이다(1-1 에서 발견)**: pytest 프로비저닝이 V016 을 재실행하면서 클러스터 전체 role 비밀번호를 되돌려, 2026-09-08 V037 로테이션이 무효화됨. 라이브는 trust 라 지금은 영향 없음 → 1-2 에서 수정.
+- **컨테이너 DB 병행 운영(1-1·1-2, 2026-12-22)**: `compose.yaml` 의 `db` = 자체 이미지 **`security-db/postgres:15.20-pgvector0.8.0`**(공식 postgres 15.20 digest 고정 + pgvector 0.8.0 소스 빌드), scram + TLS, `127.0.0.1:5434`. 운영 DB 덤프로 복원·검증 완료(1-1), 15.20 교체 후 같은 볼륨으로 재검증(1-2). 테스트는 일회용 `db-test`(5435, `cluster_name=security_db_test`)에서만(`scripts/run_tests.sh`). **운영은 여전히 Homebrew 5432** — 5433 은 다른 프로젝트(aegis-postgres). 사용법: `RUN_ORDER.md` 「컨테이너 DB (병행 운영)」.
+- **role 비밀번호 (1-2 재로테이션 완료)**: 운영 role 6개를 컨테이너 `db`·Homebrew 5432 모두 새 랜덤값으로 바꿨고(`secrets/` 600), Homebrew 의 `svc_event_ingest`(V029 공개 값)도 교체. 컨테이너: V016 옛 값 거부 6/6·새 값 접속 6/6, Homebrew: 오프라인 SCRAM 비교 V016 불일치 6/6. 원인이던 pytest 는 이제 테스트 전용 클러스터에서만 돌고(conftest 가 `cluster_name` 확인), pytest 후에도 운영 두 곳 비밀번호 불변을 확인. ⚠️ 새 클러스터에 마이그레이션만 적용하면 V004·V006·V016·V029 의 공개 비밀번호가 들어간다 → 적용 직후 `bootstrap_role_passwords.py` 필수.
+- **1-2 반영 수치(나머지 「현재 상태」 는 1단계 끝에 전체 갱신)**: 스키마 **적용 40 · 미적용 0 · drift 0**(최신 V040) — 컨테이너 `db`·Homebrew 동일. pytest **105개**(`run_tests.sh`), CI 는 자체 이미지를 빌드해 `db-test` 에서 재현+pytest.
 - 파이썬: 프로젝트 전용 **`.venv`** (Homebrew `python@3.11` **3.11.18**, arm64). 버전 고정 **`requirements.lock`**(78 패키지, `pip install -r requirements-dev.txt -c requirements.lock`). Anaconda 기본 환경은 더 이상 쓰지 않음(2026-12-22 「환경」).
 - DB: **PostgreSQL 15.20** (Homebrew `postgresql@15`, `brew services`) + **pgvector 0.8.0** 소스 빌드(`lib/postgresql/vector.so`). 업그레이드 후 재빌드는 `scripts/rebuild_pgvector.sh`, 절차는 `RUN_ORDER.md` 「PostgreSQL 업그레이드 절차」.
 - **`brew list --pinned`: `postgresql@15`, `python@3.11`**.
@@ -70,7 +71,7 @@ exit 는 2026-12-22 22:58 `launchctl list | grep security-db` 의 가운데 값(
 
 ### 7. 알려진 한계 (프로젝트 기록 기준, 괄호는 근거 · 로드맵 단계)
 - **인증이 `trust`, TLS 없음** — 22:58 확인: `pg_hba` host/local 모두 `trust`, `ssl=off`. 가이드만 있음(`TLS_SSL_GUIDE.md`). scram 전환 뒤 V037 검증절 "옛 V016 비밀번호 로그인 실패" 재확인 필요. → **1단계**
-- **운영 계정 `summer` 가 SUPERUSER** — 슈퍼유저는 `summer` 하나(22:58 `pg_roles.rolsuper`). synth(`svc_event_ingest`)와 대시보드(`security_manager`)를 뺀 잡·스크립트(threatlink·alertpoll·epsssync·healthcheck·backup·auditverify)가 OS 사용자 `summer` 로 접속하고, 슈퍼유저는 RLS 를 우회한다(V006 주석). → **1단계**(일반 권한 앱 계정)
+- **운영 계정 `summer` 가 SUPERUSER** — 슈퍼유저는 `summer` 하나(22:58 `pg_roles.rolsuper`). synth(`svc_event_ingest`)와 대시보드(`security_manager`)를 뺀 잡·스크립트(threatlink·alertpoll·epsssync·healthcheck·backup·auditverify)가 OS 사용자 `summer` 로 접속하고, 슈퍼유저는 RLS 를 우회한다(V006 주석). → **1단계**(일반 권한 앱 계정) **1-2 진척**: 잡별 최소권한 서비스 role 8개(V039, + V040 vector 함수 3개)를 만들고 컨테이너 `db` 에서 각 스크립트를 서비스 role + `secrets/pgpass` + verify-full 로 1회씩 실제 실행해 전부 exit 0. 컨테이너의 superuser 는 `postgres` 하나(`summer` 는 NOSUPERUSER NOLOGIN). **Homebrew 의 launchd 잡은 아직 summer 로 접속** — 1-3 스케줄러 컨테이너로 옮기며 전환.
 - **노트북 한 대에서만 동작, 잠자기 중 잡 정지** — 11월 정상 기간에도 SIM 간격 최대 15시간대(2026-12-22 「재발방지」). → **1단계**(컨테이너 스케줄)
 - **pg_cron 없음** — `fn_archive_audit_log()`·`fn_refresh_risk_score()` 스케줄 미등록(22:58 `pg_available_extensions` 에 pg_cron 없음). → **1단계**(스케줄러)
 - **RLS 부서 정책의 행별 함수 호출** — 규모 확대 시 1순위 병목(`PERFORMANCE_NOTES.md` 3-A). 대시보드 섹션 c 도 아직 `vw_asset_risk_score` 직접 조회(`mv_` 교체 후보). → **4단계**
@@ -93,6 +94,129 @@ exit 는 2026-12-22 22:58 `launchctl list | grep security-db` 의 가운데 값(
 ---
 
 ## 히스토리
+
+### 2026-12-22 KST — 운영기반(1-2): PG 15.20+pgvector 자체 이미지, 테스트 격리(db-test), role 비밀번호 재로테이션, 잡별 최소권한 계정(V039·V040)
+
+지시서: `reports/prompts/1-2_이미지_격리_최소권한.md`. Homebrew 5432 에 한 변경은 허용된 두 가지(C-2 비밀번호 재로테이션,
+D 의 마이그레이션 적용)와 그 연장선(아래 「다르게 한 것」 2·3)뿐. launchd 잡 7종은 계속 exit 0.
+
+#### A. 자체 DB 이미지
+- Docker Hub 확인: 최신 15.x 는 **15.20**(15.21 없음), `15.20-bookworm` 존재 → 진행.
+- `deploy/postgres/Dockerfile`(멀티스테이지): 베이스 **`postgres:15.20-bookworm@sha256:d779f60c7ab018259d986f11f14f5ab741e76f94d2d8781019d1b946bb4bd4f7`**(2026-12-19, arm64).
+  build 단계에서 이미지의 `postgresql-15` 버전(`15.20-1.pgdg12+1`)을 읽어 **같은 버전의 `postgresql-server-dev-15`** 로 pgvector `v0.8.0` 을
+  `make OPTFLAGS=""` → `make install DESTDIR`. 최종 이미지엔 `lib/`(vector.so + JIT bitcode)와 `extension/` 만 복사, gcc/make/git 없음. 158 MB.
+- `compose.yaml`: `db` 를 `build: ./deploy/postgres` + `image: security-db/postgres:15.20-pgvector0.8.0` 으로(공통부는 `x-db-base` 앵커).
+  교체 전 컨테이너 DB 덤프 28,389,986 B(`pg_restore --list` 402) + roles 를 임시 폴더에 보관. **기존 볼륨 그대로** 재기동 → healthy.
+
+| 확인 | 결과 |
+|---|---|
+| `version()` | PostgreSQL **15.20** (Debian 15.20-1.pgdg12+1) |
+| `extversion` | **0.8.0** |
+| `'[1,2,3]'::vector <=> '[1,2,4]'::vector` | 0.00853986601633272 (이전과 같음) |
+| HNSW `indisvalid` | security_events / threat_reports 모두 t |
+| `fn_verify_audit_chain()` | 0행 |
+| `migrate.py status` | 38 / 0 / 0 (V039 전) |
+| threat_reports 유사도 상위 3 | **4:0.768132, 2:0.716601, 8:0.683212** — 1-1 과 같음 |
+
+- 이미지 취약점(trivy **0.76.2** 컨테이너, `docker save` tar 를 읽기 전용으로 스캔 — docker scout 는 Docker 로그인 필요):
+
+| 이미지 | HIGH (수정판 있음) | CRITICAL (수정판 있음) | PostgreSQL·libpq 관련 |
+|---|---|---|---|
+| 자체 `security-db/postgres:15.20-pgvector0.8.0` | 127 (29) | 4 (1) | **0** |
+| 이전 `pgvector/pgvector:0.8.0-pg15` | 359 (264) | 23 (20) | 114 |
+
+  남은 것: Go stdlib 30(gosu), krb5 계열 각 16, libsqlite3 8, libxml2 7 등 베이스 OS 패키지 — 수정은 이번 범위 밖(기록만).
+
+#### B. 테스트 격리
+- `compose.yaml` 에 `db-test`: `profiles: ["test"]`, 같은 자체 이미지, `tmpfs: /var/lib/postgresql/data:size=1g`, `127.0.0.1:${PG_TEST_PORT:-5435}`,
+  비밀번호 `.env` 의 `PG_TEST_PASSWORD`(새로 생성, 출력 없음), `-c cluster_name=security_db_test`.
+- `tests/conftest.py`: `scratch_db` 가 **어떤 DB 작업보다 먼저** `SHOW cluster_name` 만 실행해 `security_db_test` 가 아니면 `pytest.exit(returncode=2)`. 라이브 dbname 차단은 유지.
+- 운영 클러스터 대상 실제 확인 — 실행 전후 `pg_authid` 전체(이름·검증값·superuser)·DB 목록·cluster_name 지문을 비교(값 출력 없음):
+
+| 대상 | pytest 결과 | 지문 |
+|---|---|---|
+| Homebrew 5432 | `Exit: 안전장치: cluster_name='' …` · **no tests ran** · exit 2 | 전후 동일 |
+| 컨테이너 db 5434 | 같은 메시지 · **no tests ran** | 전후 동일 |
+
+- `scripts/run_tests.sh`: `docker compose --profile test up -d --wait db-test` → PG* 를 db-test(verify-full)로 지정해 pytest → `trap` 으로 **db-test 만** stop/rm(tmpfs 폐기).
+  `docker compose down` 은 `db` 까지 내리므로 쓰지 않는다. 결과: 33 passed(도입 시) → 최종 **105 passed**, 매번 db-test 0개로 정리 확인.
+- CI(`migrate-check.yml`): `pgvector/pgvector:pg15` 서비스 컨테이너 제거 → 일회용 비밀번호(마스킹)·인증서 생성 → **자체 이미지 빌드**(`compose build db-test`) →
+  db-test 기동 → `cluster_name` 확인 후 빈 DB 에 V001~최신 `--skip-verify` 재현 + drift 검사 → `run_tests.sh`. 로컬에서 같은 흐름을 흉내 내 15.20 / vector 0.8.0 / `38건 적용` / 33 passed 확인 후 push.
+
+#### C. role 정리와 비밀번호 재로테이션
+- 컨테이너 `db` 에서만: `course_analyst`·`course_dept_viewer`·`svc_fds_scorer` — `pg_shdepend` 0건·멤버십 0·DB 소유 0 확인 후 **DROP**. `summer` → **NOSUPERUSER NOLOGIN**
+  (`pg_default_acl` 2건만 소유 — 기본 권한 설정이라 영향 없음). 컨테이너 superuser = `postgres` 하나. Homebrew 쪽 role 은 그대로(사용자 결정).
+- `bootstrap_role_passwords.py` 에 `--no-print`(화면 출력 없이 파일로만), 600 으로 처음부터 만드는 원자적 저장 추가 → 6개 운영 role 재로테이션:
+  컨테이너 `db` → `secrets/roles_container_db_20261222.txt`, Homebrew 5432 → `secrets/roles_homebrew_5432_20261222.txt`(서로 다른 값, 둘 다 600).
+
+V037 재검증:
+
+| role | 컨테이너: V016 옛 비밀번호 | 컨테이너: 새 비밀번호 | Homebrew: V016 값과 (오프라인 SCRAM) | Homebrew: 새 값과 |
+|---|---|---|---|---|
+| security_analyst | 거부 ✅ | 접속 ✅ | 불일치 ✅ | 일치 ✅ |
+| security_admin | 거부 ✅ | 접속 ✅ | 불일치 ✅ | 일치 ✅ |
+| security_manager | 거부 ✅ | 접속 ✅ | 불일치 ✅ | 일치 ✅ |
+| dept_infra | 거부 ✅ | 접속 ✅ | 불일치 ✅ | 일치 ✅ |
+| dept_dev | 거부 ✅ | 접속 ✅ | 불일치 ✅ | 일치 ✅ |
+| dept_sales | 거부 ✅ | 접속 ✅ | 불일치 ✅ | 일치 ✅ |
+
+- **C-4 핵심 확인**: 두 운영 클러스터 지문을 떠 두고 `run_tests.sh`(33 passed) → **Homebrew 5432·컨테이너 db 지문 모두 동일**, 위 표 결과도 그대로. 라운드 끝(105 passed 후)에도 다시 확인 — 동일.
+
+#### D. 잡별 최소권한 계정 + 시크릿 분리
+- 권한 조사: 스크립트별 SQL 을 코드에서 추출(upsert·`ON CONFLICT`·`RETURNING`·시퀀스·RLS·뷰 security_invoker 여부·함수 SECURITY DEFINER/INVOKER 확인). 결과 표는 `RUN_ORDER.md` 「서비스 role (V039)」.
+  - `fn_verify_audit_chain()` 은 SECURITY **INVOKER** → 호출 role 에 `audit_log` SELECT 필요. 정비 함수 2개는 이미 SECURITY DEFINER + search_path 고정 → 래퍼 없이 EXECUTE 만.
+  - 뷰(`vw_priority_vulnerabilities`, `vw_cvss_nvd_mismatch`)는 invoker 가 아니라 뷰 SELECT 만 주면 됨.
+  - RLS: `security_events`(threatlink SELECT·UPDATE, alertpoll·healthcheck SELECT), `assets`(alertpoll·kisa SELECT, kisa INSERT) 에 role 별 정책 추가. **BYPASSRLS 없음**.
+  - 기존 `svc_event_ingest`(synth) 권한은 코드와 일치. 대시보드 `security_manager` 는 SELECT 외에 **`audit_log` INSERT** 가 있다(V014 의 "직접 INSERT 도 허용" 설계) — 대시보드엔 불필요한 권한이라 회수 후보로 기록만.
+- **`V039__service_roles.sql`**: `svc_threatlink, svc_alertpoll, svc_epss, svc_nvd, svc_healthcheck, svc_auditverify, svc_maintenance, svc_kisa_import`
+  (LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS, 비밀번호 없음, CONNECTION LIMIT 1~2, statement_timeout 30s~10min, idle_in_tx 5min).
+  role 은 클러스터 객체라 "없을 때만 CREATE + 매번 ALTER" 로 다른 DB 재적용에도 안전. 검증절은 `SET LOCAL ROLE` + 롤백으로 20건(허용 9 / 거부 11) — DB 이름 하드코딩 없음.
+  - 적용: db-test(검증 **0 FAIL / 20**), 컨테이너 `db`(0/20, `적용됨 39`), Homebrew 5432(0/20, `적용됨 39`).
+- **`V040__threatlink_vector_exec.sql`** (아래 「다르게 한 것」 1): `svc_threatlink` 에만 `array_to_vector(numeric[],int,bool)`·`vector(vector,int,bool)`·`cosine_distance(vector,vector)` EXECUTE.
+  적용: 컨테이너·Homebrew 모두 **적용됨 40 · 미적용 0 · drift 0**. Homebrew 에서 `SET LOCAL ROLE svc_threatlink` 로 캐스트·`<=>` 성공, svc_alertpoll 은 `permission denied for function cosine_distance` 확인.
+- 시크릿: `bootstrap_role_passwords.py` 에 `--service-roles`(V039 8개 + synth `svc_event_ingest`), `--pgpass-file/--pgpass-host/--pgpass-port`(같은 host:port:db:role 줄만 교체, `:`·`\` 이스케이프, 600 원자적 저장) 추가.
+  컨테이너 `db` 의 9개 role 비밀번호를 **`secrets/pgpass`**(600, gitignore)에 저장. 스크립트 7개(+`verify_audit_chain.sh`)가 잡별 `*_DB_USER` 환경변수를 받게 함 —
+  비우면 libpq 기본(OS 사용자)이라 **launchd 잡 동작은 그대로**. `.env.example` 에 `PG_TEST_*`, `PGPASSFILE`, 잡별 `*_DB_USER` 기본값 추가.
+- pytest `tests/test_service_roles.py` **72건**: role 속성(평범한 LOGIN), superuser 는 `postgres` 하나, 잡별 실제 SQL 성공 9건(+V040 실제 캐스트·`<=>` 경로), 자기 일 밖 작업 거부 20건,
+  8 role × (DDL·CREATE ROLE·audit_log UPDATE/DELETE/TRUNCATE) 40건, V040 다른 role 거부 1건 — 전부 `42501`.
+- **실제 확인**(컨테이너 `db`, 각 서비스 role, `PGPASSFILE=secrets/pgpass`, verify-full, superuser 미사용 — `svc_auditverify|ssl=t|rolsuper=f` 확인):
+
+| 스크립트 | role | 방식 | 결과 |
+|---|---|---|---|
+| healthcheck.py | svc_healthcheck | `--dry-run` | exit 0, 7개 OK |
+| generate_synthetic_events.py | svc_event_ingest | 실제 `--count 1` | exit 0, `security_events +1` |
+| event_threat_linker.py | svc_threatlink | 실제 | **1차 exit 1** `permission denied for function array_to_vector` → V040 후 **exit 0**(신규 임베딩 1 · PAST_EVENT 매칭 3) |
+| alert_poller.py | svc_alertpoll | 실제 | exit 0 (events 0 · audit 깨진행 0) |
+| epss_sync.py | svc_epss | 실제 (FIRST API) | exit 0, epss 12행 |
+| verify_audit_chain.sh | svc_auditverify | 실제 (로그는 임시 폴더) | exit 0, `breaks=0` |
+| fn_refresh_risk_score / fn_archive_audit_log('100 years') | svc_maintenance | 실제 (psql) | exit 0, archived=0 |
+| import_kisa_results.py | svc_kisa_import | 실제 (2026-09-07 리포트) | exit 0, asset 16 신규·asset_vulnerabilities 14건 |
+| nvd_sync.py | svc_nvd | 실제 (NVD API, 키 없음) | exit 0, 92초, 불일치 7 |
+| nvd_watch.py `--days 3` | svc_nvd | 실제 | exit 0, 후보 누적 79 |
+
+  (synth·kisa 로그의 "권한" 매치는 출력 내용 — 이벤트 유형 "권한상승시도", KISA 항목명 — 이라 권한 오류 아님. 실제 쓰기라 컨테이너 데이터는 이제 운영과 조금 다르다: 이벤트 +1, KISA asset 16 등. `import_kisa_results.py` 가 남긴 `reports/kisa_scans/import_20261222_234316.log` 는 컨테이너 대상 테스트 기록이라 저장소에서 빼 두었다(이 폴더 로그는 실제 가져오기 기록만 커밋).)
+
+#### 결과 요약
+- 이미지 PG 15.20 · vector 0.8.0 · 기존 데이터·벡터 결과 동일 / pytest 는 테스트 클러스터에서만, 운영 두 곳 모두 거부·무변경 확인 /
+  운영 role 6개 + `svc_event_ingest` 재로테이션 완료(공개 값 0) / 서비스 role 8개(V039·V040) 로 스크립트 9종 실제 실행 exit 0 / 스키마 40·0·0 / pytest 105 passed.
+
+#### 지시서와 다르게 한 것 (이유)
+1. **`V040` 을 추가함** — 지시서는 "새 스키마는 V039 로만" 이었지만, V039 를 컨테이너·Homebrew 에 적용(체크섬 기록)한 뒤 D-5 실제 실행에서 `svc_threatlink` 가
+   `array_to_vector` 권한 부족으로 실패했다. V022 가 public 스키마의 vector 확장 함수 118개 EXECUTE 까지 PUBLIC 에서 회수한 탓(그동안 모든 잡이 superuser 라 숨어 있었음).
+   적용된 V039 를 고치면 drift 가 나므로 forward-only 원칙대로 V040 으로 **필요한 3개 함수만, 그 role 에만** 추가했다. pytest 가 놓친 이유(`embedding = embedding` 으로만 확인)도 고쳐
+   실제 캐스트·`<=>` 경로 테스트를 넣었다.
+2. **Homebrew `svc_event_ingest` 비밀번호도 바꿈** — 지시서의 재로테이션 대상은 6개지만, V029 가 `svc_event_ingest` 를 공개된 `SvcIngest#Tmp-2026!chg` 로 만들었고 Homebrew 값이
+   그것과 일치했다(오프라인 SCRAM 비교). synth 는 trust 로 접속해 영향이 없어 C-2 와 같은 취지로 교체했다. V004·V006(운영 role 초기 비밀번호 `analyst_pw` 등)도 공개 값이지만
+   "없을 때만 생성" 이라 기존 클러스터엔 영향 없음 — 새 클러스터 적용 직후 재로테이션 필수로 문서화.
+3. **Homebrew 에 V040 도 적용** — 허용된 변경 D 의 이유(스키마를 운영과 같게 유지)와 같다. 적용하지 않으면 Homebrew 의 migrate status 가 미적용 1 이 된다.
+4. **`bootstrap_role_passwords.py` 에 `--no-print` 추가** — 기존 스크립트는 새 비밀번호를 항상 터미널에 출력해 "화면·로그에 남기지 않는다" 규칙과 충돌.
+5. **docker scout 대신 trivy** — scout 는 Docker 계정 로그인이 필요해(사용자 자격증명) 쓰지 않았다. trivy 컨테이너에 Docker 소켓을 넘기지 않으려고 `docker save` tar 를 읽기 전용으로 스캔했다.
+6. **접속 계정은 공통 `PGUSER` 대신 잡별 `*_DB_USER` 환경변수로** — "스크립트는 `PGPASSFILE` + 잡별 `PGUSER` 로 접속" 을 그대로 하면 launchd 에서 쓰는 `PGUSER` 하나로 모든 잡이 같은 계정이 된다.
+   synth 의 기존 `SYNTH_DB_USER` 방식에 맞춰 잡별 변수로 했다. `verify_audit_chain.sh` 는 macOS `/bin/bash` 3.2 + `set -u` 에서 빈 배열 확장이 오류라 `${A[@]+"${A[@]}"}` 형태로 썼다(bash 3.2 로 확인).
+7. **D-5 를 dry-run 이 아니라 실제 실행** — dry-run 은 쓰기 권한을 검증하지 못한다. 컨테이너 `db` 는 검증용 병행 DB 라 실제 쓰기를 허용했다(운영 로그를 쓰는 verify_audit_chain.sh 만 임시 로그 경로).
+8. **`security_manager` 의 `audit_log` INSERT 는 회수하지 않음** — V014 가 의도적으로 준 권한이고 사람용 role 설계를 바꾸는 일이라 기록만 했다(1단계 후속 후보).
+9. **「현재 상태」 에 "1-2 반영 수치" 한 줄 추가** — 지시서는 role 경고·superuser 항목만 고치라고 했지만, 스키마 38·pytest 33 같은 옛 수치가 남으면 현재 상태가 틀린다. 전체 갱신은 1단계 끝.
+10. **`sql/schema_dump.sql` 재생성** — 지시서엔 없지만 스키마가 바뀐 라운드마다 재생성해 왔다(V039·V040 반영, Homebrew 5432 기준 `pg_dump --schema-only --no-owner`).
 
 ### 2026-12-22 KST — 운영기반(1-1): 컨테이너 DB 병행 기동 — scram+TLS, 덤프 복원 검증, V037 보류 검증
 

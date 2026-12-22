@@ -41,6 +41,8 @@ from sentence_transformers import SentenceTransformer
 import psycopg2
 
 DB_NAME = os.environ.get("PGDATABASE", "security_db")   # 로컬 trust 인증이라 비밀번호 불필요.
+# 잡 전용 최소권한 role(V039). 없으면 libpq 기본(PGUSER/OS 사용자) — 비밀번호는 PGPASSFILE(secrets/pgpass)
+DB_USER = os.environ.get("THREATLINK_DB_USER") or None
 MODEL_NAME = "jhgan/ko-sroberta-multitask"               # threat_reports.embedding 과 동일 모델(768차원).
 # 2026-09-08 V035 에서 all-MiniLM-L6-v2(384차원)에서 교체 — 다국어 범용 모델이 한국어 보안
 # 이벤트 문장을 주제가 맞는 threat_reports 와 정렬하지 못해(report 5 커버리지 공백) 한국어
@@ -190,7 +192,7 @@ def main():
     ap.add_argument("--dry-run", action="store_true", help="DB 반영 없이 임베딩/매칭 결과만 출력")
     args = ap.parse_args()
 
-    conn = psycopg2.connect(dbname=DB_NAME)
+    conn = psycopg2.connect(dbname=DB_NAME, user=DB_USER)
 
     print("임베딩 모델 로딩 중... (최초 1회는 모델 다운로드로 몇 분 걸릴 수 있음)")
     model = SentenceTransformer(MODEL_NAME)

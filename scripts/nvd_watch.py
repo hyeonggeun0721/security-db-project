@@ -22,6 +22,8 @@ import psycopg2
 from psycopg2.extras import execute_values
 
 DB_NAME = os.environ.get("PGDATABASE", "security_db")   # 자격증명은 PGPASSWORD/PGUSER 환경변수나 ~/.pgpass 사용
+# 잡 전용 최소권한 role(V039). 없으면 libpq 기본(PGUSER/OS 사용자) — 비밀번호는 PGPASSFILE(secrets/pgpass)
+DB_USER = os.environ.get("NVD_DB_USER") or None
 NVD_URL = "https://services.nvd.nist.gov/rest/json/cves/2.0"
 
 API_KEY = os.environ.get("NVD_API_KEY", "").strip()
@@ -111,7 +113,7 @@ def main():
     print(f"조회 구간: {start:%Y-%m-%d} ~ {end:%Y-%m-%d} ({args.days}일)")
     print(f"키워드 {len(KEYWORDS)}개: {', '.join(KEYWORDS)}\n")
 
-    conn = psycopg2.connect(dbname=DB_NAME)
+    conn = psycopg2.connect(dbname=DB_NAME, user=DB_USER)
     cur = conn.cursor()
     cur.execute("SELECT cve_id FROM vulnerabilities WHERE cve_id IS NOT NULL")
     known = {row[0] for row in cur.fetchall()}

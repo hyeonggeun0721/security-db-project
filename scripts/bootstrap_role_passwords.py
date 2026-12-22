@@ -30,6 +30,14 @@ bootstrap_role_passwords.py — 운영 role 6종의 비밀번호를 암호학적
   python3 scripts/bootstrap_role_passwords.py                  # 6종 로테이션, 새 비밀번호를 터미널에 1회만 출력
   python3 scripts/bootstrap_role_passwords.py --roles security_admin dept_infra
   python3 scripts/bootstrap_role_passwords.py --save-to-file secrets/roles_2026-09-08.txt
+  python3 scripts/bootstrap_role_passwords.py --save-to-file secrets/roles_x.txt --no-print   # 화면 출력 없이 파일(600)로만
+
+  # 잡별 서비스 role(V039 + synth 의 svc_event_ingest) — libpq 표준 pgpass 로 저장
+  PGHOST=localhost PGPORT=5434 PGUSER=postgres PGSSLMODE=verify-full PGSSLROOTCERT=deploy/certs/ca.crt \
+    python3 scripts/bootstrap_role_passwords.py --service-roles \
+      --pgpass-file secrets/pgpass --pgpass-host localhost --pgpass-port 5434 --no-print
+  → secrets/pgpass(600) 의 해당 host:port:db:role 줄만 교체(다른 줄 유지). 스크립트는
+    PGPASSFILE=secrets/pgpass + 잡별 *_DB_USER 로 접속한다(.env.example). 1-3 스케줄러 컨테이너에 secret 으로 마운트.
 
   기본은 파일로 저장하지 않는다. 출력된 비밀번호를 즉시 비밀번호 관리자(1Password 등)에
   넣어야 하며, 스크립트를 다시 돌리기 전에는 재조회할 수 없다.
@@ -53,7 +61,54 @@ DEFAULT_ROLES = [
     "dept_sales",
 ]
 
+# 잡별 최소권한 role: V039 8개 + synth(V029). --service-roles 로 대상 지정
+SERVICE_ROLES = [
+    "svc_event_ingest",
+    "svc_threatlink",
+    "svc_alertpoll",
+    "svc_epss",
+    "svc_nvd",
+    "svc_healthcheck",
+    "svc_auditverify",
+    "svc_maintenance",
+    "svc_kisa_import",
+]
+
 DB_NAME = os.environ.get("PGDATABASE", "security_db")
+
+
+def _pgpass_escape(v: str) -> str:
+    """pgpass 필드 이스케이프 (\\ 와 : )."""
+    return v.replace("\\", "\\\\").replace(":", "\\:")
+
+
+def _write_secret_file(path: str, text: str):
+    """600 으로 처음부터 만들고 원자적으로 교체(쓰다 죽어도 기존 파일 온전)."""
+    d = os.path.dirname(os.path.abspath(path)) or "."
+    os.makedirs(d, mode=0o700, exist_ok=True)
+    tmp = path + ".tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(text)
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, path)
+
+
+def update_pgpass(path, host, port, database, generated):
+    """pgpass 의 (host, port, db, role) 이 같은 줄만 새 값으로 바꾸고 나머지 줄은 그대로 둔다."""
+    keep = []
+    if os.path.exists(path):
+        for line in open(path):
+            parts = line.rstrip("\n").split(":")
+            if len(parts) >= 5 and parts[0] == host and parts[1] == str(port) and parts[2] == database \
+                    and parts[3] in generated:
+                continue
+            keep.append(line if line.endswith("\n") else line + "\n")
+    if not keep:
+        keep.append("# libpq pgpass — host:port:database:username:password (bootstrap_role_passwords.py 관리, 커밋 금지)\n")
+    for role, pw in generated.items():
+        keep.append(f"{host}:{port}:{database}:{role}:{_pgpass_escape(pw)}\n")
+    _write_secret_file(path, "".join(keep))
 
 
 def _git_ignored(path: str) -> bool:
@@ -77,14 +132,28 @@ def main():
         description="운영 role 비밀번호를 암호학적 랜덤값으로 로테이션",
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
-    ap.add_argument("--roles", nargs="+", default=DEFAULT_ROLES,
+    ap.add_argument("--roles", nargs="+", default=None,
                     help=f"대상 role (기본: {' '.join(DEFAULT_ROLES)})")
+    ap.add_argument("--service-roles", action="store_true",
+                    help=f"잡별 서비스 role 대상: {' '.join(SERVICE_ROLES)}")
+    ap.add_argument("--pgpass-file", metavar="PATH", default=None,
+                    help="libpq pgpass 형식으로 저장/갱신 (.gitignore 로 걸린 위치만, 600)")
+    ap.add_argument("--pgpass-host", default=os.environ.get("PGHOST", "localhost"))
+    ap.add_argument("--pgpass-port", default=os.environ.get("PGPORT", "5432"))
     ap.add_argument("--database", default=DB_NAME)
     ap.add_argument("--dry-run", action="store_true",
                     help="대상 role 만 출력하고 비밀번호 생성/변경을 하지 않음")
     ap.add_argument("--save-to-file", metavar="PATH", default=None,
                     help="생성된 비밀번호를 이 경로에 저장 (.gitignore 로 걸린 위치만 허용)")
+    ap.add_argument("--no-print", action="store_true",
+                    help="새 비밀번호를 화면에 출력하지 않음 (--save-to-file 필수). 터미널 스크롤백·로그에 남기지 않을 때")
     a = ap.parse_args()
+
+    if a.roles and a.service_roles:
+        sys.exit("거부: --roles 와 --service-roles 는 함께 쓸 수 없다")
+    a.roles = a.roles or (SERVICE_ROLES if a.service_roles else DEFAULT_ROLES)
+    if a.no_print and not (a.save_to_file or a.pgpass_file):
+        sys.exit("거부: --no-print 는 --save-to-file 또는 --pgpass-file 과 함께 써야 한다(아니면 비밀번호를 영영 알 수 없음)")
 
     if a.dry_run:
         print(f"[dry-run] DB={a.database}  로테이션 대상 {len(a.roles)}개:")
@@ -93,6 +162,9 @@ def main():
         print("\n[dry-run] 실제 비밀번호 생성/변경은 하지 않았습니다.")
         return
 
+    for path in (a.save_to_file, a.pgpass_file):
+        if path and not _git_ignored(path):
+            sys.exit(f"거부: 저장 경로 '{path}' 가 .gitignore 로 걸려 있지 않습니다. secrets/ 같은 무시 위치를 쓰세요.")
     if a.save_to_file and not _git_ignored(a.save_to_file):
         sys.exit(
             f"거부: --save-to-file 경로 '{a.save_to_file}' 가 .gitignore 로 걸려 있지 않습니다.\n"
@@ -133,24 +205,28 @@ def main():
         conn.close()
 
     print(f"✔ DB={a.database}  {len(generated)}개 role 비밀번호 로테이션 완료 "
-          f"(scram-sha-256 검증자로 저장됨).\n")
-    print("=" * 68)
-    print("아래 비밀번호는 지금 이 화면에서만 볼 수 있습니다. 다시 조회 불가.")
-    print("즉시 비밀번호 관리자(1Password 등)에 저장하세요.")
-    print("=" * 68)
-    for role, pw in generated.items():
-        print(f"  {role:<18} {pw}")
-    print("=" * 68)
+          f"(scram-sha-256 검증자로 저장됨): {', '.join(generated)}\n")
+    if not a.no_print:
+        print("=" * 68)
+        print("아래 비밀번호는 지금 이 화면에서만 볼 수 있습니다. 다시 조회 불가.")
+        print("즉시 비밀번호 관리자(1Password 등)에 저장하세요.")
+        print("=" * 68)
+        for role, pw in generated.items():
+            print(f"  {role:<18} {pw}")
+        print("=" * 68)
 
     if a.save_to_file:
-        os.makedirs(os.path.dirname(os.path.abspath(a.save_to_file)) or ".", exist_ok=True)
-        with open(a.save_to_file, "w") as f:
-            f.write("# security_db 운영 role 비밀번호 (bootstrap_role_passwords.py 생성)\n")
-            f.write("# 이 파일은 .gitignore 로 제외됨. 관리자에 옮긴 뒤 삭제 권장.\n")
-            for role, pw in generated.items():
-                f.write(f"{role}\t{pw}\n")
-        os.chmod(a.save_to_file, 0o600)
-        print(f"\n(저장됨: {a.save_to_file}, chmod 600 — 관리자에 옮긴 뒤 삭제 권장)")
+        # 처음부터 600 으로 만든다(쓴 뒤 chmod 하면 그 사이 다른 사용자가 읽을 틈이 생김)
+        _write_secret_file(a.save_to_file,
+                           "# security_db 운영 role 비밀번호 (bootstrap_role_passwords.py 생성)\n"
+                           "# 이 파일은 .gitignore 로 제외됨. 관리자에 옮긴 뒤 삭제 권장.\n"
+                           + "".join(f"{role}\t{pw}\n" for role, pw in generated.items()))
+        print(f"(저장됨: {a.save_to_file}, chmod 600 — 관리자에 옮긴 뒤 삭제 권장)")
+
+    if a.pgpass_file:
+        update_pgpass(a.pgpass_file, a.pgpass_host, a.pgpass_port, a.database, generated)
+        print(f"(pgpass 갱신: {a.pgpass_file} — {a.pgpass_host}:{a.pgpass_port}:{a.database} 의 "
+              f"{len(generated)}개 role 줄, chmod 600)")
 
     print("\n다음 단계: sql/V037__rotate_exposed_role_passwords.sql 을 migrate.py 로 적용해")
     print("           'V016 값은 폐기됨' 을 스키마(role 코멘트)에 기록하세요.")

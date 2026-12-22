@@ -2,7 +2,7 @@
 -- PostgreSQL database dump
 --
 
-\restrict Ito0J6cqmuFQU6wYAcahkdgloPDGpv8lcI2mhiC3BR7nK7OFfYppuXjDYotlHhC
+\restrict JwFkvybb4tI8qixfcaAFOzXQWuGNHlRRo7k6xX7qtwkdSgotTtiiD8D1fOnrIet
 
 -- Dumped from database version 15.20 (Homebrew)
 -- Dumped by pg_dump version 15.20 (Homebrew)
@@ -1964,7 +1964,7 @@ CREATE POLICY p_assets_dept_scope ON public.assets FOR SELECT TO dept_infra, dep
 -- Name: assets p_assets_rbac_all; Type: POLICY; Schema: public; Owner: -
 --
 
-CREATE POLICY p_assets_rbac_all ON public.assets TO security_analyst, security_manager, security_admin USING (true) WITH CHECK (true);
+CREATE POLICY p_assets_rbac_all ON public.assets TO security_analyst, security_admin, security_manager USING (true) WITH CHECK (true);
 
 
 --
@@ -1972,6 +1972,20 @@ CREATE POLICY p_assets_rbac_all ON public.assets TO security_analyst, security_m
 --
 
 CREATE POLICY p_assets_svc_ingest ON public.assets FOR SELECT TO svc_event_ingest USING (true);
+
+
+--
+-- Name: assets p_assets_svc_kisa_insert; Type: POLICY; Schema: public; Owner: -
+--
+
+CREATE POLICY p_assets_svc_kisa_insert ON public.assets FOR INSERT TO svc_kisa_import WITH CHECK (true);
+
+
+--
+-- Name: assets p_assets_svc_readers; Type: POLICY; Schema: public; Owner: -
+--
+
+CREATE POLICY p_assets_svc_readers ON public.assets FOR SELECT TO svc_alertpoll, svc_kisa_import USING (true);
 
 
 --
@@ -1985,7 +1999,7 @@ CREATE POLICY p_events_dept_scope ON public.security_events FOR SELECT TO dept_i
 -- Name: security_events p_events_rbac_all; Type: POLICY; Schema: public; Owner: -
 --
 
-CREATE POLICY p_events_rbac_all ON public.security_events TO security_analyst, security_manager, security_admin USING (true) WITH CHECK (true);
+CREATE POLICY p_events_rbac_all ON public.security_events TO security_analyst, security_admin, security_manager USING (true) WITH CHECK (true);
 
 
 --
@@ -1993,6 +2007,20 @@ CREATE POLICY p_events_rbac_all ON public.security_events TO security_analyst, s
 --
 
 CREATE POLICY p_events_svc_ingest ON public.security_events FOR INSERT TO svc_event_ingest WITH CHECK ((description ~~ '[SIM]%'::text));
+
+
+--
+-- Name: security_events p_events_svc_readers; Type: POLICY; Schema: public; Owner: -
+--
+
+CREATE POLICY p_events_svc_readers ON public.security_events FOR SELECT TO svc_alertpoll, svc_healthcheck USING (true);
+
+
+--
+-- Name: security_events p_events_svc_threatlink; Type: POLICY; Schema: public; Owner: -
+--
+
+CREATE POLICY p_events_svc_threatlink ON public.security_events TO svc_threatlink USING (true) WITH CHECK (true);
 
 
 --
@@ -2006,7 +2034,7 @@ CREATE POLICY p_responses_dept_scope ON public.responses FOR SELECT TO dept_infr
 -- Name: responses p_responses_rbac_all; Type: POLICY; Schema: public; Owner: -
 --
 
-CREATE POLICY p_responses_rbac_all ON public.responses TO security_analyst, security_manager, security_admin USING (true) WITH CHECK (true);
+CREATE POLICY p_responses_rbac_all ON public.responses TO security_analyst, security_admin, security_manager USING (true) WITH CHECK (true);
 
 
 --
@@ -2228,6 +2256,7 @@ REVOKE ALL ON FUNCTION public.array_to_sparsevec(numeric[], integer, boolean) FR
 --
 
 REVOKE ALL ON FUNCTION public.array_to_vector(numeric[], integer, boolean) FROM PUBLIC;
+GRANT ALL ON FUNCTION public.array_to_vector(numeric[], integer, boolean) TO svc_threatlink;
 
 
 --
@@ -2305,6 +2334,7 @@ REVOKE ALL ON FUNCTION public.vector_to_sparsevec(public.vector, integer, boolea
 --
 
 REVOKE ALL ON FUNCTION public.vector(public.vector, integer, boolean) FROM PUBLIC;
+GRANT ALL ON FUNCTION public.vector(public.vector, integer, boolean) TO svc_threatlink;
 
 
 --
@@ -2340,6 +2370,7 @@ REVOKE ALL ON FUNCTION public.cosine_distance(public.sparsevec, public.sparsevec
 --
 
 REVOKE ALL ON FUNCTION public.cosine_distance(public.vector, public.vector) FROM PUBLIC;
+GRANT ALL ON FUNCTION public.cosine_distance(public.vector, public.vector) TO svc_threatlink;
 
 
 --
@@ -2348,6 +2379,7 @@ REVOKE ALL ON FUNCTION public.cosine_distance(public.vector, public.vector) FROM
 
 REVOKE ALL ON FUNCTION public.fn_archive_audit_log(p_retention interval) FROM PUBLIC;
 GRANT ALL ON FUNCTION public.fn_archive_audit_log(p_retention interval) TO security_admin;
+GRANT ALL ON FUNCTION public.fn_archive_audit_log(p_retention interval) TO svc_maintenance;
 
 
 --
@@ -2419,6 +2451,7 @@ GRANT ALL ON FUNCTION public.fn_event_department(p_event_id integer) TO dept_sal
 
 REVOKE ALL ON FUNCTION public.fn_refresh_risk_score() FROM PUBLIC;
 GRANT ALL ON FUNCTION public.fn_refresh_risk_score() TO security_admin;
+GRANT ALL ON FUNCTION public.fn_refresh_risk_score() TO svc_maintenance;
 
 
 --
@@ -2446,6 +2479,9 @@ REVOKE ALL ON FUNCTION public.fn_verify_audit_chain() FROM PUBLIC;
 GRANT ALL ON FUNCTION public.fn_verify_audit_chain() TO security_admin;
 GRANT ALL ON FUNCTION public.fn_verify_audit_chain() TO security_manager;
 GRANT ALL ON FUNCTION public.fn_verify_audit_chain() TO security_analyst;
+GRANT ALL ON FUNCTION public.fn_verify_audit_chain() TO svc_alertpoll;
+GRANT ALL ON FUNCTION public.fn_verify_audit_chain() TO svc_healthcheck;
+GRANT ALL ON FUNCTION public.fn_verify_audit_chain() TO svc_auditverify;
 
 
 --
@@ -2980,6 +3016,69 @@ REVOKE ALL ON FUNCTION public.sum(public.vector) FROM PUBLIC;
 GRANT SELECT ON TABLE public.alert_log TO security_analyst;
 GRANT ALL ON TABLE public.alert_log TO security_admin;
 GRANT SELECT ON TABLE public.alert_log TO security_manager;
+GRANT SELECT ON TABLE public.alert_log TO svc_alertpoll;
+
+
+--
+-- Name: COLUMN alert_log.alert_id; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(alert_id) ON TABLE public.alert_log TO svc_healthcheck;
+
+
+--
+-- Name: COLUMN alert_log.alert_type; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT INSERT(alert_type) ON TABLE public.alert_log TO svc_alertpoll;
+GRANT SELECT(alert_type),INSERT(alert_type) ON TABLE public.alert_log TO svc_healthcheck;
+
+
+--
+-- Name: COLUMN alert_log.ref_key; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT INSERT(ref_key) ON TABLE public.alert_log TO svc_alertpoll;
+GRANT SELECT(ref_key),INSERT(ref_key) ON TABLE public.alert_log TO svc_healthcheck;
+
+
+--
+-- Name: COLUMN alert_log.severity; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT INSERT(severity) ON TABLE public.alert_log TO svc_alertpoll;
+GRANT INSERT(severity) ON TABLE public.alert_log TO svc_healthcheck;
+
+
+--
+-- Name: COLUMN alert_log.summary; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT INSERT(summary) ON TABLE public.alert_log TO svc_alertpoll;
+GRANT INSERT(summary) ON TABLE public.alert_log TO svc_healthcheck;
+
+
+--
+-- Name: COLUMN alert_log.channels; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT UPDATE(channels) ON TABLE public.alert_log TO svc_alertpoll;
+GRANT INSERT(channels) ON TABLE public.alert_log TO svc_healthcheck;
+
+
+--
+-- Name: COLUMN alert_log.is_synthetic; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT INSERT(is_synthetic) ON TABLE public.alert_log TO svc_alertpoll;
+
+
+--
+-- Name: COLUMN alert_log.payload; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT INSERT(payload) ON TABLE public.alert_log TO svc_alertpoll;
+GRANT INSERT(payload) ON TABLE public.alert_log TO svc_healthcheck;
 
 
 --
@@ -2987,6 +3086,8 @@ GRANT SELECT ON TABLE public.alert_log TO security_manager;
 --
 
 GRANT ALL ON SEQUENCE public.alert_log_alert_id_seq TO security_admin;
+GRANT USAGE ON SEQUENCE public.alert_log_alert_id_seq TO svc_alertpoll;
+GRANT USAGE ON SEQUENCE public.alert_log_alert_id_seq TO svc_healthcheck;
 
 
 --
@@ -2996,6 +3097,49 @@ GRANT ALL ON SEQUENCE public.alert_log_alert_id_seq TO security_admin;
 GRANT ALL ON TABLE public.asset_vulnerabilities TO security_admin;
 GRANT SELECT ON TABLE public.asset_vulnerabilities TO security_manager;
 GRANT SELECT ON TABLE public.asset_vulnerabilities TO security_analyst;
+GRANT SELECT ON TABLE public.asset_vulnerabilities TO svc_kisa_import;
+
+
+--
+-- Name: COLUMN asset_vulnerabilities.asset_id; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT INSERT(asset_id) ON TABLE public.asset_vulnerabilities TO svc_kisa_import;
+
+
+--
+-- Name: COLUMN asset_vulnerabilities.vuln_id; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT INSERT(vuln_id) ON TABLE public.asset_vulnerabilities TO svc_kisa_import;
+
+
+--
+-- Name: COLUMN asset_vulnerabilities.detected_date; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT INSERT(detected_date),UPDATE(detected_date) ON TABLE public.asset_vulnerabilities TO svc_kisa_import;
+
+
+--
+-- Name: COLUMN asset_vulnerabilities.status; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT INSERT(status),UPDATE(status) ON TABLE public.asset_vulnerabilities TO svc_kisa_import;
+
+
+--
+-- Name: COLUMN asset_vulnerabilities.scan_run_id; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT INSERT(scan_run_id),UPDATE(scan_run_id) ON TABLE public.asset_vulnerabilities TO svc_kisa_import;
+
+
+--
+-- Name: COLUMN asset_vulnerabilities.observed_detail; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT INSERT(observed_detail),UPDATE(observed_detail) ON TABLE public.asset_vulnerabilities TO svc_kisa_import;
 
 
 --
@@ -3015,6 +3159,8 @@ GRANT SELECT(asset_id) ON TABLE public.assets TO dept_infra;
 GRANT SELECT(asset_id) ON TABLE public.assets TO dept_dev;
 GRANT SELECT(asset_id) ON TABLE public.assets TO dept_sales;
 GRANT SELECT(asset_id) ON TABLE public.assets TO svc_event_ingest;
+GRANT SELECT(asset_id) ON TABLE public.assets TO svc_alertpoll;
+GRANT SELECT(asset_id) ON TABLE public.assets TO svc_kisa_import;
 
 
 --
@@ -3025,6 +3171,8 @@ GRANT SELECT(asset_name) ON TABLE public.assets TO dept_infra;
 GRANT SELECT(asset_name) ON TABLE public.assets TO dept_dev;
 GRANT SELECT(asset_name) ON TABLE public.assets TO dept_sales;
 GRANT SELECT(asset_name) ON TABLE public.assets TO svc_event_ingest;
+GRANT SELECT(asset_name) ON TABLE public.assets TO svc_alertpoll;
+GRANT SELECT(asset_name),INSERT(asset_name) ON TABLE public.assets TO svc_kisa_import;
 
 
 --
@@ -3034,6 +3182,14 @@ GRANT SELECT(asset_name) ON TABLE public.assets TO svc_event_ingest;
 GRANT SELECT(asset_type) ON TABLE public.assets TO dept_infra;
 GRANT SELECT(asset_type) ON TABLE public.assets TO dept_dev;
 GRANT SELECT(asset_type) ON TABLE public.assets TO dept_sales;
+GRANT INSERT(asset_type) ON TABLE public.assets TO svc_kisa_import;
+
+
+--
+-- Name: COLUMN assets.ip_address; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT INSERT(ip_address) ON TABLE public.assets TO svc_kisa_import;
 
 
 --
@@ -3044,6 +3200,7 @@ GRANT SELECT(department) ON TABLE public.assets TO dept_infra;
 GRANT SELECT(department) ON TABLE public.assets TO dept_dev;
 GRANT SELECT(department) ON TABLE public.assets TO dept_sales;
 GRANT SELECT(department) ON TABLE public.assets TO svc_event_ingest;
+GRANT INSERT(department) ON TABLE public.assets TO svc_kisa_import;
 
 
 --
@@ -3053,6 +3210,7 @@ GRANT SELECT(department) ON TABLE public.assets TO svc_event_ingest;
 GRANT SELECT(importance_level) ON TABLE public.assets TO dept_infra;
 GRANT SELECT(importance_level) ON TABLE public.assets TO dept_dev;
 GRANT SELECT(importance_level) ON TABLE public.assets TO dept_sales;
+GRANT INSERT(importance_level) ON TABLE public.assets TO svc_kisa_import;
 
 
 --
@@ -3069,6 +3227,7 @@ GRANT SELECT(created_at) ON TABLE public.assets TO dept_sales;
 --
 
 GRANT ALL ON SEQUENCE public.assets_asset_id_seq TO security_admin;
+GRANT USAGE ON SEQUENCE public.assets_asset_id_seq TO svc_kisa_import;
 
 
 --
@@ -3081,6 +3240,9 @@ GRANT SELECT,INSERT ON TABLE public.audit_log TO security_analyst;
 GRANT INSERT ON TABLE public.audit_log TO dept_infra;
 GRANT INSERT ON TABLE public.audit_log TO dept_dev;
 GRANT INSERT ON TABLE public.audit_log TO dept_sales;
+GRANT SELECT ON TABLE public.audit_log TO svc_alertpoll;
+GRANT SELECT ON TABLE public.audit_log TO svc_healthcheck;
+GRANT SELECT ON TABLE public.audit_log TO svc_auditverify;
 
 
 --
@@ -3114,6 +3276,49 @@ GRANT SELECT ON TABLE public.departments TO security_manager;
 GRANT SELECT ON TABLE public.event_threat_matches TO security_analyst;
 GRANT ALL ON TABLE public.event_threat_matches TO security_admin;
 GRANT SELECT ON TABLE public.event_threat_matches TO security_manager;
+GRANT SELECT ON TABLE public.event_threat_matches TO svc_threatlink;
+
+
+--
+-- Name: COLUMN event_threat_matches.event_id; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT INSERT(event_id) ON TABLE public.event_threat_matches TO svc_threatlink;
+
+
+--
+-- Name: COLUMN event_threat_matches.match_type; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT INSERT(match_type) ON TABLE public.event_threat_matches TO svc_threatlink;
+
+
+--
+-- Name: COLUMN event_threat_matches.matched_report_id; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT INSERT(matched_report_id) ON TABLE public.event_threat_matches TO svc_threatlink;
+
+
+--
+-- Name: COLUMN event_threat_matches.matched_event_id; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT INSERT(matched_event_id) ON TABLE public.event_threat_matches TO svc_threatlink;
+
+
+--
+-- Name: COLUMN event_threat_matches.similarity; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT INSERT(similarity) ON TABLE public.event_threat_matches TO svc_threatlink;
+
+
+--
+-- Name: COLUMN event_threat_matches.matched_at; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(matched_at) ON TABLE public.event_threat_matches TO svc_healthcheck;
 
 
 --
@@ -3121,6 +3326,7 @@ GRANT SELECT ON TABLE public.event_threat_matches TO security_manager;
 --
 
 GRANT ALL ON SEQUENCE public.event_threat_matches_match_id_seq TO security_admin;
+GRANT USAGE ON SEQUENCE public.event_threat_matches_match_id_seq TO svc_threatlink;
 
 
 --
@@ -3143,6 +3349,65 @@ GRANT SELECT ON TABLE public.event_types TO svc_event_ingest;
 GRANT ALL ON TABLE public.vulnerabilities TO security_admin;
 GRANT SELECT ON TABLE public.vulnerabilities TO security_manager;
 GRANT SELECT ON TABLE public.vulnerabilities TO security_analyst;
+GRANT SELECT ON TABLE public.vulnerabilities TO svc_kisa_import;
+
+
+--
+-- Name: COLUMN vulnerabilities.cve_id; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(cve_id) ON TABLE public.vulnerabilities TO svc_epss;
+GRANT SELECT(cve_id) ON TABLE public.vulnerabilities TO svc_nvd;
+GRANT INSERT(cve_id) ON TABLE public.vulnerabilities TO svc_kisa_import;
+
+
+--
+-- Name: COLUMN vulnerabilities.description; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT INSERT(description),UPDATE(description) ON TABLE public.vulnerabilities TO svc_kisa_import;
+
+
+--
+-- Name: COLUMN vulnerabilities.cvss_score; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT INSERT(cvss_score),UPDATE(cvss_score) ON TABLE public.vulnerabilities TO svc_kisa_import;
+
+
+--
+-- Name: COLUMN vulnerabilities.severity; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT INSERT(severity),UPDATE(severity) ON TABLE public.vulnerabilities TO svc_kisa_import;
+
+
+--
+-- Name: COLUMN vulnerabilities.published_date; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT INSERT(published_date) ON TABLE public.vulnerabilities TO svc_kisa_import;
+
+
+--
+-- Name: COLUMN vulnerabilities.source; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT INSERT(source),UPDATE(source) ON TABLE public.vulnerabilities TO svc_kisa_import;
+
+
+--
+-- Name: COLUMN vulnerabilities.finding_ref; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT INSERT(finding_ref) ON TABLE public.vulnerabilities TO svc_kisa_import;
+
+
+--
+-- Name: COLUMN vulnerabilities.remediation; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT INSERT(remediation),UPDATE(remediation) ON TABLE public.vulnerabilities TO svc_kisa_import;
 
 
 --
@@ -3161,6 +3426,116 @@ GRANT SELECT ON TABLE public.mv_asset_risk_score TO security_manager;
 GRANT SELECT ON TABLE public.nvd_cve_details TO security_analyst;
 GRANT ALL ON TABLE public.nvd_cve_details TO security_admin;
 GRANT SELECT ON TABLE public.nvd_cve_details TO security_manager;
+GRANT SELECT ON TABLE public.nvd_cve_details TO svc_epss;
+GRANT SELECT ON TABLE public.nvd_cve_details TO svc_nvd;
+
+
+--
+-- Name: COLUMN nvd_cve_details.cve_id; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT INSERT(cve_id) ON TABLE public.nvd_cve_details TO svc_epss;
+GRANT INSERT(cve_id) ON TABLE public.nvd_cve_details TO svc_nvd;
+
+
+--
+-- Name: COLUMN nvd_cve_details.nvd_cvss_score; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT INSERT(nvd_cvss_score),UPDATE(nvd_cvss_score) ON TABLE public.nvd_cve_details TO svc_nvd;
+
+
+--
+-- Name: COLUMN nvd_cve_details.nvd_severity; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT INSERT(nvd_severity),UPDATE(nvd_severity) ON TABLE public.nvd_cve_details TO svc_nvd;
+
+
+--
+-- Name: COLUMN nvd_cve_details.nvd_cvss_version; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT INSERT(nvd_cvss_version),UPDATE(nvd_cvss_version) ON TABLE public.nvd_cve_details TO svc_nvd;
+
+
+--
+-- Name: COLUMN nvd_cve_details.nvd_vector_string; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT INSERT(nvd_vector_string),UPDATE(nvd_vector_string) ON TABLE public.nvd_cve_details TO svc_nvd;
+
+
+--
+-- Name: COLUMN nvd_cve_details.nvd_description; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT INSERT(nvd_description),UPDATE(nvd_description) ON TABLE public.nvd_cve_details TO svc_nvd;
+
+
+--
+-- Name: COLUMN nvd_cve_details.nvd_published_date; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT INSERT(nvd_published_date),UPDATE(nvd_published_date) ON TABLE public.nvd_cve_details TO svc_nvd;
+
+
+--
+-- Name: COLUMN nvd_cve_details.nvd_last_modified; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT INSERT(nvd_last_modified),UPDATE(nvd_last_modified) ON TABLE public.nvd_cve_details TO svc_nvd;
+
+
+--
+-- Name: COLUMN nvd_cve_details.nvd_reference_urls; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT INSERT(nvd_reference_urls),UPDATE(nvd_reference_urls) ON TABLE public.nvd_cve_details TO svc_nvd;
+
+
+--
+-- Name: COLUMN nvd_cve_details.nvd_status; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT INSERT(nvd_status) ON TABLE public.nvd_cve_details TO svc_epss;
+GRANT INSERT(nvd_status),UPDATE(nvd_status) ON TABLE public.nvd_cve_details TO svc_nvd;
+
+
+--
+-- Name: COLUMN nvd_cve_details.synced_at; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT INSERT(synced_at),UPDATE(synced_at) ON TABLE public.nvd_cve_details TO svc_nvd;
+
+
+--
+-- Name: COLUMN nvd_cve_details.epss_score; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT INSERT(epss_score),UPDATE(epss_score) ON TABLE public.nvd_cve_details TO svc_epss;
+
+
+--
+-- Name: COLUMN nvd_cve_details.epss_percentile; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT INSERT(epss_percentile),UPDATE(epss_percentile) ON TABLE public.nvd_cve_details TO svc_epss;
+
+
+--
+-- Name: COLUMN nvd_cve_details.epss_model_date; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT INSERT(epss_model_date),UPDATE(epss_model_date) ON TABLE public.nvd_cve_details TO svc_epss;
+GRANT SELECT(epss_model_date) ON TABLE public.nvd_cve_details TO svc_healthcheck;
+
+
+--
+-- Name: COLUMN nvd_cve_details.epss_updated_at; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT INSERT(epss_updated_at),UPDATE(epss_updated_at) ON TABLE public.nvd_cve_details TO svc_epss;
 
 
 --
@@ -3170,6 +3545,70 @@ GRANT SELECT ON TABLE public.nvd_cve_details TO security_manager;
 GRANT SELECT ON TABLE public.nvd_watch_candidates TO security_analyst;
 GRANT ALL ON TABLE public.nvd_watch_candidates TO security_admin;
 GRANT SELECT ON TABLE public.nvd_watch_candidates TO security_manager;
+GRANT SELECT ON TABLE public.nvd_watch_candidates TO svc_nvd;
+
+
+--
+-- Name: COLUMN nvd_watch_candidates.cve_id; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT INSERT(cve_id) ON TABLE public.nvd_watch_candidates TO svc_nvd;
+
+
+--
+-- Name: COLUMN nvd_watch_candidates.matched_keywords; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT INSERT(matched_keywords),UPDATE(matched_keywords) ON TABLE public.nvd_watch_candidates TO svc_nvd;
+
+
+--
+-- Name: COLUMN nvd_watch_candidates.nvd_cvss_score; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT INSERT(nvd_cvss_score),UPDATE(nvd_cvss_score) ON TABLE public.nvd_watch_candidates TO svc_nvd;
+
+
+--
+-- Name: COLUMN nvd_watch_candidates.nvd_severity; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT INSERT(nvd_severity),UPDATE(nvd_severity) ON TABLE public.nvd_watch_candidates TO svc_nvd;
+
+
+--
+-- Name: COLUMN nvd_watch_candidates.nvd_description; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT INSERT(nvd_description),UPDATE(nvd_description) ON TABLE public.nvd_watch_candidates TO svc_nvd;
+
+
+--
+-- Name: COLUMN nvd_watch_candidates.nvd_published_date; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT INSERT(nvd_published_date),UPDATE(nvd_published_date) ON TABLE public.nvd_watch_candidates TO svc_nvd;
+
+
+--
+-- Name: COLUMN nvd_watch_candidates.nvd_reference_urls; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT INSERT(nvd_reference_urls),UPDATE(nvd_reference_urls) ON TABLE public.nvd_watch_candidates TO svc_nvd;
+
+
+--
+-- Name: COLUMN nvd_watch_candidates.already_in_vulnerabilities; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT INSERT(already_in_vulnerabilities),UPDATE(already_in_vulnerabilities) ON TABLE public.nvd_watch_candidates TO svc_nvd;
+
+
+--
+-- Name: COLUMN nvd_watch_candidates.synced_at; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT INSERT(synced_at),UPDATE(synced_at) ON TABLE public.nvd_watch_candidates TO svc_nvd;
 
 
 --
@@ -3213,6 +3652,98 @@ GRANT SELECT ON TABLE public.rls_role_department TO security_analyst;
 GRANT SELECT ON TABLE public.scan_runs TO security_analyst;
 GRANT ALL ON TABLE public.scan_runs TO security_admin;
 GRANT SELECT ON TABLE public.scan_runs TO security_manager;
+GRANT SELECT ON TABLE public.scan_runs TO svc_kisa_import;
+
+
+--
+-- Name: COLUMN scan_runs.tool; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT INSERT(tool) ON TABLE public.scan_runs TO svc_kisa_import;
+
+
+--
+-- Name: COLUMN scan_runs.target_asset_id; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT INSERT(target_asset_id),UPDATE(target_asset_id) ON TABLE public.scan_runs TO svc_kisa_import;
+
+
+--
+-- Name: COLUMN scan_runs.target_hostname; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT INSERT(target_hostname) ON TABLE public.scan_runs TO svc_kisa_import;
+
+
+--
+-- Name: COLUMN scan_runs.target_platform; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT INSERT(target_platform) ON TABLE public.scan_runs TO svc_kisa_import;
+
+
+--
+-- Name: COLUMN scan_runs.target_distro; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT INSERT(target_distro) ON TABLE public.scan_runs TO svc_kisa_import;
+
+
+--
+-- Name: COLUMN scan_runs.scanned_as_root; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT INSERT(scanned_as_root) ON TABLE public.scan_runs TO svc_kisa_import;
+
+
+--
+-- Name: COLUMN scan_runs.scanned_at; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT INSERT(scanned_at) ON TABLE public.scan_runs TO svc_kisa_import;
+
+
+--
+-- Name: COLUMN scan_runs.total_checks; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT INSERT(total_checks) ON TABLE public.scan_runs TO svc_kisa_import;
+
+
+--
+-- Name: COLUMN scan_runs.cnt_good; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT INSERT(cnt_good),UPDATE(cnt_good) ON TABLE public.scan_runs TO svc_kisa_import;
+
+
+--
+-- Name: COLUMN scan_runs.cnt_vuln; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT INSERT(cnt_vuln),UPDATE(cnt_vuln) ON TABLE public.scan_runs TO svc_kisa_import;
+
+
+--
+-- Name: COLUMN scan_runs.cnt_na; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT INSERT(cnt_na),UPDATE(cnt_na) ON TABLE public.scan_runs TO svc_kisa_import;
+
+
+--
+-- Name: COLUMN scan_runs.report_path; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT INSERT(report_path),UPDATE(report_path) ON TABLE public.scan_runs TO svc_kisa_import;
+
+
+--
+-- Name: COLUMN scan_runs.imported_at; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT UPDATE(imported_at) ON TABLE public.scan_runs TO svc_kisa_import;
 
 
 --
@@ -3220,6 +3751,7 @@ GRANT SELECT ON TABLE public.scan_runs TO security_manager;
 --
 
 GRANT ALL ON SEQUENCE public.scan_runs_scan_run_id_seq TO security_admin;
+GRANT USAGE ON SEQUENCE public.scan_runs_scan_run_id_seq TO svc_kisa_import;
 
 
 --
@@ -3242,6 +3774,66 @@ GRANT SELECT ON TABLE public.security_events TO dept_infra;
 GRANT SELECT ON TABLE public.security_events TO dept_dev;
 GRANT SELECT ON TABLE public.security_events TO dept_sales;
 GRANT INSERT ON TABLE public.security_events TO svc_event_ingest;
+
+
+--
+-- Name: COLUMN security_events.event_id; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(event_id) ON TABLE public.security_events TO svc_threatlink;
+GRANT SELECT(event_id) ON TABLE public.security_events TO svc_alertpoll;
+
+
+--
+-- Name: COLUMN security_events.asset_id; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(asset_id) ON TABLE public.security_events TO svc_alertpoll;
+
+
+--
+-- Name: COLUMN security_events.event_type; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(event_type) ON TABLE public.security_events TO svc_alertpoll;
+
+
+--
+-- Name: COLUMN security_events.severity; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(severity) ON TABLE public.security_events TO svc_alertpoll;
+
+
+--
+-- Name: COLUMN security_events.detected_at; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(detected_at) ON TABLE public.security_events TO svc_alertpoll;
+GRANT SELECT(detected_at) ON TABLE public.security_events TO svc_healthcheck;
+
+
+--
+-- Name: COLUMN security_events.status; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(status) ON TABLE public.security_events TO svc_alertpoll;
+
+
+--
+-- Name: COLUMN security_events.description; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(description) ON TABLE public.security_events TO svc_threatlink;
+GRANT SELECT(description) ON TABLE public.security_events TO svc_alertpoll;
+GRANT SELECT(description) ON TABLE public.security_events TO svc_healthcheck;
+
+
+--
+-- Name: COLUMN security_events.embedding; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(embedding),UPDATE(embedding) ON TABLE public.security_events TO svc_threatlink;
 
 
 --
@@ -3292,6 +3884,27 @@ GRANT SELECT ON TABLE public.threat_reports TO security_analyst;
 
 
 --
+-- Name: COLUMN threat_reports.report_id; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(report_id) ON TABLE public.threat_reports TO svc_threatlink;
+
+
+--
+-- Name: COLUMN threat_reports.title; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(title) ON TABLE public.threat_reports TO svc_threatlink;
+
+
+--
+-- Name: COLUMN threat_reports.embedding; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(embedding) ON TABLE public.threat_reports TO svc_threatlink;
+
+
+--
 -- Name: SEQUENCE threat_reports_report_id_seq; Type: ACL; Schema: public; Owner: -
 --
 
@@ -3303,6 +3916,7 @@ GRANT ALL ON SEQUENCE public.threat_reports_report_id_seq TO security_admin;
 --
 
 GRANT ALL ON SEQUENCE public.vulnerabilities_vuln_id_seq TO security_admin;
+GRANT USAGE ON SEQUENCE public.vulnerabilities_vuln_id_seq TO svc_kisa_import;
 
 
 --
@@ -3342,6 +3956,7 @@ GRANT SELECT ON TABLE public.vw_assets_dept TO dept_sales;
 GRANT SELECT ON TABLE public.vw_cvss_nvd_mismatch TO security_analyst;
 GRANT ALL ON TABLE public.vw_cvss_nvd_mismatch TO security_admin;
 GRANT SELECT ON TABLE public.vw_cvss_nvd_mismatch TO security_manager;
+GRANT SELECT ON TABLE public.vw_cvss_nvd_mismatch TO svc_nvd;
 
 
 --
@@ -3378,6 +3993,7 @@ GRANT SELECT ON TABLE public.vw_open_high_risk_events TO security_manager;
 GRANT SELECT ON TABLE public.vw_priority_vulnerabilities TO security_analyst;
 GRANT ALL ON TABLE public.vw_priority_vulnerabilities TO security_admin;
 GRANT SELECT ON TABLE public.vw_priority_vulnerabilities TO security_manager;
+GRANT SELECT ON TABLE public.vw_priority_vulnerabilities TO svc_epss;
 
 
 --
@@ -3400,5 +4016,5 @@ ALTER DEFAULT PRIVILEGES FOR ROLE summer IN SCHEMA public GRANT SELECT ON TABLES
 -- PostgreSQL database dump complete
 --
 
-\unrestrict Ito0J6cqmuFQU6wYAcahkdgloPDGpv8lcI2mhiC3BR7nK7OFfYppuXjDYotlHhC
+\unrestrict JwFkvybb4tI8qixfcaAFOzXQWuGNHlRRo7k6xX7qtwkdSgotTtiiD8D1fOnrIet
 

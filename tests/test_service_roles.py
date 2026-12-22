@@ -1,0 +1,222 @@
+"""
+V039 잡별 최소권한 서비스 role — 스크래치 DB(테스트 전용 클러스터)에서만 돈다.
+
+각 role 로 SET LOCAL ROLE 한 뒤
+  - 그 잡의 스크립트가 실제로 쓰는 SQL(같은 형태: upsert·RETURNING·ON CONFLICT)은 성공하고
+  - 다른 테이블 쓰기 / DELETE / DDL / 감사로그 수정 / role 생성은 InsufficientPrivilege(42501)로 거부되는지
+확인한다. 모든 작업은 rollback 되어 데이터가 남지 않는다.
+"""
+import psycopg2
+import psycopg2.errors
+import pytest
+from psycopg2 import sql
+
+INSUFFICIENT_PRIVILEGE = "42501"
+
+SERVICE_ROLES = [
+    "svc_threatlink", "svc_alertpoll", "svc_epss", "svc_nvd", "svc_healthcheck",
+    "svc_auditverify", "svc_maintenance", "svc_kisa_import",
+]
+
+
+def run_as(conn, role, statements):
+    """role 로 문장들을 실행하고 마지막 결과(있으면)를 돌려준다. 끝나면 항상 rollback."""
+    cur = conn.cursor()
+    try:
+        cur.execute(sql.SQL("SET LOCAL ROLE {}").format(sql.Identifier(role)))
+        result = None
+        for st in ([statements] if isinstance(statements, str) else statements):
+            cur.execute(st)
+            if cur.description:
+                result = cur.fetchall()
+        return result
+    finally:
+        cur.close()
+        conn.rollback()
+
+
+def assert_denied(conn, role, statement):
+    with pytest.raises(psycopg2.errors.InsufficientPrivilege) as ei:
+        run_as(conn, role, statement)
+    assert ei.value.pgcode == INSUFFICIENT_PRIVILEGE
+
+
+# ---------------------------------------------------------------------------
+# role 속성
+# ---------------------------------------------------------------------------
+def test_v039_service_roles_are_plain_login_roles(su):
+    cur = su.cursor()
+    cur.execute(
+        "SELECT rolname, rolsuper, rolcreatedb, rolcreaterole, rolreplication, rolbypassrls, rolcanlogin "
+        "FROM pg_roles WHERE rolname = ANY(%s) ORDER BY 1", (SERVICE_ROLES,))
+    rows = cur.fetchall()
+    assert [r[0] for r in rows] == sorted(SERVICE_ROLES)
+    for name, sup, cdb, crole, repl, bypass, login in rows:
+        assert (sup, cdb, crole, repl, bypass, login) == (False, False, False, False, False, True), name
+
+
+def test_only_postgres_is_superuser(su):
+    cur = su.cursor()
+    cur.execute("SELECT array_agg(rolname ORDER BY rolname) FROM pg_roles WHERE rolsuper")
+    assert cur.fetchone()[0] == ["postgres"]
+
+
+# ---------------------------------------------------------------------------
+# 허용: 각 잡이 실제로 쓰는 작업
+# ---------------------------------------------------------------------------
+def test_svc_threatlink_can_embed_and_insert_matches(su):
+    run_as(su, "svc_threatlink", [
+        "SELECT event_id, description FROM security_events WHERE description IS NOT NULL AND embedding IS NULL",
+        "UPDATE security_events SET embedding = embedding WHERE event_id = (SELECT min(event_id) FROM security_events)",
+        "SELECT report_id, title FROM threat_reports WHERE embedding IS NOT NULL",
+        "INSERT INTO event_threat_matches (event_id, match_type, matched_report_id, matched_event_id, similarity) "
+        "SELECT min(event_id), 'PAST_EVENT', NULL, max(event_id), 0.9 FROM security_events "
+        "ON CONFLICT (event_id, match_type, COALESCE(matched_report_id,-1), COALESCE(matched_event_id,-1)) DO NOTHING",
+    ])
+
+
+def test_v040_svc_threatlink_real_cast_and_cosine_operator(su):
+    """V040: 실제 linker 형태 — psycopg2 float 리스트(ARRAY[…] numeric[]) → ::vector 캐스트, <=> 정렬.
+    (1-2 실제 실행에서 array_to_vector / cosine_distance EXECUTE 거부로 실패했던 경로)"""
+    cur = su.cursor()
+    cur.execute("SELECT min(event_id), (SELECT vector_dims(embedding) FROM threat_reports "
+                "WHERE embedding IS NOT NULL LIMIT 1) FROM security_events")
+    event_id, dims = cur.fetchone()
+    su.rollback()
+    dims = dims or 768
+    vec = [0.01 * (i % 7) for i in range(dims)]
+    cur = su.cursor()
+    try:
+        cur.execute("SET LOCAL ROLE svc_threatlink")
+        cur.execute("UPDATE security_events SET embedding = %s::vector WHERE event_id = %s", (vec, event_id))
+        cur.execute("SELECT report_id, 1 - (embedding <=> (SELECT embedding FROM security_events WHERE event_id = %s)) "
+                    "FROM threat_reports WHERE embedding IS NOT NULL "
+                    "ORDER BY embedding <=> (SELECT embedding FROM security_events WHERE event_id = %s) LIMIT 3",
+                    (event_id, event_id))
+        cur.fetchall()
+    finally:
+        cur.close()
+        su.rollback()
+
+
+def test_v040_cosine_operator_still_denied_for_other_service_roles(su):
+    assert_denied(su, "svc_alertpoll", "SELECT '[1,2,3]'::vector <=> '[1,2,4]'::vector")
+
+
+def test_svc_alertpoll_reads_events_and_records_alerts(su):
+    rows = run_as(su, "svc_alertpoll", [
+        "SELECT e.event_id, e.event_type, e.severity, e.detected_at, e.status, coalesce(e.description,''), a.asset_name "
+        "FROM security_events e JOIN assets a ON a.asset_id = e.asset_id LIMIT 1",
+        "SELECT audit_id, problem FROM fn_verify_audit_chain()",
+        "INSERT INTO alert_log (alert_type, ref_key, severity, summary, is_synthetic, payload) "
+        "VALUES ('CRITICAL_EVENT', 'pytest-svc', 'CRITICAL', 's', false, '{}') "
+        "ON CONFLICT (alert_type, ref_key) DO NOTHING RETURNING alert_id",
+    ])
+    assert rows and rows[0][0] is not None
+
+
+def test_svc_epss_upserts_epss_columns(su):
+    run_as(su, "svc_epss", [
+        "INSERT INTO nvd_cve_details (cve_id, nvd_status, epss_score, epss_percentile, epss_model_date, epss_updated_at) "
+        "SELECT cve_id, 'PENDING', 0.1, 0.2, current_date, now() FROM vulnerabilities WHERE cve_id IS NOT NULL LIMIT 1 "
+        "ON CONFLICT (cve_id) DO UPDATE SET epss_score = EXCLUDED.epss_score, epss_percentile = EXCLUDED.epss_percentile, "
+        "epss_model_date = EXCLUDED.epss_model_date, epss_updated_at = EXCLUDED.epss_updated_at",
+        "SELECT count(*) FROM vw_priority_vulnerabilities",
+    ])
+
+
+def test_svc_nvd_upserts_nvd_columns_and_watch_candidates(su):
+    run_as(su, "svc_nvd", [
+        "INSERT INTO nvd_cve_details (cve_id, nvd_cvss_score, nvd_severity, nvd_status, synced_at) "
+        "SELECT cve_id, 5.0, 'MEDIUM', 'SYNCED', now() FROM vulnerabilities WHERE cve_id IS NOT NULL LIMIT 1 "
+        "ON CONFLICT (cve_id) DO UPDATE SET nvd_cvss_score = EXCLUDED.nvd_cvss_score, synced_at = EXCLUDED.synced_at",
+        "SELECT count(*) FROM vw_cvss_nvd_mismatch",
+        "INSERT INTO nvd_watch_candidates (cve_id, matched_keywords, already_in_vulnerabilities, synced_at) "
+        "VALUES ('CVE-2099-0001', ARRAY['pytest'], false, now()) "
+        "ON CONFLICT (cve_id) DO UPDATE SET synced_at = EXCLUDED.synced_at",
+    ])
+
+
+def test_svc_healthcheck_reads_freshness_and_records_health(su):
+    run_as(su, "svc_healthcheck", [
+        "SELECT max(detected_at) FROM security_events WHERE description LIKE '[SIM]%'",
+        "SELECT max(matched_at) FROM event_threat_matches",
+        "SELECT max(epss_model_date) FROM nvd_cve_details",
+        "SELECT count(*) FROM fn_verify_audit_chain()",
+        "INSERT INTO alert_log (alert_type, ref_key, severity, summary, channels, payload) "
+        "VALUES ('HEALTH', 'pytest:svc', 'HIGH', 's', '{}', '{}') "
+        "ON CONFLICT (alert_type, ref_key) DO NOTHING RETURNING alert_id",
+    ])
+
+
+def test_svc_auditverify_verifies_chain(su):
+    rows = run_as(su, "svc_auditverify", ["SELECT count(*) FROM fn_verify_audit_chain()",
+                                         "SELECT count(*) FROM audit_log"])
+    assert rows[0][0] >= 0
+
+
+def test_svc_maintenance_runs_maintenance_functions(su):
+    run_as(su, "svc_maintenance", ["SELECT fn_refresh_risk_score()",
+                                   "SELECT fn_archive_audit_log(interval '100 years')"])
+
+
+def test_svc_kisa_import_upserts_scan_results(su):
+    cur = su.cursor()
+    cur.execute("SELECT department, importance_level FROM assets LIMIT 1")
+    dept, importance = cur.fetchone()
+    su.rollback()
+    rows = run_as(su, "svc_kisa_import", [
+        "SELECT asset_id FROM assets WHERE asset_name = 'pytest-kisa-host'",
+        sql.SQL("INSERT INTO assets (asset_name, asset_type, ip_address, department, importance_level) "
+                "VALUES ('pytest-kisa-host', 'SERVER', NULL, {}, {}) RETURNING asset_id").format(
+                    sql.Literal(dept), sql.Literal(importance)),
+        "INSERT INTO vulnerabilities (cve_id, description, cvss_score, severity, published_date, source, finding_ref, remediation) "
+        "VALUES (NULL, 'pytest', 5.0, 'MEDIUM', NULL, 'SCAN', 'KISA-U-99', 'r') "
+        "ON CONFLICT (finding_ref) WHERE finding_ref IS NOT NULL DO UPDATE SET description = EXCLUDED.description "
+        "RETURNING vuln_id, (xmax = 0) AS inserted",
+    ])
+    assert rows and rows[0][0] is not None
+
+
+# ---------------------------------------------------------------------------
+# 거부: 자기 일 밖의 작업
+# ---------------------------------------------------------------------------
+DENIED = [
+    ("svc_threatlink", "UPDATE security_events SET severity = severity"),
+    ("svc_threatlink", "DELETE FROM event_threat_matches"),
+    ("svc_threatlink", "INSERT INTO alert_log (alert_type, ref_key, summary) VALUES ('HEALTH', 'x', 's')"),
+    ("svc_alertpoll", "UPDATE alert_log SET summary = summary"),
+    ("svc_alertpoll", "DELETE FROM alert_log"),
+    ("svc_alertpoll", "INSERT INTO audit_log (table_name, row_pk, operation) VALUES ('x', '1', 'INSERT')"),
+    ("svc_epss", "UPDATE nvd_cve_details SET nvd_description = nvd_description"),
+    ("svc_epss", "DELETE FROM nvd_cve_details"),
+    ("svc_epss", "SELECT count(*) FROM security_events"),
+    ("svc_nvd", "UPDATE vulnerabilities SET cvss_score = cvss_score"),
+    ("svc_nvd", "SELECT count(*) FROM security_events"),
+    ("svc_healthcheck", "SELECT * FROM security_events"),
+    ("svc_healthcheck", "UPDATE alert_log SET channels = channels"),
+    ("svc_auditverify", "INSERT INTO alert_log (alert_type, ref_key, summary) VALUES ('HEALTH', 'x', 's')"),
+    ("svc_auditverify", "SELECT count(*) FROM security_events"),
+    ("svc_maintenance", "SELECT count(*) FROM assets"),
+    ("svc_maintenance", "REFRESH MATERIALIZED VIEW mv_asset_risk_score"),
+    ("svc_kisa_import", "SELECT count(*) FROM responses"),
+    ("svc_kisa_import", "DELETE FROM vulnerabilities"),
+    ("svc_kisa_import", "UPDATE assets SET ip_address = ip_address"),
+]
+
+
+@pytest.mark.parametrize("role,statement", DENIED, ids=[f"{r}:{s[:40]}" for r, s in DENIED])
+def test_v039_service_role_denied_outside_its_job(su, role, statement):
+    assert_denied(su, role, statement)
+
+
+@pytest.mark.parametrize("role", SERVICE_ROLES)
+@pytest.mark.parametrize("statement", [
+    "CREATE TABLE public.pytest_ddl_probe (x int)",
+    "CREATE ROLE pytest_role_probe",
+    "UPDATE audit_log SET changed_by = 'tampered'",
+    "DELETE FROM audit_log",
+    "TRUNCATE audit_log",
+], ids=["ddl", "create-role", "audit-update", "audit-delete", "audit-truncate"])
+def test_v039_service_roles_cannot_ddl_create_role_or_touch_audit_log(su, role, statement):
+    assert_denied(su, role, statement)
