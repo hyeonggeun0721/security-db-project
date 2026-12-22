@@ -173,6 +173,11 @@ exit 는 2026-12-22 22:58 `launchctl list | grep security-db` 의 가운데 값(
 6. **「현재 상태」에 role 비밀번호 경고 1줄 추가** — 지시서는 컨테이너 DB·공개 여부만 반영하라고 했지만, "완료된 기능: 노출 비밀번호 로테이션(V037)" 이 사실과 달라져 그대로 두면 잘못된 현재 상태가 된다.
 7. **pg_restore 대상 DB 를 `-T template0 --locale=en_US.utf8` 로 생성** — 운영 DB 와 같은 인코딩·로캘을 명시했다. 다만 macOS 와 glibc(Debian)의 `en_US.UTF-8` 정렬 규칙은 다를 수 있어 문자열 `ORDER BY` 결과가 운영과 다를 수 있다(이번 비교 항목에는 영향 없음).
 
+#### CI 결과 (push 후, 별도 커밋)
+- 커밋 `8df039b` → `gh run list --limit 1`: **`completed success`** migrate-check, run 51080680297, 2m40s.
+- 로그: `password authentication failed` 0줄, `적용됨 38 · 미적용 0 · drift 0`, pytest `33 passed`. (CI 는 컨테이너 DB 를 쓰지 않는다 — 이번 변경은 CI 대상 밖의 파일 추가뿐이라 결과가 직전과 같은 것이 정상.)
+- 컨테이너 `security-db-postgres` 는 `restart: unless-stopped` 로 계속 떠 있다(127.0.0.1:5434, healthy). 운영 Homebrew DB 와 launchd 잡 7종은 이번 라운드 내내 그대로.
+
 ### 2026-12-22 KST — 0단계 완료: 「현재 상태」 전체 갱신 + 로드맵
 
 지시서: `reports/prompts/0-4_현재상태정리.md`. 코드·스키마 변경 없음(문서와 기록만).
