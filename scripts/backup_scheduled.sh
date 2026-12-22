@@ -3,7 +3,11 @@
 # backup_scheduled.sh — security_db 자동 백업 + 보존정책 (macOS launchd 용)
 #
 #   - pg_dump --format=custom 으로 db_backups/<db>_<YYYYmmdd_HHMMSS>.dump 생성
-#   - 보존정책: 14일 지난 백업 삭제. 단 "최근 7개"는 나이와 무관하게 무조건 보존
+#   - pg_dump/pg_dumpall 은 *.partial 에 쓰고, 성공 + 크기>0 일 때만 최종 이름으로 mv.
+#     실패하면 .partial 을 지우고 exit 1 (2026-12 장애 때 0바이트 실패본 26개가 정상 백업처럼
+#     쌓여 보존정책의 "최근 7개"를 차지했던 문제 재발 방지)
+#   - 보존정책: 14일 지난 백업 삭제. 단 "최근 7개"(크기>0 만 셈)는 나이와 무관하게 무조건 보존
+#   - 테스트용 환경변수: BACKUP_DIR(기본 <프로젝트>/db_backups), PGDATABASE
 #   - 실행 로그: db_backups/backup.log
 #
 # --- 스케줄 등록 (매일 03:30) --------------------------------------
@@ -35,7 +39,7 @@ set -euo pipefail
 
 DB="${PGDATABASE:-security_db}"
 PROJECT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-BACKUP_DIR="$PROJECT_DIR/db_backups"
+BACKUP_DIR="${BACKUP_DIR:-$PROJECT_DIR/db_backups}"
 LOG="$BACKUP_DIR/backup.log"
 RETENTION_DAYS="${BACKUP_RETENTION_DAYS:-14}"
 MIN_KEEP="${BACKUP_MIN_KEEP:-7}"
@@ -71,45 +75,63 @@ TS="$(date +%Y%m%d_%H%M%S)"
 OUT="$BACKUP_DIR/${DB}_${TS}.dump"
 ROLES_OUT="$BACKUP_DIR/roles_${TS}.sql"
 
+# 중간에 죽어도(kill 등) 쓰다 만 파일이 남지 않게
+trap 'rm -f "$OUT.partial" "$ROLES_OUT.partial"' EXIT
+
 log "=== 백업 시작  db=$DB  ->  $(basename "$OUT") ==="
-if "$PG_DUMP" -d "$DB" --format=custom --no-owner -f "$OUT" 2>>"$LOG"; then
-    SZ="$(stat -f%z "$OUT")"
+rc=0
+"$PG_DUMP" -d "$DB" --format=custom --no-owner -f "$OUT.partial" 2>>"$LOG" || rc=$?
+SZ="$(stat -f%z "$OUT.partial" 2>/dev/null || echo 0)"
+if [ "$rc" -eq 0 ] && [ "$SZ" -gt 0 ]; then
+    mv "$OUT.partial" "$OUT"
     log "DB 백업 완료  (${SZ} bytes)"
 else
-    rc=$?
-    log "!! DB 백업 실패  (pg_dump exit ${rc})"
-    exit "$rc"
+    rm -f "$OUT.partial"
+    log "!! DB 백업 실패  (pg_dump exit ${rc}, ${SZ} bytes) — 실패본 남기지 않음"
+    exit 1
 fi
 
 # 클러스터 role/권한은 pg_dump(단일 DB)에 안 담긴다. 새 클러스터로 복구할 때
 # GRANT/RLS 가 붙을 대상이 되도록 role 정의를 별도로 뜬다.
-if "$PG_DUMPALL" --roles-only --no-role-passwords -f "$ROLES_OUT" 2>>"$LOG"; then
+# DB 덤프와 같은 방식(.partial -> mv). 실패해도 DB 덤프는 이미 성공했으므로 보존정책까지
+# 진행하고, 마지막에 exit 1 로 launchd/헬스체크가 실패를 알 수 있게 한다.
+ROLES_FAILED=0
+rc=0
+"$PG_DUMPALL" --roles-only --no-role-passwords -f "$ROLES_OUT.partial" 2>>"$LOG" || rc=$?
+RSZ="$(stat -f%z "$ROLES_OUT.partial" 2>/dev/null || echo 0)"
+if [ "$rc" -eq 0 ] && [ "$RSZ" -gt 0 ]; then
+    mv "$ROLES_OUT.partial" "$ROLES_OUT"
     log "role 정의 백업 완료  ($(basename "$ROLES_OUT"))"
 else
-    log "!! role 정의 백업 실패 (계속 진행) — 복구 시 role 을 수동 생성해야 함"
+    rm -f "$ROLES_OUT.partial"
+    ROLES_FAILED=1
+    log "!! role 정의 백업 실패 (pg_dumpall exit ${rc}, ${RSZ} bytes) — 복구 시 role 을 수동 생성해야 함"
 fi
 
 # --- 보존정책 -------------------------------------------------------
-# 최신순 목록. index < MIN_KEEP 이면 무조건 보존, 그 외 나이>=RETENTION_DAYS 면 삭제.
+# 최신순 목록. 크기>0 파일 중 최신 MIN_KEEP 개는 무조건 보존, 그 외 나이>=RETENTION_DAYS 면 삭제.
+# 크기 0 파일은 MIN_KEEP 계산에서 뺀다 — 0바이트 실패본이 "최근 N개"를 차지해 정상 백업이
+# 지워지는 일(2026-12 장애 직후 상황)을 막는다. 0바이트도 나이 기준은 똑같이 적용된다.
 # DB 덤프(*.dump)와 role 덤프(roles_*.sql)에 각각 동일 정책 적용.
 NOW="$(date +%s)"
 prune() {  # $1 = glob 패턴
     local i=0 kept=0 deleted=0 f mtime age_days
     while IFS= read -r f; do
         [ -n "$f" ] || continue
-        if [ "$i" -lt "$MIN_KEEP" ]; then
+        if [ -s "$f" ] && [ "$i" -lt "$MIN_KEEP" ]; then
             kept=$((kept + 1))
+            i=$((i + 1))
         else
             mtime="$(stat -f%m "$f")"
             age_days=$(( (NOW - mtime) / 86400 ))
             if [ "$age_days" -ge "$RETENTION_DAYS" ]; then
                 rm -f "$f"; deleted=$((deleted + 1))
-                log "보존정책 삭제: $(basename "$f")  (${age_days}일 경과)"
+                # prune 의 stdout 은 "$kept $deleted" 반환값 전용 — log 의 tee 출력이 섞이지 않게 버린다
+                log "보존정책 삭제: $(basename "$f")  (${age_days}일 경과)" >/dev/null
             else
                 kept=$((kept + 1))
             fi
         fi
-        i=$((i + 1))
     done < <(ls -1t $1 2>/dev/null)
     echo "$kept $deleted"
 }
@@ -122,4 +144,8 @@ EOF
 
 remain="$(ls -1 "$BACKUP_DIR"/${DB}_*.dump 2>/dev/null | wc -l | tr -d ' ')"
 log "보존정책 적용: DB덤프 보존 ${d_kept}/삭제 ${d_deleted}, role덤프 보존 ${r_kept}/삭제 ${r_deleted} · 현재 DB백업 ${remain}개 (RETENTION_DAYS=${RETENTION_DAYS}, MIN_KEEP=${MIN_KEEP})"
+if [ "$ROLES_FAILED" -ne 0 ]; then
+    log "=== 백업 종료 (role 덤프 실패 — exit 1) ==="
+    exit 1
+fi
 log "=== 백업 종료 ==="

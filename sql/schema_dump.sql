@@ -2,10 +2,10 @@
 -- PostgreSQL database dump
 --
 
-\restrict a1rYtiSF1dEviIeRJAl3ge75hHicLQ70J44BVzx8noVThlmXUur4ohMTJezRE95
+\restrict Ito0J6cqmuFQU6wYAcahkdgloPDGpv8lcI2mhiC3BR7nK7OFfYppuXjDYotlHhC
 
--- Dumped from database version 15.19 (Homebrew)
--- Dumped by pg_dump version 15.19 (Homebrew)
+-- Dumped from database version 15.20 (Homebrew)
+-- Dumped by pg_dump version 15.20 (Homebrew)
 
 SET statement_timeout = 0;
 SET lock_timeout = 0;
@@ -396,7 +396,7 @@ CREATE TABLE public.alert_log (
     is_synthetic boolean DEFAULT false NOT NULL,
     payload jsonb,
     created_at timestamp with time zone DEFAULT now() NOT NULL,
-    CONSTRAINT alert_log_alert_type_check CHECK ((alert_type = ANY (ARRAY['CRITICAL_EVENT'::text, 'AUDIT_CHAIN'::text])))
+    CONSTRAINT alert_log_alert_type_check CHECK ((alert_type = ANY (ARRAY['CRITICAL_EVENT'::text, 'AUDIT_CHAIN'::text, 'HEALTH'::text])))
 );
 
 
@@ -411,7 +411,7 @@ COMMENT ON TABLE public.alert_log IS '알림 발송 이력 + 중복 방지. (ale
 -- Name: COLUMN alert_log.ref_key; Type: COMMENT; Schema: public; Owner: -
 --
 
-COMMENT ON COLUMN public.alert_log.ref_key IS 'CRITICAL_EVENT=security_events.event_id, AUDIT_CHAIN=db명:breaks:깨진audit_id들 지문';
+COMMENT ON COLUMN public.alert_log.ref_key IS 'CRITICAL_EVENT=security_events.event_id, AUDIT_CHAIN=db명:breaks:깨진audit_id들 지문, HEALTH=점검명:날짜 (FAIL) 또는 점검명:recovered:시각 (복구)';
 
 
 --
@@ -3400,5 +3400,5 @@ ALTER DEFAULT PRIVILEGES FOR ROLE summer IN SCHEMA public GRANT SELECT ON TABLES
 -- PostgreSQL database dump complete
 --
 
-\unrestrict a1rYtiSF1dEviIeRJAl3ge75hHicLQ70J44BVzx8noVThlmXUur4ohMTJezRE95
+\unrestrict Ito0J6cqmuFQU6wYAcahkdgloPDGpv8lcI2mhiC3BR7nK7OFfYppuXjDYotlHhC
 

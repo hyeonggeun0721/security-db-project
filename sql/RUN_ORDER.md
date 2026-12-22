@@ -380,6 +380,7 @@ python3 scripts/event_threat_linker.py                            # 임베딩/�
 | `com.security-db.auditverify.plist` | `com.security-db.auditverify` | 매일 04:00 | `verify_audit_chain.sh` — `fn_verify_audit_chain()` 실행, breaks>0 이면 `*** ALERT ***` 기록 + `alert_poller.py --source audit` 호출 + exit 2 | `logs/audit_verify.log` |
 | `com.security-db.epsssync.plist` | `com.security-db.epsssync` | 매일 05:00 | `epss_sync.py` — FIRST.org EPSS 재동기화 (EPSS 값은 매일 갱신) | `~/Library/Logs/security-db-epsssync.{out,err}.log` |
 | `com.security-db.alertpoll.plist` | `com.security-db.alertpoll` | **2분 주기** (`StartInterval 120`) | `alert_poller.py` — 최근 2h CRITICAL 이벤트 + 감사체인 손상 폴링 → `alert_notifier` 발송 (`alert_log` dedup) | `~/Library/Logs/security-db-alertpoll.{out,err}.log` |
+| `com.security-db.healthcheck.plist` (2026-12-22 추가) | `com.security-db.healthcheck` | **30분 주기** + `RunAtLoad` | `healthcheck.py` — 위 6개 잡의 등록·종료코드, 최신 백업, `vector` 동작, 파이프라인 신선도, 해시체인 점검 → FAIL 은 하루 1번·복구 시 1번 알림 (`logs/healthcheck_state.json` 1차, `alert_log` HEALTH 2차, V038) | `logs/healthcheck.log` (+ `~/Library/Logs/security-db-healthcheck.{out,err}.log`) |
 
 ### 등록 / 해제 / 확인
 
@@ -426,6 +427,38 @@ V033 마이그레이션 적용 + `event_threat_linker.py` 첫 실행을 확인�
 (exit 0) 확인. 첫 launchd 실행 로그: 신규 임베딩 9건 · THREAT_REPORT 매칭 12건 · PAST_EVENT 매칭
 27건 추가 → `event_threat_matches` 누적 THREAT_REPORT 52건 / PAST_EVENT 99건. `.err.log` 은 위
 "주의" 의 numpy/scipy `UserWarning` 한 줄뿐.
+
+## PostgreSQL 업그레이드 절차 (2026-12-22 추가)
+
+2026-11-26 `postgresql@15` 15.19 → 15.20 업그레이드로 keg 가 바뀌면서 소스 빌드로 넣어 둔
+pgvector(`vector.so`, `extension/vector*`)가 사라졌고, 이후 26일간 백업·합성·매칭·알림이 조용히
+실패했다(`reports/PROJECT_LOG.md` 0-1 장애 보고서). 그래서 `postgresql@15` 는 평소 **`brew pin`**
+상태로 두고, 업그레이드는 아래 순서로만 한다. `brew upgrade` 전체 실행도 pin 덕분에 이 포뮬러는 건너뛴다.
+
+```
+# 1) pin 해제
+brew unpin postgresql@15
+
+# 2) 업그레이드 전 수동 백업 (실패하면 exit 1 — 여기서 멈출 것)
+bash scripts/backup_scheduled.sh
+
+# 3) 업그레이드 (pgvector 포뮬러는 설치하지 않는다 — 다른 메이저 버전을 끌어옴)
+brew upgrade postgresql@15
+brew services restart postgresql@15      # 이 Mac 은 brew services(sh.brew.postgresql@15)로 서버를 띄운다
+
+# 4) pgvector 재빌드 — DB extversion 과 같은 태그를 PG_SYSROOT 우회로 빌드·설치·확인
+bash scripts/rebuild_pgvector.sh
+
+# 5) 전체 점검 (알림 없이 결과만) — 전부 OK 여야 한다
+python3 scripts/healthcheck.py --dry-run
+
+# 6) 다시 pin
+brew pin postgresql@15
+brew list --pinned                         # postgresql@15 확인
+```
+
+- 4)에서 `ALTER EXTENSION vector UPDATE` 는 하지 않는다. 확장 버전을 올리는 건 별도 작업으로 다룬다.
+- 5)가 FAIL 이면 6)으로 가지 말고 원인부터 본다. 백업 FAIL 은 2) 결과, `extension` FAIL 은 4) 결과를 확인한다.
 
 ## 운영 검증 (2026-09-07 수행)
 

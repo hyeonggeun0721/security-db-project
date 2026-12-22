@@ -175,6 +175,70 @@ _최종 갱신: 2026-09-08 KST (저장소 정리 — ERD 중복 제거 + README 
 
 ## 히스토리
 
+### 2026-12-22 KST — 재발방지(V038): 헬스체크+실패알림, 백업 실패본 처리, pgvector 재빌드 스크립트, brew pin
+
+지시서: `reports/prompts/0-2_재발방지.md`. 0-1 장애의 핵심("26일간 실패했는데 아무도 몰랐다")을 없애는 라운드.
+
+**0-1 「재발 방지 후보」 처리 결과**: ① 실패 알림 헬스체크 → `scripts/healthcheck.py` + launchd 30분 잡 + V038 (아래 1·2) / ② brew pin → `postgresql@15` pin + `rebuild_pgvector.sh` + RUN_ORDER 업그레이드 절차 (아래 4) / ③ 실패 시 0바이트 파일 처리 → `backup_scheduled.sh` `.partial` 방식 + 0바이트를 MIN_KEEP 에서 제외 (아래 3).
+
+#### 1. `scripts/healthcheck.py` (신규) + `V038__alert_log_health.sql`
+- 점검 7개(OK/FAIL/SKIP + 사유): `backup`, `launchd`, `extension`(`SELECT '[1,2,3]'::vector`), `fresh_sim`(2h), `fresh_match`(2h), `fresh_epss`(2일), `audit_chain`. 기준은 상수 + 근거 주석.
+- backup·launchd 는 DB 없이 판정. DB 접속 실패 시 DB 점검은 각각 FAIL.
+- 중복 방지: `logs/healthcheck_state.json`(1차, 원자적 저장) → 같은 점검 FAIL 은 하루 1번, FAIL→OK 시 '복구됨' 1번. DB 가 살아 있으면 `alert_log`(alert_type `HEALTH`, ref_key `backup:2026-12-22` / `backup:recovered:<시각>`)에 2차 기록.
+- `logs/healthcheck.log` 한 줄 요약(RotatingFileHandler 5MB×5, alert_notifier 와 같은 방식). 종료코드 FAIL 있으면 1.
+- V038: `alert_log_alert_type_check` 에 `'HEALTH'` 추가 + ref_key 코멘트 갱신. 라이브 적용 → `migrate.py status` **적용 38 · 미적용 0 · drift 0**.
+
+#### 2. launchd 등록 — `scripts/com.security-db.healthcheck.plist`
+- `StartInterval 1800` + `RunAtLoad true`, 인터프리터는 다른 plist 와 같은 anaconda python3.
+- `launchctl load` → `kickstart -k` → `launchctl list` **`- 0 com.security-db.healthcheck`** (exit 0). 로그: `OK backup=OK launchd=OK extension=OK fresh_sim=OK fresh_match=OK fresh_epss=OK audit_chain=OK | 알림 FAIL 0 복구 0`.
+
+#### 3. `scripts/backup_scheduled.sh`
+- pg_dump / pg_dumpall 을 `*.partial` 에 쓰고 성공 + 크기>0 일 때만 `mv`. DB 덤프 실패 시 `.partial` 삭제 후 exit 1. `trap ... EXIT` 로 중간 종료 시에도 `.partial` 정리.
+- roles 덤프 실패 시: DB 덤프는 이미 성공이므로 보존정책까지 진행하고 마지막에 exit 1.
+- 보존정책: 크기 0 파일은 MIN_KEEP 계산에서 제외(나이 기준 삭제는 동일 적용).
+- `BACKUP_DIR` 환경변수로 경로 지정 가능(테스트용, 기본값은 기존과 동일).
+
+#### 4. 재발 원인 차단
+- `brew pin postgresql@15` → `brew list --pinned` = `postgresql@15` ✅
+- `scripts/rebuild_pgvector.sh` (신규): DB `extversion` 읽기 → 같은 태그 clone(mktemp 폴더) → `PG_SYSROOT="$(xcrun --show-sdk-path)"` 빌드·설치 → `::vector` 확인 → trap 으로 빌드 폴더 삭제. **실제 실행 결과** exit 0, `commit 2627c5ff…`, 설치 `vector.so`, 확인 OK, 빌드 폴더 잔존 0.
+- `sql/RUN_ORDER.md`: 「PostgreSQL 업그레이드 절차」 절(unpin → 수동 백업 → `brew upgrade postgresql@15` + `brew services restart` → `rebuild_pgvector.sh` → `healthcheck.py --dry-run` → pin) + launchd 표에 healthcheck 행 추가.
+
+#### 5. 테스트 결과 (실제 출력 기준)
+| 테스트 | 방법 | 결과 |
+|---|---|---|
+| 백업 실패(접속 단계) | 임시 BACKUP_DIR + `PGDATABASE=no_such_db_hc` | exit 1, 폴더에 `backup.log` 만 (0바이트·`.partial` 없음) ✅ |
+| 백업 실패(쿼리 단계 — 장애와 같은 유형) | 스크래치 DB `hc_backup_scratch` + 권한 없는 role 로 `LOCK TABLE` 실패 유도 | `쿼리 실패: permission denied` → exit 1, 파일 없음 ✅. 스크래치 DB·role 삭제 |
+| 백업 정상 | 임시 BACKUP_DIR + security_db | exit 0, 새 dump 28,214,225 bytes, `.partial` 0 ✅ |
+| 보존정책 | 더미 정상 10개(1·2·3·20~26일 전) + 0바이트 8개(0·4·5·6·15~18일 전) | 정상 최신 7개 보존, 23~26일 정상 4개 + 15~18일 0바이트 4개 삭제 — 0바이트가 MIN_KEEP 에 안 세짐 ✅ |
+| 헬스체크 dry-run | 오래된 덤프만 있는 임시 `--backup-dir` + 임시 `--state-file` | `backup FAIL (4일 12시간 경과)`, exit 1, 상태파일 미생성 ✅ |
+| 헬스체크 중복 방지 | 같은 조건 실제 알림 모드 2회 | 1회차 `알림 FAIL 6`, 2회차 `알림 FAIL 0` → alerts.log 증가 **1** ✅ |
+| 헬스체크 복구 | 오늘 덤프 + 정상 로그로 교체 후 2회 | 1회차 `복구 1`, 2회차 `복구 0` → alerts.log 증가 **1**, 0 ✅ |
+| 라이브 dry-run | 기본 경로 | 7개 전부 OK, exit 0 ✅ |
+| pytest | `tests/test_healthcheck.py` 17개 신규(백업 나이·0바이트·실패로그·진행중·.partial·잠자기 유예, 신선도/EPSS 경계, launchctl 파싱, unload SKIP, vector 오류 FAIL, 상태 전이, 상태파일, V038 dedup·CHECK — 스크래치 DB) | **31 passed** (기존 14 + 신규 17) ✅ |
+| migrate status | — | 적용 38 · 미적용 0 · drift 0 ✅ |
+
+- 헬스체크 시나리오 테스트는 `--database no_such_db_hc` 로 돌려 라이브 `alert_log` 에 테스트 행을 남기지 않았다(동시에 "DB 가 죽어도 알림" 경로 검증). 실제 macOS 알림 2건(FAIL 6건 / 복구됨 1건)이 떴고 `logs/alerts.log`, `logs/healthcheck.log` 에 15:45 테스트 줄이 남아 있다.
+- 보존정책 2차 실행에서는 테스트가 만든 "0일 전 0바이트" 더미가 같은 초에 생성된 새 덤프와 이름이 겹쳐 덮어써졌다(테스트 아티팩트, 판정 영향 없음).
+
+#### 6. CI
+- push 후 결과는 다음 커밋에서 기록(아래 「CI 결과」).
+
+#### 7. 0-1 잔여 파일 정리 (사용자 승인분)
+- 남길 덤프 `security_db_20261126_034547.dump` `pg_restore --list` 402 엔트리 OK, SHA256 일치 확인 후 삭제.
+- 전: `failed_20261127_20261222/` 26개 0B · `pre_incident_20261126/` 29개 351M · `/tmp/pgvector-0.8.0` 194개 1.7M
+- 후: `failed_…` 삭제 · `pre_incident_20261126/` 3개 27M(덤프 + roles + 재생성한 `SHA256SUMS.txt`) · `/tmp/pgvector-0.8.0` 삭제
+
+#### 지시서와 다르게 한 것 (이유)
+1. **잠자기 유예(WAKE_GRACE 30분) 추가** — 지시서 기준값(2h/2h/2일/26h)은 그대로지만, 정상 운영이던 2026-11-12~11-26 에도 `[SIM]` 이벤트 간격이 2h 를 넘은 경우가 수십 번(최대 15시간대) 있었다. 노트북 잠자기 동안 launchd 주기 잡이 멈추기 때문. 그대로면 거의 매일 오탐 FAIL 이 나서 알림을 무시하게 된다. launchd 는 깨어날 때 밀린 잡을 실행하므로, `kern.waketime` 기준 깨어난 지 30분 미만이면 시간 기준 항목(backup 나이, fresh_sim, fresh_match)만 SKIP. 0바이트·실패 로그·vector 오류에는 유예가 없다.
+2. **`fresh_match` 도 synth unload 시 SKIP** — 매칭은 새 SIM 이벤트에서만 생긴다(11-12~11-26 SIM 622건 중 622건 매칭). synth 가 없으면 매칭도 멈추는 게 정상이라 같이 SKIP. threatlink unload 시에도 SKIP.
+3. **알림을 실행당 1건으로 묶음** — DB 가 죽으면 DB 점검 5개가 동시에 FAIL 이라 팝업 5개가 뜬다. 점검별 중복 방지는 그대로 두고, 이번 실행에서 새로 알릴 항목만 notify() 한 번에 모았다.
+4. **`--dry-run` 은 상태파일·healthcheck.log 도 쓰지 않음** — "결과만 출력" 을 문자 그대로 적용. 상태파일을 쓰면 dry-run 이 다음 실제 실행의 알림을 삼킨다.
+5. **`--database` 옵션 추가** — 지시서의 옵션은 `--dry-run`, `--state-file`, `--backup-dir` 뿐이지만, 이것만으로는 실제 알림 모드 테스트가 라이브 `alert_log` 에 테스트 행을 남긴다. alert_poller.py 와 같은 이름의 옵션으로 추가.
+6. **`backup_scheduled.sh` 에 `BACKUP_DIR` 환경변수 추가** — 기존엔 경로가 고정이라 "임시 BACKUP_DIR 로 실행" 테스트가 불가능했다.
+7. **`backup_scheduled.sh` 기존 버그 수정** — `prune()` 안 `log`(tee)가 stdout 으로도 나가 `$(prune …)` 반환값에 섞여, 삭제가 있는 날 요약 줄이 `DB덤프 보존 2026-12-22/삭제 15:45:12 보존정책 삭제: …` 로 깨졌다(지금까지 삭제가 없어 드러나지 않음). 해당 log 출력을 `>/dev/null`(파일 기록은 유지). 수정 후 `보존 10/삭제 8` 정상.
+8. **roles 덤프 실패 시 바로 exit 하지 않음** — "같은 방식" 의 `.partial` 처리는 그대로 하되, DB 덤프는 이미 성공했으므로 보존정책까지 돌고 마지막에 exit 1.
+9. **`rebuild_pgvector.sh` 를 라이브에서 1회 실행** — 같은 0.8.0 을 같은 위치에 재설치하는 것이라 장애 재현이 아니고, 스크립트가 실제로 도는지 확인하는 유일한 방법이라 실행했다.
+
 ### 2026-12-22 KST — 장애 보고서: pgvector pg15 라이브러리 소실로 26일간 백업·합성·매칭·알림 중단
 
 스키마/마이그레이션 변경 없음(`sql/V###` 미수정, `ALTER EXTENSION` 미실행). 확장 바이너리 재빌드 + 백업 파일 재배치만 수행.

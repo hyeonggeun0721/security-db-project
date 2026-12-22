@@ -1,0 +1,439 @@
+#!/usr/bin/env python3
+"""
+healthcheck.py — security_db 운영 헬스체크 + 실패 알림 (launchd 30분 주기)
+
+배경: 2026-11-27 ~ 12-22 pgvector 라이브러리 소실로 백업·합성·매칭·알림 잡이 26일간
+"조용히" 실패했다(PROJECT_LOG 0-1 장애 보고서). 이 스크립트는 그런 실패를 자동으로 알린다.
+
+■ 설계 원칙 — DB 가 죽어 있어도 알림이 가야 한다
+  - backup / launchd 점검은 DB 없이 판정한다(파일과 launchctl 만 본다).
+  - 알림 중복 방지의 1차 판정은 로컬 상태 파일(logs/healthcheck_state.json).
+    DB 가 살아 있으면 alert_log(alert_type='HEALTH', V038)에도 기록한다.
+
+■ 점검 항목 (각각 OK / FAIL / SKIP + 사유)
+  backup       최신 security_db_*.dump 가 26h 이내·크기>0, backup.log 마지막 실행이
+               '백업 종료'로 끝나고 '실패'가 없음
+  launchd      com.security-db.* 6종 등록 + 마지막 종료코드 0
+  extension    SELECT '[1,2,3]'::vector 성공 (DB 접속 실패도 FAIL) — 0-1 장애를 바로 잡는 점검
+  fresh_sim    [SIM] 이벤트 최신 detected_at 2h 이내          (synth unload 면 SKIP)
+  fresh_match  event_threat_matches 최신 matched_at 2h 이내    (synth/threatlink unload 면 SKIP)
+  fresh_epss   nvd_cve_details.epss_model_date 2일 이내
+  audit_chain  fn_verify_audit_chain() 결과 0행
+
+■ 알림 (alert_notifier.notify 재사용)
+  같은 점검이 계속 FAIL 이면 하루 1번만. FAIL -> OK 로 돌아오면 '복구됨' 1번.
+  이번 실행에서 새로 알릴 항목들을 notify() 한 번으로 묶는다(팝업 폭주 방지).
+
+■ 잠자기(sleep) 유예
+  노트북이 잠들면 launchd 주기 잡도 멈췄다가 깨어날 때 밀린 실행을 한다. 그래서 정상 운영이던
+  2026-11-12 ~ 11-26 에도 [SIM] 이벤트 간격이 2h 를 넘은 경우가 수십 번 있었다(최대 15h).
+  시간 기준 항목(backup 나이, fresh_sim, fresh_match)은 깨어난 지 WAKE_GRACE 미만이면
+  FAIL 대신 SKIP 한다. 깨어난 시각은 macOS sysctl kern.waketime/boottime 로 얻는다.
+
+사용:
+  python3 scripts/healthcheck.py                 # 점검 + 알림 + 상태파일/로그 기록
+  python3 scripts/healthcheck.py --dry-run       # 알림·상태파일·로그 기록 없이 결과만 출력
+  python3 scripts/healthcheck.py --backup-dir /tmp/x --state-file /tmp/s.json   # 테스트용 경로
+종료코드: FAIL 이 없으면 0, 하나라도 있으면 1.
+환경변수: PGDATABASE (기본 security_db)
+"""
+import argparse
+import datetime as dt
+import json
+import logging
+import os
+import re
+import subprocess
+import sys
+from dataclasses import dataclass
+from logging.handlers import RotatingFileHandler
+from pathlib import Path
+
+import psycopg2
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from alert_notifier import notify  # noqa: E402
+
+PROJ = Path(__file__).resolve().parent.parent
+DEFAULT_BACKUP_DIR = PROJ / "db_backups"
+DEFAULT_STATE_FILE = PROJ / "logs" / "healthcheck_state.json"
+HEALTH_LOG = PROJ / "logs" / "healthcheck.log"
+DB_NAME = os.environ.get("PGDATABASE", "security_db")
+
+JOBS = ("backup", "synth", "threatlink", "alertpoll", "epsssync", "auditverify")
+LABEL_PREFIX = "com.security-db."
+
+# --- 판정 기준 (근거) ----------------------------------------------------------
+# 백업: 매일 03:30 실행 + 지연 여유 2h
+BACKUP_MAX_AGE = dt.timedelta(hours=26)
+# 백업이 '시작'만 찍히고 '종료'가 없으면 실패로 보되, 시작 후 이 시간 안이면 진행 중으로 본다(평소 5초 내외)
+BACKUP_IN_PROGRESS = dt.timedelta(minutes=15)
+# synth 25분 주기 -> 4회 연속 누락이면 이상
+SIM_MAX_AGE = dt.timedelta(hours=2)
+# threatlink 10분 주기. 새 [SIM] 이벤트는 전부 PAST_EVENT 매칭이 생긴다
+# (2026-11-12~11-26 SIM 622건 중 622건 매칭) -> synth 와 같은 기준
+MATCH_MAX_AGE = dt.timedelta(hours=2)
+# FIRST 가 EPSS 를 매일 발행, epsssync 매일 05:00 -> 하루 밀림까지 허용
+EPSS_MAX_AGE_DAYS = 2
+# 깨어난 직후 launchd 가 밀린 잡을 돌릴 시간
+WAKE_GRACE = dt.timedelta(minutes=30)
+
+
+@dataclass
+class CheckResult:
+    name: str
+    status: str          # OK / FAIL / SKIP
+    reason: str
+
+
+def fmt_td(td):
+    mins = int(td.total_seconds() // 60)
+    if mins < 60:
+        return f"{mins}분"
+    h, m = divmod(mins, 60)
+    return f"{h}시간 {m}분" if h < 48 else f"{h // 24}일 {h % 24}시간"
+
+
+def awake_duration(now):
+    """마지막 기상(또는 부팅) 이후 경과 시간. macOS 가 아니거나 못 읽으면 None(유예 없음)."""
+    if sys.platform != "darwin":
+        return None
+    try:
+        out = subprocess.run(["sysctl", "-n", "kern.waketime", "kern.boottime"],
+                             capture_output=True, text=True, timeout=5).stdout
+        secs = [int(s) for s in re.findall(r"sec = (\d+)", out)]
+        if not secs:
+            return None
+        return now - dt.datetime.fromtimestamp(max(secs), tz=now.tzinfo)
+    except Exception:
+        return None
+
+
+def in_wake_grace(awake_for):
+    return awake_for is not None and awake_for < WAKE_GRACE
+
+
+# --- 1. 백업 (DB 불필요) --------------------------------------------------------
+def last_backup_run(log_text):
+    """backup.log 마지막 '=== 백업 시작' 이후 줄들. 시작 기록이 없으면 None."""
+    lines = log_text.splitlines()
+    idx = max((i for i, ln in enumerate(lines) if "=== 백업 시작" in ln), default=None)
+    return None if idx is None else lines[idx:]
+
+
+def check_backup(backup_dir, now, awake_for=None):
+    backup_dir = Path(backup_dir)
+    problems, stale = [], None
+
+    dumps = list(backup_dir.glob("security_db_*.dump"))
+    if not dumps:
+        problems.append(f"{backup_dir} 에 security_db_*.dump 없음")
+    else:
+        latest = max(dumps, key=lambda p: p.stat().st_mtime)
+        st = latest.stat()
+        if st.st_size == 0:
+            problems.append(f"최신 덤프 {latest.name} 크기 0")
+        age = now - dt.datetime.fromtimestamp(st.st_mtime, tz=now.tzinfo)
+        if age > BACKUP_MAX_AGE:
+            stale = f"최신 덤프 {latest.name} {fmt_td(age)} 경과(기준 {fmt_td(BACKUP_MAX_AGE)})"
+
+    log = backup_dir / "backup.log"
+    run = last_backup_run(log.read_text(encoding="utf-8", errors="replace")) if log.exists() else None
+    if run is None:
+        problems.append("backup.log 에 실행 기록 없음")
+    else:
+        failed = [ln for ln in run if "실패" in ln]
+        if failed:
+            problems.append(f"마지막 실행 실패: {failed[0].strip()[:160]}")
+        elif not any("=== 백업 종료" in ln for ln in run):
+            try:
+                started = dt.datetime.strptime(run[0][:19], "%Y-%m-%d %H:%M:%S").replace(tzinfo=now.tzinfo)
+            except ValueError:
+                started = None
+            if started is None or now - started > BACKUP_IN_PROGRESS:
+                problems.append("마지막 실행이 '백업 종료' 없이 끝남")
+
+    if stale:
+        if not problems and in_wake_grace(awake_for):
+            return CheckResult("backup", "SKIP", f"{stale}, 깨어난 지 {fmt_td(awake_for)} — 밀린 백업 대기")
+        problems.append(stale)
+    if problems:
+        return CheckResult("backup", "FAIL", "; ".join(problems))
+    return CheckResult("backup", "OK", f"최신 {latest.name} ({st.st_size:,} bytes, {fmt_td(age)} 전)")
+
+
+# --- 2. launchd (DB 불필요) -----------------------------------------------------
+def launchctl_jobs():
+    """{'backup': '0', ...} — 짧은 잡 이름 -> 마지막 종료코드 문자열. 미등록 잡은 키 없음."""
+    try:
+        out = subprocess.run(["launchctl", "list"], capture_output=True, text=True, timeout=10).stdout
+    except Exception:
+        return {}
+    return parse_launchctl(out)
+
+
+def parse_launchctl(text):
+    jobs = {}
+    for ln in text.splitlines():
+        parts = ln.split()
+        if len(parts) == 3 and parts[2].startswith(LABEL_PREFIX):
+            jobs[parts[2][len(LABEL_PREFIX):]] = parts[1]
+    return jobs
+
+
+def check_launchd(jobs):
+    missing = [j for j in JOBS if j not in jobs]
+    bad = [f"{j}=exit {jobs[j]}" for j in JOBS if j in jobs and jobs[j] != "0"]
+    if missing or bad:
+        parts = ([f"미등록: {', '.join(missing)}"] if missing else []) + \
+                ([f"비정상 종료: {', '.join(bad)}"] if bad else [])
+        return CheckResult("launchd", "FAIL", "; ".join(parts))
+    return CheckResult("launchd", "OK", f"{len(JOBS)}종 등록, 모두 exit 0")
+
+
+# --- 3~5. DB 점검 ---------------------------------------------------------------
+def _query(conn, sql):
+    cur = conn.cursor()
+    try:
+        cur.execute(sql)
+        return cur.fetchone()[0]
+    finally:
+        cur.close()
+
+
+def _db_fail(name, conn, err):
+    """DB 쿼리 실패 시 FAIL. 다음 점검을 위해 트랜잭션을 되돌린다."""
+    if conn is not None:
+        conn.rollback()
+    first = str(err).strip().splitlines()[0] if str(err).strip() else type(err).__name__
+    return CheckResult(name, "FAIL", f"쿼리 실패: {first[:160]}")
+
+
+def check_extension(conn, conn_err):
+    if conn is None:
+        return CheckResult("extension", "FAIL", f"DB 접속 실패: {conn_err}")
+    try:
+        _query(conn, "SELECT '[1,2,3]'::vector")
+        return CheckResult("extension", "OK", "vector 타입 동작")
+    except Exception as e:
+        return _db_fail("extension", conn, e)
+
+
+def eval_freshness(name, latest, now, max_age, awake_for=None):
+    """최신 시각(latest)이 max_age 안인지. 잠자기 직후면 SKIP."""
+    if latest is None:
+        return CheckResult(name, "FAIL", "기록 없음")
+    age = now - latest
+    if age <= max_age:
+        return CheckResult(name, "OK", f"최신 {fmt_td(age)} 전")
+    if in_wake_grace(awake_for):
+        return CheckResult(name, "SKIP", f"최신 {fmt_td(age)} 전이지만 깨어난 지 {fmt_td(awake_for)} — 밀린 잡 대기")
+    return CheckResult(name, "FAIL", f"최신 {fmt_td(age)} 전 (기준 {fmt_td(max_age)})")
+
+
+def eval_epss(model_date, today):
+    if model_date is None:
+        return CheckResult("fresh_epss", "FAIL", "epss_model_date 없음")
+    days = (today - model_date).days
+    if days <= EPSS_MAX_AGE_DAYS:
+        return CheckResult("fresh_epss", "OK", f"epss_model_date={model_date} ({days}일 전)")
+    return CheckResult("fresh_epss", "FAIL", f"epss_model_date={model_date} ({days}일 전, 기준 {EPSS_MAX_AGE_DAYS}일)")
+
+
+def check_freshness(conn, conn_err, jobs, now, awake_for):
+    out = []
+    specs = [
+        ("fresh_sim", ("synth",), SIM_MAX_AGE,
+         "SELECT max(detected_at) FROM security_events WHERE description LIKE '[SIM]%'"),
+        ("fresh_match", ("synth", "threatlink"), MATCH_MAX_AGE,
+         "SELECT max(matched_at) FROM event_threat_matches"),
+    ]
+    for name, needs, max_age, sql in specs:
+        unloaded = [j for j in needs if j not in jobs]
+        if unloaded:
+            out.append(CheckResult(name, "SKIP", f"{', '.join(unloaded)} 잡 unload 상태"))
+        elif conn is None:
+            out.append(CheckResult(name, "FAIL", f"DB 접속 실패: {conn_err}"))
+        else:
+            try:
+                out.append(eval_freshness(name, _query(conn, sql), now, max_age, awake_for))
+            except Exception as e:
+                out.append(_db_fail(name, conn, e))
+    if conn is None:
+        out.append(CheckResult("fresh_epss", "FAIL", f"DB 접속 실패: {conn_err}"))
+    else:
+        try:
+            out.append(eval_epss(_query(conn, "SELECT max(epss_model_date) FROM nvd_cve_details"), now.date()))
+        except Exception as e:
+            out.append(_db_fail("fresh_epss", conn, e))
+    return out
+
+
+def check_audit_chain(conn, conn_err):
+    if conn is None:
+        return CheckResult("audit_chain", "FAIL", f"DB 접속 실패: {conn_err}")
+    try:
+        n = _query(conn, "SELECT count(*) FROM fn_verify_audit_chain()")
+    except Exception as e:
+        return _db_fail("audit_chain", conn, e)
+    if n == 0:
+        return CheckResult("audit_chain", "OK", "해시체인 무결")
+    return CheckResult("audit_chain", "FAIL", f"해시체인 문제 {n}행")
+
+
+# --- 중복 방지 상태 전이 -----------------------------------------------------------
+def decide(prev, status, today):
+    """
+    (action, new_state). action: 'FAIL' | 'RECOVERED' | None
+      FAIL : 오늘 아직 안 알렸으면 알림. 같은 날 반복 FAIL 은 무시.
+      OK   : 직전이 FAIL 이었으면 '복구됨' 한 번.
+      SKIP : 판정 보류 — 상태를 바꾸지 않는다.
+    """
+    prev = prev or {"status": "OK", "last_alert": None}
+    if status == "SKIP":
+        return None, prev
+    if status == "FAIL":
+        if prev.get("last_alert") == today:
+            return None, {"status": "FAIL", "last_alert": today}
+        return "FAIL", {"status": "FAIL", "last_alert": today}
+    if prev.get("status") == "FAIL":
+        return "RECOVERED", {"status": "OK", "last_alert": None}
+    return None, {"status": "OK", "last_alert": None}
+
+
+def load_state(path):
+    try:
+        return json.loads(Path(path).read_text(encoding="utf-8"))
+    except (FileNotFoundError, ValueError):
+        return {}
+
+
+def save_state(path, state):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(tmp, path)          # 쓰다가 죽어도 기존 상태 파일은 온전
+
+
+def record_alert_log(conn, name, action, reason, channels, now):
+    """alert_log 에 HEALTH 행 기록(V038). 같은 ref_key 면 무시. 신규 기록이면 True."""
+    today = now.date().isoformat()
+    ref_key = f"{name}:{today}" if action == "FAIL" else f"{name}:recovered:{now:%Y-%m-%dT%H:%M:%S}"
+    summary = f"[{name}] {'FAIL' if action == 'FAIL' else '복구됨'} — {reason}"
+    cur = conn.cursor()
+    try:
+        cur.execute(
+            "INSERT INTO alert_log (alert_type, ref_key, severity, summary, channels, payload) "
+            "VALUES ('HEALTH', %s, %s, %s, %s, %s) "
+            "ON CONFLICT (alert_type, ref_key) DO NOTHING RETURNING alert_id",
+            (ref_key, "HIGH" if action == "FAIL" else "INFO", summary, channels,
+             json.dumps({"check": name, "action": action, "reason": reason}, ensure_ascii=False)))
+        return cur.fetchone() is not None
+    finally:
+        cur.close()
+
+
+def _health_logger():
+    lg = logging.getLogger("healthcheck")
+    lg.setLevel(logging.INFO)
+    lg.propagate = False
+    if not lg.handlers:
+        HEALTH_LOG.parent.mkdir(exist_ok=True)
+        # alert_notifier 와 같은 방식: 5MB 씩 5개까지 회전
+        h = RotatingFileHandler(HEALTH_LOG, maxBytes=5_000_000, backupCount=5, encoding="utf-8")
+        h.setFormatter(logging.Formatter("%(message)s"))
+        lg.addHandler(h)
+    return lg
+
+
+def run_checks(backup_dir, database, now):
+    awake_for = awake_duration(now)
+    jobs = launchctl_jobs()
+    results = [check_backup(backup_dir, now, awake_for), check_launchd(jobs)]
+
+    conn, conn_err = None, None
+    try:
+        conn = psycopg2.connect(dbname=database, connect_timeout=5,
+                                options="-c statement_timeout=60000")
+    except Exception as e:
+        conn_err = str(e).strip().splitlines()[0] if str(e).strip() else type(e).__name__
+    # 각 DB 점검은 자체적으로 예외를 잡아 FAIL 로 바꾼다(한 점검 실패가 나머지를 막지 않음)
+    results.append(check_extension(conn, conn_err))
+    results.extend(check_freshness(conn, conn_err, jobs, now, awake_for))
+    results.append(check_audit_chain(conn, conn_err))
+    return results, conn
+
+
+def main():
+    ap = argparse.ArgumentParser(description="security_db 운영 헬스체크 + 실패 알림")
+    ap.add_argument("--dry-run", action="store_true", help="알림·상태파일·로그 기록 없이 결과만 출력")
+    ap.add_argument("--state-file", default=str(DEFAULT_STATE_FILE))
+    ap.add_argument("--backup-dir", default=str(DEFAULT_BACKUP_DIR))
+    ap.add_argument("--database", default=DB_NAME)
+    a = ap.parse_args()
+
+    now = dt.datetime.now().astimezone()
+    results, conn = run_checks(a.backup_dir, a.database, now)
+    try:
+        for r in results:
+            print(f"  {r.status:<4}  {r.name:<12} {r.reason}")
+        fails = [r for r in results if r.status == "FAIL"]
+
+        if a.dry_run:
+            print(f"[dry-run] FAIL {len(fails)}건 — 알림/상태 기록 안 함")
+            return 1 if fails else 0
+
+        state = load_state(a.state_file)
+        today = now.date().isoformat()
+        new_fail, recovered = [], []
+        for r in results:
+            action, state[r.name] = decide(state.get(r.name), r.status, today)
+            if action == "FAIL":
+                new_fail.append(r)
+            elif action == "RECOVERED":
+                recovered.append(r)
+
+        channels = []
+        if new_fail:
+            channels = notify(f"⚠️ security_db 헬스체크 — FAIL {len(new_fail)}건",
+                              "\n".join(f"[{r.name}] {r.reason}" for r in new_fail),
+                              subtitle=", ".join(r.name for r in new_fail))
+        rchannels = []
+        if recovered:
+            rchannels = notify(f"✅ security_db 헬스체크 — 복구됨 {len(recovered)}건",
+                               "\n".join(f"[{r.name}] {r.reason}" for r in recovered),
+                               subtitle=", ".join(r.name for r in recovered))
+        # 상태 파일이 1차 기록: 알림 직후 저장해야 DB 기록이 실패해도 다음 실행에 중복 알림이 안 간다
+        save_state(a.state_file, state)
+
+        db_note = ""
+        if (new_fail or recovered) and conn is not None:
+            try:
+                for r in new_fail:
+                    record_alert_log(conn, r.name, "FAIL", r.reason, channels, now)
+                for r in recovered:
+                    record_alert_log(conn, r.name, "RECOVERED", r.reason, rchannels, now)
+                conn.commit()
+                db_note = " alert_log=기록"
+            except Exception as e:
+                conn.rollback()
+                db_note = f" alert_log=실패({str(e).strip().splitlines()[0][:80]})"
+        elif new_fail or recovered:
+            db_note = " alert_log=DB없음(상태파일만)"
+
+        summary = " ".join(f"{r.name}={r.status}" for r in results)
+        line = (f"{now:%Y-%m-%d %H:%M:%S}  {'FAIL' if fails else 'OK  '}  {summary}  "
+                f"| 알림 FAIL {len(new_fail)} 복구 {len(recovered)}{db_note}")
+        if fails:
+            line += "  | " + "; ".join(f"{r.name}: {r.reason}" for r in fails)
+        _health_logger().info(line)
+        print(line)
+        return 1 if fails else 0
+    finally:
+        if conn is not None:
+            conn.close()
+
+
+if __name__ == "__main__":
+    sys.exit(main())
