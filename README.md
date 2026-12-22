@@ -23,6 +23,7 @@
 | 데이터 품질 | 타입 강화, CVSS↔severity 정합성, FK 참조동작, CHECK 제약, 시간 무결성 트리거 | V012·V013·V018·V020·V028 |
 | 외부 연동 | NVD REST API, EPSS 악용확률(`priority = cvss × epss`), KISA 설정취약점 스캐너 | V017·V030·V031 |
 | 실시간 알림 | `alert_log` dedup + 폴링 기반 다채널 알림(macOS/Slack/이메일) | V032 |
+| 운영 헬스체크 | `healthcheck.py` 30분 주기 — 백업·잡·`vector`·신선도·해시체인 7개 점검, 실패 하루 1회·복구 1회 알림 | V038 |
 | 유사 사례 매칭 | `security_events.embedding` + `event_threat_matches`(THREAT_REPORT / PAST_EVENT) | V033·V035 |
 | SOC 대시보드 | Streamlit — 요약 카드, 자산 위험도, ATT&CK 분포, EPSS 우선순위, 유사 사례 매칭 | `scripts/soc_dashboard.py` |
 
@@ -111,9 +112,10 @@ streamlit run scripts/soc_dashboard.py
 
 ## 테스트 실행
 
-`tests/` 는 pytest 회귀 스위트다. 마이그레이션 검증절(`-- @migrate:verify`) 중 보안·무결성상
-중요한 8가지(V018 FK RESTRICT / V023 감사 해시체인 / V028 시간 무결성 / V029·V015 RLS /
-V033 제약 / V036 SIM 정리 / V037 비밀번호 로테이션 기록)를 자동 pass/fail 로 옮긴 것.
+`tests/` 는 pytest 회귀 스위트다(33개). 마이그레이션 검증절(`-- @migrate:verify`) 중 보안·무결성상
+중요한 것(V018 FK RESTRICT / V023 감사 해시체인 / V028 시간 무결성 / V029·V015 RLS /
+V033 제약 / V036 SIM 정리 / V037 비밀번호 로테이션 기록 / V038 alert_log)과 `healthcheck.py` 판정 로직을
+자동 pass/fail 로 확인한다.
 
 ```bash
 source .venv/bin/activate                # 퀵스타트 2) 의 venv
@@ -133,13 +135,14 @@ pytest tests/ -v
 
 | 문서 | 내용 |
 |---|---|
-| [`sql/RUN_ORDER.md`](sql/RUN_ORDER.md) | **마이그레이션 적용 순서·의존관계의 정본.** forward-only 정책, 숨은 의존성, 재실행 주의, pytest 로 옮긴 검증절 목록 |
+| [`sql/RUN_ORDER.md`](sql/RUN_ORDER.md) | **마이그레이션 적용 순서·의존관계의 정본.** forward-only 정책, 숨은 의존성, 재실행 주의, pytest 로 옮긴 검증절 목록, 「CI 에서 빠지는 검증」, 「PostgreSQL 업그레이드 절차」 |
 | [`reports/PROJECT_LOG.md`](reports/PROJECT_LOG.md) | 라운드별 작업 히스토리 + "현재 상태" 스냅샷 |
 | [`PERFORMANCE_NOTES.md`](PERFORMANCE_NOTES.md) | 인덱스 전략, RLS 함수 호출 비용, 병목 후보 |
 | [`sql/TLS_SSL_GUIDE.md`](sql/TLS_SSL_GUIDE.md) | 운영 전환 시 TLS/SSL + pg_hba scram 적용 절차 (현재 미적용) |
 | [`sql/SYSTEMD_DEPLOYMENT_GUIDE.md`](sql/SYSTEMD_DEPLOYMENT_GUIDE.md) | launchd → systemd timer / cron 이식 가이드 (현재 미적용) |
-| `tests/` | pytest 회귀 스위트 (8개 시나리오, 스크래치 DB 전용) |
-| `.github/workflows/migrate-check.yml` | 빈 DB 전체 마이그레이션 재현 + drift 0 + pytest 자동 검증 (CI) |
+| `tests/` | pytest 회귀 스위트 (33개: 검증절 이관 + 헬스체크 판정 로직, DB 테스트는 스크래치 DB 전용) |
+| `.github/workflows/migrate-check.yml` | `requirements.lock` 설치 + 빈 DB 전체 마이그레이션 재현(`--skip-verify`) + drift 0 + pytest 자동 검증 (CI) |
+| `reports/prompts/` | 단계별 작업 지시서 보관 (0-1 장애복구 ~ 0-4 현재상태정리 …) |
 
 > 프로젝트 초기 단계의 스냅샷/스크래치 출력은 [`reports/archive/`](reports/archive/) 에 있다(활성 문서 아님, 낡았을 수 있음).
 

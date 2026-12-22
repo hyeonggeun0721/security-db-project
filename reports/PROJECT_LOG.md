@@ -9,171 +9,113 @@
 
 ## 현재 상태
 
-> **2026-12-22 장애 복구 완료(상세: 히스토리)**
+_최종 갱신: 2026-12-22 22:58 KST (0단계 완료 — 0-1 장애 복구 · 0-2 재발 방지 · 0-3 전용 .venv 반영. 아래 값은 이 시각에 직접 확인한 것)_
 
-_최종 갱신: 2026-09-08 KST (저장소 정리 — ERD 중복 제거 + README ERD 섹션 + 낡은 스크래치 파일 아카이브)_
+### 1. 위치 · 환경
+- 경로 **`~/security_db_project/`** (macOS TCC 때문에 `~/Desktop` 에서 이동). GitHub 비공개 저장소 `origin` → `github.com/hyeonggeun0721/security-db-project`, 매 라운드 `git add -A && commit && push`.
+- 파이썬: 프로젝트 전용 **`.venv`** (Homebrew `python@3.11` **3.11.18**, arm64). 버전 고정 **`requirements.lock`**(78 패키지, `pip install -r requirements-dev.txt -c requirements.lock`). Anaconda 기본 환경은 더 이상 쓰지 않음(2026-12-22 「환경」).
+- DB: **PostgreSQL 15.20** (Homebrew `postgresql@15`, `brew services`) + **pgvector 0.8.0** 소스 빌드(`lib/postgresql/vector.so`). 업그레이드 후 재빌드는 `scripts/rebuild_pgvector.sh`, 절차는 `RUN_ORDER.md` 「PostgreSQL 업그레이드 절차」.
+- **`brew list --pinned`: `postgresql@15`, `python@3.11`**.
+- 임베딩 모델 `jhgan/ko-sroberta-multitask`(768차원, `~/.cache/huggingface` 캐시). 대용량/자격증명은 `.gitignore`(`db_backups/`, `logs/`, `*.dump`, `.env*`, `.venv/` 등).
 
-### 프로젝트 위치 / 적용 방식
-- 경로: **`~/security_db_project/`** (macOS TCC 때문에 `~/Desktop` 에서 이동)
-- 스키마: `scripts/migrate.py` 로 `sql/V001__*.sql` ~ **`V037__*.sql`** 적용.
-  `migrate.py status` → **적용됨 37 · 미적용 0 · drift 0**. 이번 라운드도 스키마 변경 없음
-  (`tests/` 신설 + `migrate.py --skip-verify` 플래그 + 문서/CI). 빈 DB 재현 + pytest 는
-  `.github/workflows/migrate-check.yml` 이 매 push/PR 마다 자동 검증.
-- **자동 회귀 테스트**: `tests/` 의 pytest 스위트가 검증절 8가지(V018/V023/V028/V029/V015/
-  V033/V036/V037)를 자동 pass/fail 로 확인. 전용 스크래치 DB `security_db_pytest` 에서만
-  돌고 라이브 `security_db` 는 접속 대상이 아님(코드로 강제). 나머지 검증절은 여전히 수동.
-- **임베딩 모델**: `jhgan/ko-sroberta-multitask`(한국어 특화, 768차원). V035 에서
-  `all-MiniLM-L6-v2`(384차원)에서 교체 — 다국어 범용 모델의 한국어 주제 해상도 한계 때문.
-- **forward-only 마이그레이션 정책**: 다운(롤백) 파일 없음 = 의도된 설계. 되돌릴 땐 새 `V###`
-  로 역작업 추가(V036·V037 이 그 사례). 근거는 `RUN_ORDER.md` 「forward-only 마이그레이션 정책」.
-- 적용된 마이그레이션 파일은 불변. 변경은 새 `V###` 파일 추가로만.
-- **Git 관리 중**: 2026-09-08 저장소 초기화 + 단계별 커밋 히스토리 재구성 후
-  **GitHub 비공개 저장소 연결 완료**(`origin` → `github.com/hyeonggeun0721/security-db-project`).
-  매 작업 라운드 종료 시 `git add -A && git commit && git push origin main` 을 기본으로 한다.
-  대용량/자격증명은 `.gitignore` 로 제외(`db_backups/`, `logs/`, `*.dump`, `.env*`, `*.pem/key`, `__pycache__`).
+### 2. 스키마
+- `migrate.py status` → **적용됨 38 · 미적용 0 · drift 0**. 최신 **`V038__alert_log_health.sql`**.
+- **forward-only**: 적용된 `V###` 는 불변(sha256 drift 탐지), 되돌리기·변경은 새 `V###` 로만(근거: `RUN_ORDER.md` 「forward-only 마이그레이션 정책」).
+- 라이브 수치: 테이블 18 · 뷰 8 · 매트뷰 1 · RLS 정책 9 · `security_events` 3,571(`[SIM]` 3,529 / 실제 42) · `responses` 1,082 · `event_threat_matches` PAST_EVENT 10,681 / THREAT_REPORT 98 · `audit_log` 8,337 · `vulnerabilities` NVD 12 / SCAN 14 / MANUAL 2.
 
-### 완료된 항목 (누적)
-- 핵심 스키마 + pgvector 벡터검색 + 6대 고도화(감사로그/RBAC/CVSS스코어링/RLS/이상탐지/ATT&CK)
-- 실무보완: 타입강화, CVSS정합성, 감사로그 불변성+보존, RLS확장, 인증강화 가이드, 백업/복구
-- FK 참조동작 정비(V018), departments 마스터+FK(V019), event_type CHECK→마스터+FK(V027)
-- search_path 고정(V021), 함수 EXECUTE 최소화(V022), **감사로그 해시체인 + `fn_verify_audit_chain()`**(V023)
-- 컬럼 단위 권한(V024), `mv_asset_risk_score`+갱신함수(V025), 자원제한(V026), 시간무결성 트리거(V028)
-- 합성 이벤트 파이프라인: `svc_event_ingest` 최소권한 계정 + RLS `WITH CHECK ('[SIM]%')`(V029),
-  `scripts/generate_synthetic_events.py`
-- **KISA 설정취약점 통합(V030)**: `kisa_scanner.py`(U-01~U-72)를 리눅스에서 실행 →
-  `import_kisa_results.py` 가 "취약" 만 `vulnerabilities`(`source='SCAN'`, `finding_ref='KISA-U-##'`)
-  + `scan_runs` + `asset_vulnerabilities` 로 적재. KISA 중요도 상/중/하 → HIGH·7.5 / MEDIUM·5.0 / LOW·2.5
-  환산으로 `vw_asset_risk_score` 그대로 재사용.
-- **EPSS 악용확률 연동(V031)**: `epss_sync.py` 가 FIRST.org EPSS API 로 `nvd_cve_details.epss_*` 채움.
-  `vw_priority_vulnerabilities` = **priority_score = cvss_score × epss_score** + `epss_over_cvss` 플래그
-  (CVSS 낮은데 실제 악용 상위). 대시보드 섹션 h(priority vs CVSS 대조) 추가.
-- **실시간 알림/에스컬레이션(V032)**: `alert_notifier.py`(macOS/Slack/이메일 다채널 + `logs/alerts.log`) +
-  `alert_poller.py`(폴링, launchd 2분). 소스 (a) 최근 2h CRITICAL `security_events`([SIM] 포함, 문구 표기),
-  (b) 감사체인 손상. `alert_log(alert_type, ref_key)` UNIQUE 로 **중복 알림 방지**.
-- **벡터검색 ↔ 이벤트 자동 매칭(V033)**: `security_events.embedding VECTOR(384)`(+ HNSW) 추가 →
-  `event_threat_linker.py` 가 신규 이벤트 임베딩을 채우고 `threat_reports`/과거 이벤트와 코사인
-  유사도 매칭을 `event_threat_matches`(`match_type` = `THREAT_REPORT` | `PAST_EVENT`, `uq_etm_dedup`
-  + `ON CONFLICT DO NOTHING`)에 적재. 조회용 `vw_event_threat_matches`. SOC 대시보드 섹션 i 를
-  i-1(THREAT_REPORT)/i-2(PAST_EVENT) 로 분리 — 유사도 스케일이 다른 두 종류가 서로를 밀어내지 않도록.
-  launchd `com.security-db.threatlink` 10분 주기로 등록.
-- **원본 이벤트 description 백필**: `backfill_event_descriptions.py` 가 큐레이션 이벤트 30건
-  (V029 이전이라 `description IS NULL` 이던 것)을 실데이터(asset/CVE/severity/event_type)만으로
-  한 줄 요약해 채움(`[SIM]` 없음, `WHERE description IS NULL` 멱등). 이제 실제 이벤트도
-  임베딩/매칭 대상. 실데이터 기준 매칭 품질 검증 결과는 히스토리 2026-09-08 항목 참고.
-- **실제 이벤트 표본 확충 + threat_reports 커버리지(V034)**: `V034__threat_campaign_events.sql`
-  가 실제 이벤트 12건(랜섬웨어/피싱/DDoS/클라우드버킷/공급망 캠페인 8건 + 일반 4건) +
-  대응 12건을 손으로 작성해 적재하고, `threat_reports` 3·5·6·7·8 의 `related_event_id` 를
-  연결(이제 8/8). 실제 이벤트 30→42건.
-- **한국어 임베딩 모델 교체(V035)**: `all-MiniLM-L6-v2`(384) → `jhgan/ko-sroberta-multitask`(768).
-  `V035__reembed_korean_model.sql` 이 두 `embedding` 컬럼을 `VECTOR(768)` 로 재정의 + HNSW
-  재생성 + `event_threat_matches` TRUNCATE, 스크립트 3종 `MODEL_NAME` 변경 후 전량 재임베딩.
-  `MIN_SIMILARITY` 0.45→0.60(새 분포 반영). 결과: **리포트 커버리지 8/8**(report 5 포함),
-  **PAST_EVENT 인위적 유사도 1.000 = 0**(백필 `--rewrite` 로 30건 문장 다양화 병행), 대시보드
-  i-0(ground truth) 정답 8쌍 전부 모델이 재현(재현율 100%).
-- **합성 이벤트 THREAT_REPORT 매칭 제외(V036)**: `event_threat_linker.py` 의
-  `link_threat_reports()` pending 쿼리에 `coalesce(e.description,'') NOT LIKE '[SIM]%'` 추가
-  (재발 방지) + `V036__cleanup_sim_threat_matches.sql` 로 기존 SIM 기반 THREAT_REPORT 매칭
-  **6건 삭제**. 합성 이벤트가 사람이 큐레이션한 위협 인텔과 섞이지 않게. PAST_EVENT 매칭은
-  패턴 반복 관찰용이라 유지.
-- **보안 감사 대응(V037)**: (a) V016 에 평문 커밋됐던 6개 role 비밀번호를
-  `scripts/bootstrap_role_passwords.py`(secrets.token_urlsafe, `psycopg2.sql.Identifier` +
-  파라미터 바인딩)로 랜덤 로테이션 → V037 이 `COMMENT ON ROLE` 로 "V016 값 폐기" 를 스키마에
-  기록. (b) `soc_dashboard.py` 에 bcrypt 기반 로그인 게이트(해시는 `SOC_DASHBOARD_AUTH_HASH`
-  환경변수, fail-closed, 미인증 시 DB 접속 전 `st.stop()`). DB 레벨 RBAC 는 유지(defense in depth).
-- 마이그레이션 러너 `migrate.py` (sha256 drift 탐지). Flyway 는 설치되나 psql 메타명령 비호환으로 미채택.
-- NVD 연동(`nvd_sync.py`/`nvd_watch.py`), SOC 대시보드(`soc_dashboard.py` + 합성데이터 필터 토글 + EPSS 우선순위)
-- 복구 드릴(RTO ≈ 0.2초, 모든 지표 일치), 성능 점검 노트(`PERFORMANCE_NOTES.md`)
-- **운영 준비성(2026-09-08)**: `README.md`(진입점) · `requirements.txt`/`requirements-dev.txt`
-  (playwright 는 dev 로 분리) · `.env.example`(코드가 읽는 env 전부). 로그 무한 append 차단 —
-  `alert_notifier.py` 는 `RotatingFileHandler`(5MB×5), `verify_audit_chain.sh`/`backup_scheduled.sh`
-  는 스크립트 자체 크기 로테이션. `sql/SYSTEMD_DEPLOYMENT_GUIDE.md`(launchd→systemd/cron).
-  `.github/workflows/migrate-check.yml`(빈 DB 전체 재현 + drift 0 CI).
-- **pytest 회귀 스위트(2026-09-08)**: `tests/` — 검증절 8가지(V018 FK RESTRICT / V023 감사
-  해시체인 / V028 시간 무결성 / V029·V015 RLS / V033 제약 / V036 SIM 정리 / V037 로테이션
-  기록)를 자동 pass/fail 로. `conftest.py` 가 스크래치 DB `security_db_pytest` 를 세션마다
-  새로 만들고(`migrate.py up --skip-verify`) 끝나면 DROP. 라이브 `security_db` 는 접속 대상이
-  아니게 `_connect()` 가 dbname 을 상수로 제한. CI 에 `pytest tests/ -v` 스텝 추가.
-  `migrate.py` 에 `--skip-verify` 플래그 신설(본문만 적용, 검증절 `\!` 부작용 회피).
-- **저장소 정리(2026-09-08, 포트폴리오 대비)**: 바이트 동일 중복이던 `erd_1.png` 삭제(`erd.png`
-  하나만 유지), `README.md` 「아키텍처 개요」에 ERD 이미지 섹션 추가. 초기 스냅샷/스크래치 출력
-  (`roles_list.txt`, `example_query_results.txt`)을 루트 → `reports/archive/` 로 이동 + 그 폴더에
-  "낡았을 수 있음, 최신은 PROJECT_LOG/schema_dump 참고" 안내 `README.md` 신설.
+### 3. 자동 실행 잡 (launchd 7종, 파이썬은 `.venv/bin/python`)
+| Label | 주기 | 실행 파일 | 로그 | exit |
+|---|---|---|---|---|
+| `com.security-db.backup` | 매일 03:30 | `backup_scheduled.sh` | `db_backups/backup.log` | 0 |
+| `com.security-db.auditverify` | 매일 04:00 | `verify_audit_chain.sh` | `logs/audit_verify.log` | 0 |
+| `com.security-db.epsssync` | 매일 05:00 | `epss_sync.py` | `~/Library/Logs/security-db-epsssync.{out,err}.log` | 0 |
+| `com.security-db.synth` | 25분 | `generate_synthetic_events.py` | `~/Library/Logs/security-db-synth.{out,err}.log` | 0 |
+| `com.security-db.threatlink` | 10분 | `event_threat_linker.py` | `~/Library/Logs/security-db-threatlink.{out,err}.log` | 0 |
+| `com.security-db.alertpoll` | 2분 | `alert_poller.py` | `~/Library/Logs/security-db-alertpoll.{out,err}.log` · `logs/alerts.log` | 0 |
+| `com.security-db.healthcheck` | 30분 + 로그인 시(`RunAtLoad`) | `healthcheck.py` | `logs/healthcheck.log` | 0 |
 
-### 자동 스케줄 (launchd) — **6종** 모두 등록·`exit 0`
-| Label | 주기 | 스크립트 | 로그 |
-|---|---|---|---|
-| `com.security-db.backup` | 매일 03:30 | `backup_scheduled.sh` (DB 덤프 + `pg_dumpall --roles-only`, 14일/7개 보존) | `db_backups/backup.log` |
-| `com.security-db.synth` | 25분마다 | `generate_synthetic_events.py` (합성 이벤트 1~3건) | `~/Library/Logs/security-db-synth.*.log` |
-| `com.security-db.threatlink` | **10분마다** | `event_threat_linker.py` (신규 이벤트 임베딩 + `event_threat_matches` 자동 매칭) | `~/Library/Logs/security-db-threatlink.*.log` |
-| `com.security-db.auditverify` | 매일 04:00 | `verify_audit_chain.sh` (해시체인 점검, breaks>0 시 ALERT + `alert_poller --source audit`) | `logs/audit_verify.log` |
-| `com.security-db.epsssync` | 매일 05:00 | `epss_sync.py` (FIRST.org EPSS 재동기화) | `~/Library/Logs/security-db-epsssync.*.log` |
-| `com.security-db.alertpoll` | **2분 주기** | `alert_poller.py` (CRITICAL 이벤트 + 감사체인 폴링 → 알림) | `~/Library/Logs/security-db-alertpoll.*.log` · `logs/alerts.log` |
+exit 는 2026-12-22 22:58 `launchctl list | grep security-db` 의 가운데 값(마지막 종료코드).
 
-확인: `launchctl list | grep security-db` (가운데 숫자 = 마지막 종료코드, 0=정상) — 2026-09-08 6종 전부 0.
-`threatlink.err.log` 은 anaconda numpy/scipy `UserWarning` 한 줄뿐(무해).
+### 4. 안전장치
+- **헬스체크**(`healthcheck.py`, 2026-12-22 「재발방지」): 7개 점검 — `backup`(최신 덤프 26h 이내·크기>0·로그 마지막 실행 정상), `launchd`(6종 등록·exit 0), `extension`(`'[1,2,3]'::vector`), `fresh_sim`(2h), `fresh_match`(2h), `fresh_epss`(2일), `audit_chain`(0행). 알림은 같은 점검 FAIL 이면 **하루 1회**, FAIL→OK 시 **복구 알림 1회**, 실행당 1건으로 묶음. **잠자기 유예**: 깨어난 지 30분 미만이면 시간 기준 항목만 SKIP. 중복 방지 1차 `logs/healthcheck_state.json`, 2차 `alert_log`(`HEALTH`, V038). 최근 실행 22:46 — 7개 전부 OK.
+- **백업**: `.partial` 에 쓰고 성공+크기>0 일 때만 확정, 실패 시 exit 1(0바이트 파일 안 남김). 보존정책 14일 + 크기>0 최신 7개 무조건 보존. 현재 `db_backups/` 덤프 **2개**(2026-12-22 15:22 28,206,286 B / 22:46 28,377,619 B) + roles 2개. 장애 전 덤프 `db_backups/pre_incident_20261126/security_db_20261126_034547.dump`(28,073,075 B) + `roles_…sql` + `SHA256SUMS.txt` 보관.
+- **해시체인**: `fn_verify_audit_chain()` — 매일 04:00 `auditverify`(최근 22:46 "audit_log 행=8337 해시체인 무결 breaks=0") + 30분마다 헬스체크 `audit_chain`. 손상 시 `alert_poller --source audit` 즉시 알림.
+- 재발 차단: `brew pin`(위 1), pgvector 재빌드 스크립트, 업그레이드 절차 문서.
 
-### 라이브 DB 상태값 (2026-09-08, V037 후)
-- **운영 role 6종**(`security_analyst/admin/manager`, `dept_infra/dev/sales`): 비밀번호
-  2026-09-08 `bootstrap_role_passwords.py` 로 랜덤 로테이션(scram-sha-256 검증자). V016 하드코딩
-  값은 폐기(각 role `COMMENT ON ROLE` 에 기록). pg_hba 는 아직 `trust`.
-- `assets` 15건 · `vulnerabilities` **28건 (NVD 12 / SCAN 14 / MANUAL 2)** · `scan_runs` 1건 · **테이블 18 / 뷰 8**
-- `nvd_cve_details` 14행: EPSS 채워짐 12 / nvd_status **SYNCED 12 · NOT_FOUND 2** (PENDING 은 `nvd_sync.py` 로 정리 완료)
-- `security_events` 약 79건(`[SIM]` 은 synth 잡이 계속 증가 / 실제 42 고정) · embedding 전부 **768차원(ko-sroberta)** · `responses` 44건
-- `threat_reports` 8건 전부 `related_event_id` 연결(V034) · 임베딩 8건 재생성(V035)
-- **`event_threat_matches`**: `THREAT_REPORT` **98건 전부 실제(non-SIM) 이벤트 발**(V036 에서
-  SIM 발 6건 삭제 + 스크립트가 재발 차단). `PAST_EVENT` 는 SIM 포함 유지(패턴 반복 관찰용).
-  **THREAT_REPORT 매칭이 잡히는 리포트 8/8**(report 5 포함).
-- 실제 이벤트 유사도(V035~): THREAT_REPORT 평균 0.694·중앙 0.697·최대 0.872, PAST_EVENT 평균
-  0.845·중앙 0.859·최대 0.986. **유사도 정확히 1.000 = 0건**(백필 `--rewrite` + 새 모델).
-- 대시보드 i-0(ground truth) 정답 8쌍 전부 i-1 모델 매칭이 재현 → **재현율 100%**.
-- `search_similar_reports.py` CLI 검증(2026-09-08): 4개 검색어 중 피싱·DDoS·공급망은 정답
-  리포트가 1위(피싱 0.793·DDoS 0.641 은 격차 큼, 공급망 0.616 은 2위와 근소), 랜섬웨어
-  검색어만 report 3 이 5위(0.540) — 상세는 히스토리 참고.
-- 해시체인 `breaks = 0` · RLS 정책 9 · **schema_migrations 37** · FK 17 · CHECK 23
-- `vw_priority_vulnerabilities` 12건, 그중 `epss_over_cvss=TRUE` **1건 = CVE-2021-26085**(CVSS 5.3 MEDIUM, EPSS 백분위 1.000)
-- 예시 MANUAL 2건: CVE-2021-26085(사용자포털), CVE-2020-3452(방화벽-메인) — 실제 '낮은 CVSS/높은 EPSS' 시연용
-- `[SIM]` 데이터는 `description`/`action_taken` 접두사로 구분, `svc_event_ingest` RLS 가 태그 강제
+### 5. 테스트 · CI
+- **pytest 33개 전부 통과**(`.venv`, 22:57): `test_data_integrity.py` 9 · `test_healthcheck.py` 19 · `test_rls_rbac.py` 3 · `test_security_rotation.py` 2. DB 테스트는 스크래치 DB `security_db_pytest` 에서만(라이브 접속은 코드로 차단), 헬스체크 테스트는 운영 로그/상태 경로를 못 쓰게 막음.
+- **CI**(`.github/workflows/migrate-check.yml`, 매 push/PR): `requirements.lock` 으로 설치(torch 는 CPU 휠) → 빈 DB 에 V001~V038 `--skip-verify` 적용 → `미적용 0 · drift 0` → pytest. 최근 run 51074736024 성공.
+- 검증절 중 CI·pytest 가 대신하지 않는 것과 수동 확인 방법: **`sql/RUN_ORDER.md` 「CI 에서 빠지는 검증」 표**.
 
-### 남은 이슈 / 다음에 하면 좋을 후보
-- ~~임베딩 모델 한국어 주제 해상도~~ → **V035 에서 `jhgan/ko-sroberta-multitask`(768) 로 교체해
-  해결**. report 5 포함 커버리지 8/8, ground truth 재현율 100%. (상세: 히스토리 2026-09-08 V035.)
-- ~~백필 description 평탄화~~ → `--rewrite`(status 조각 추가) + 새 모델로 **인위적 유사도 1.000
-  = 0건**. 30건 전부 고유 문장.
-- ~~SIM 이벤트가 THREAT_REPORT 매칭에 일부 유입~~ → **V036 에서 데이터 레벨로 해결**.
-  `link_threat_reports()` 가 `[SIM]%` 를 후보에서 제외하고, 기존 6건은 마이그레이션으로 삭제.
-- ~~`search_similar_reports.py` CLI 미검증~~ → **2026-09-08 4개 검색어로 실행 확인**(위 상태값 /
-  히스토리). 대체로 정상, 랜섬웨어 검색어는 코퍼스 특성상 약함(report 3 이 "초기 침투" 중심이라
-  "암호화·금전요구" 표현과 거리).
-- **bge-m3(1024차원) 미채택 — 결정 기록**: ko-sroberta 로 이미 threat_reports 커버리지 8/8,
-  ground truth 재현율 100%, 인위적 중복 0건을 달성했다. 차원이 더 큰 모델(bge-m3)은
-  저장공간(pgvector 행 크기)·인코딩 속도 비용이 더 크고, 현재 데이터 규모(리포트 8건, 실제
-  이벤트 42건)에서 추가 이득이 불확실하다. 데이터가 크게 늘거나 다국어 리포트가 섞이는
-  상황이 오면 그때 재검토한다.
-- **SIM 볼륨**: synth 잡 25분 주기 → 하루 ~100~150건 누적. 데모 아닐 때 `unload` 하거나
-  plist `ProgramArguments` 에 `--count 1` 추가 검토. 정리: `DELETE FROM security_events WHERE description LIKE '[SIM]%'` (responses CASCADE, 해시체인 무결).
-- **KISA 재스캔**: Docker Desktop 데몬이 떠 있어야 함(이번엔 이 작업 위해 기동). `ubuntu:22.04` 이미지는 캐시됨.
-  컨테이너엔 systemd 가 없어 서비스 항목 14건이 "점검불가" → 실 VM/EC2 에서 돌리면 커버리지 상승.
-- **대시보드 섹션 c** 를 `vw_asset_risk_score` → `mv_asset_risk_score` 로 교체(규모 대비, 코드 1줄).
-- **pg_cron 미설치**: `fn_archive_audit_log()`(보존 이관), `fn_refresh_risk_score()`(매트뷰 갱신)
-  가 스케줄 미등록 상태. pg_cron 설치 또는 OS 크론/launchd 로 등록 필요.
-- **RLS 부서 정책의 행별 함수 호출**이 규모 확대 시 1순위 병목 (`PERFORMANCE_NOTES.md` 3-A).
-  의도적으로 현재 미변경 — 수만 행대 진입 시 `department` 비정규화 또는 세션 GUC 고정.
-- `logs/audit_verify.log` 에 ALERT 트리거 테스트 흔적(`db=security_db_chaintest`) 있음 — 라이브(`db=security_db`)와 구분되므로 무해. (로그 크기 로테이션은 2026-09-08 스크립트에 자체 추가됨.)
-- `alert_log` 에 테스트 알림 1건(`CRITICAL_EVENT` ref_key=`59`, 해당 이벤트는 삭제됨) — ref_key 는 텍스트라 무해, 필요 시 삭제.
-- **`nvd_status='PENDING'` 정리**: `epss_sync.py` 가 EPSS-only 행을 PENDING 으로 만들면 `nvd_sync.py` 가 SYNCED 로 정정.
-  정기화하려면 05:00 `epss_sync` 잡 앞에 `nvd_sync.py` 도 등록(현재 nvd_sync 는 수동).
-- **알림 채널**: 현재 macOS 네이티브만 활성. Slack/이메일은 `alertpoll` plist 의 `EnvironmentVariables` 에
-  `SLACK_WEBHOOK_URL` / `ALERT_SMTP_*` 넣으면 자동 시도.
-- TLS/SSL, pg_hba scram 전환: 가이드 문서만 존재(`TLS_SSL_GUIDE.md`, `auth_hardening.sql`), 운영 반영 시 적용.
-  **pg_hba 를 scram 으로 전환하면 V037 `@migrate:verify` 의 "옛 V016 비밀번호 로그인 실패" 테스트를
-  재실행해 6건 전부 인증 실패하는지 확인할 것**(지금은 trust 라 SKIP 표시됨).
-- **SOC 대시보드 `SOC_DASHBOARD_AUTH_HASH`**: 운영자가 bcrypt 해시를 환경변수로 설정해야 대시보드가
-  열린다(미설정 시 fail-closed). launchd/systemd 로 상시 기동한다면 그 유닛의 env 에 해시를 넣어야 함.
-- 파티셔닝: `security_events` 는 FK 무결성과 충돌로 보류(`RUN_ORDER.md` 「파티셔닝 검토」).
+### 6. 완료된 기능 (누적)
+- 핵심 스키마 + pgvector 벡터검색 + 감사로그/RBAC/CVSS 스코어링/RLS/이상탐지/ATT&CK 매핑(V001~V008) — 순서·의존관계는 `RUN_ORDER.md` 순서표.
+- 실무 보완: 타입강화·CVSS 정합성·감사로그 불변성+보존·RLS 확장·인증강화 가이드(V012~V016), FK 참조동작(V018)·부서 마스터(V019)·event_type 마스터(V027).
+- 보안 하드닝: search_path 고정(V021), 함수 EXECUTE 최소화(V022), **감사로그 해시체인 `fn_verify_audit_chain()`**(V023), 컬럼 권한(V024), 자원제한(V026), 시간무결성 트리거(V028).
+- 위험도 매트뷰 `mv_asset_risk_score` + 갱신함수(V025).
+- 합성 이벤트 파이프라인: `svc_event_ingest` 최소권한 + RLS `[SIM]` 태그 강제(V029) — 2026-09-07 21:15.
+- KISA 설정취약점 스캐너 → `vulnerabilities(source='SCAN')` 적재(V030) — 2026-09-07 21:45.
+- EPSS 연동 + `priority = cvss × epss` 우선순위 뷰(V031) — 2026-09-07 22:10.
+- 실시간 알림(macOS/Slack/이메일) + `alert_log` 중복 방지(V032) — 2026-09-07 22:30.
+- 벡터검색 ↔ 이벤트 자동 매칭 `event_threat_matches`(V033) — 2026-09-08 11:33.
+- 원본 이벤트 description 백필 + 매칭 품질 검증 — 2026-09-08 「원본 이벤트 description 백필」.
+- 실제 이벤트 12건 + threat_reports 8/8 연결(V034), 한국어 임베딩 모델 교체·재현율 100%(V035), SIM 의 THREAT_REPORT 매칭 제외(V036) — 2026-09-08.
+- 노출 비밀번호 로테이션(V037) + 대시보드 bcrypt 로그인 게이트 — 2026-09-08 「보안(V037)」.
+- `migrate.py` 러너(drift 탐지), NVD 연동, SOC 대시보드(SIM 토글·EPSS·매칭 섹션), 복구 드릴(RTO≈0.2초), `PERFORMANCE_NOTES.md` — 2026-09-07 21:15 외.
+- 운영 준비성(README·requirements·`.env.example`·로그 로테이션·systemd 가이드·CI) / pytest 회귀 스위트 / 저장소 정리 — 2026-09-08 각 항목.
+- **장애 복구**: pgvector pg15 재빌드 + 정상 백업 대피 — 2026-12-22 「장애 보고서」.
+- **재발 방지**: 헬스체크+실패 알림(V038), 백업 실패본 처리, 재빌드 스크립트, brew pin — 2026-12-22 「재발방지」.
+- **전용 환경**: `.venv` + `requirements.lock` + launchd 경로 교체 + CI 검증절 잡음 제거 — 2026-12-22 「환경」.
+
+### 7. 알려진 한계 (프로젝트 기록 기준, 괄호는 근거 · 로드맵 단계)
+- **인증이 `trust`, TLS 없음** — 22:58 확인: `pg_hba` host/local 모두 `trust`, `ssl=off`. 가이드만 있음(`TLS_SSL_GUIDE.md`). scram 전환 뒤 V037 검증절 "옛 V016 비밀번호 로그인 실패" 재확인 필요. → **1단계**
+- **운영 계정 `summer` 가 SUPERUSER** — 슈퍼유저는 `summer` 하나(22:58 `pg_roles.rolsuper`). synth(`svc_event_ingest`)와 대시보드(`security_manager`)를 뺀 잡·스크립트(threatlink·alertpoll·epsssync·healthcheck·backup·auditverify)가 OS 사용자 `summer` 로 접속하고, 슈퍼유저는 RLS 를 우회한다(V006 주석). → **1단계**(일반 권한 앱 계정)
+- **노트북 한 대에서만 동작, 잠자기 중 잡 정지** — 11월 정상 기간에도 SIM 간격 최대 15시간대(2026-12-22 「재발방지」). → **1단계**(컨테이너 스케줄)
+- **pg_cron 없음** — `fn_archive_audit_log()`·`fn_refresh_risk_score()` 스케줄 미등록(22:58 `pg_available_extensions` 에 pg_cron 없음). → **1단계**(스케줄러)
+- **RLS 부서 정책의 행별 함수 호출** — 규모 확대 시 1순위 병목(`PERFORMANCE_NOTES.md` 3-A). 대시보드 섹션 c 도 아직 `vw_asset_risk_score` 직접 조회(`mv_` 교체 후보). → **4단계**
+- **파티셔닝 보류** — `security_events` 는 FK 무결성과 충돌(`RUN_ORDER.md` 「파티셔닝 검토」). → **4단계**
+- **`nvd_sync.py` 수동 실행** — `epss_sync` 가 만든 `nvd_status='PENDING'` 은 nvd_sync 를 돌려야 정리됨. → **1단계**(스케줄러)
+- **SIM 이벤트가 계속 쌓임** — synth 25분 주기, 현재 `[SIM]` 3,529건(`PERFORMANCE_NOTES.md`, 위 2). 정리 쿼리는 `DELETE FROM security_events WHERE description LIKE '[SIM]%'`. → **3단계**(실데이터로 대체)
+- **실제 이벤트 수집 경로 없음** — 실제 이벤트 42건은 마이그레이션으로 손으로 넣은 것(V001·V009 30건 + V034 12건)이고 2026-09-07 이후 신규 0(2026-12-22 「장애 보고서」 영향). KISA 스캐너도 수동 실행이며 컨테이너에 systemd 가 없어 서비스 항목 14건 "점검불가"(2026-09-07 21:45). → **3단계**
+- **API·사용자 계층 없음** — 이번에 코드로 확인: API 서버 코드 없음, 사용자 테이블 없음, 대시보드는 공유 비밀번호 1개(`SOC_DASHBOARD_AUTH_HASH`, V037) + DB role `security_manager` 고정. 대시보드 상시 기동 시 해시를 유닛 env 로 넣어야 함. → **2단계**
+- 기타(정리 대상, → **1단계** 정리 시): 알림은 macOS 채널만 활성(alertpoll plist 에 `SLACK_WEBHOOK_URL`/`ALERT_SMTP_*` 없음 — 시크릿 분리와 함께), `alert_log` 테스트 알림 1건(alert_id 4, ref_key `59`, 이벤트 없음), `logs/audit_verify.log` 의 `security_db_chaintest` 테스트 흔적 3줄, `logs/alerts.log` 의 0-2 테스트 알림 2줄.
+- 결정 기록(한계 아님): bge-m3(1024차원) 미채택 — 현재 규모에서 ko-sroberta 로 커버리지 8/8·재현율 100%. 데이터가 크게 늘거나 다국어가 섞이면 **4단계**에서 재검토(2026-09-08 「정리(V036)」).
+
+### 8. 다음 단계 로드맵
+| 단계 | 내용 |
+|---|---|
+| 1. 운영 기반 | Docker Compose(Postgres+pgvector, 앱, 스케줄러), launchd → 컨테이너 스케줄, scram+TLS, 일반 권한 앱 계정, 시크릿 분리, WAL 기반 시점 복구(PITR) |
+| 2. API·사용자 | FastAPI + 사용자 로그인, 로그인 사용자를 DB RLS 로 전달, 취약점·이벤트 처리 흐름(할당·상태·처리 기한) |
+| 3. 실제 데이터 수집 | edr-agent 연동, 스캐너 결과 수집, 표준 스키마 정규화·중복 제거 |
+| 4. 규모·품질 | 대용량 부하 테스트, 파티셔닝 재설계, RLS 성능, 테스트 확대, 의존성 취약점 검사, 위협 모델링 |
 
 ---
 
 ## 히스토리
+
+### 2026-12-22 KST — 0단계 완료: 「현재 상태」 전체 갱신 + 로드맵
+
+지시서: `reports/prompts/0-4_현재상태정리.md`. 코드·스키마 변경 없음(문서와 기록만).
+
+#### 0단계 요약
+- **0-1 장애 복구** (`d83e018`): pgvector pg15 라이브러리 소실(26일 정지) → v0.8.0 소스 재빌드 + 11월 정상 백업 대피, 잡 6종 재가동.
+- **0-2 재발 방지** (`aebeb8c`, CI 기록 `d35ff7e`): `healthcheck.py` + 실패/복구 알림(V038), 백업 `.partial` 처리·0바이트 보존정책 제외, `rebuild_pgvector.sh`, `brew pin postgresql@15`.
+- **0-3 전용 환경** (`855b6f3`, CI 기록 `310e81e`): `.venv`(python 3.11.18) + `requirements.lock`, launchd 7종 경로 교체, CI `--skip-verify` 로 인증 실패 잡음 42→0줄.
+- **0-4 현재 상태 정리** (이 커밋 — 해시는 아래 「CI 결과」 커밋에서 기록): 「현재 상태」를 2026-12-22 22:58 확인값으로 전부 다시 쓰고 알려진 한계 + 4단계 로드맵 정리, README 어긋난 곳 수정.
+
+#### 한 일
+- **0. 0-3 마무리 확인**: 지시서는 「CI 결과」 기록이 없다고 봤지만(`855b6f3` 기준), 0-3 라운드 마지막에 이미 별도 커밋 `310e81e` 로 추가돼 있었다. `gh run list --limit 3` 로 다시 확인 — `855b6f3` run 51074035093 성공 2m43s, `310e81e` run 51074736024 성공 2m3s. 기록 내용(성공·run id·소요 시간·인증 실패 0줄·torch `2.16.0+cpu`·`적용됨 38 · 미적용 0 · drift 0`·`33 passed`)이 요구 항목을 모두 담고 있어 **새로 추가하지 않았다**. 그 소절은 0-3 항목의 끝이 아니라 「5. 0-2 후속 정리」 바로 아래에 있다(내용상 그 절의 "push 후 확인" 항목과 붙여 둔 것이라 옮기지 않음).
+- **0-3 CI 결과 커밋과 이번 커밋은 나눴다**(`310e81e` 는 0-3 라운드에서 이미 push).
+- **1. 「현재 상태」 전체 교체**: 위치·환경 / 스키마 / 잡 7종 표(주기·실행 파일·로그·exit) / 안전장치 / 테스트·CI / 완료 기능(한 줄씩 + 히스토리 날짜) / 알려진 한계(근거 + 로드맵 단계) / 로드맵 표. 기존 「라이브 DB 상태값」 은 이번 확인 수치 한 줄로 줄여 「스키마」 에 합쳤다. 기존 「남은 이슈」 중 취소선(해결) 4건은 삭제, 나머지는 모두 「알려진 한계」 로 옮기며 로드맵 단계를 표시했다.
+- **2. README**: 아키텍처 표에 헬스체크 1줄(V038), 문서 지도의 `tests/`(8개→33개)·CI 설명(lock 설치·`--skip-verify`)·RUN_ORDER 설명(업그레이드 절차·CI 에서 빠지는 검증) 수정, `reports/prompts/` 줄 추가. launchd 표는 0-3 에서 이미 7종·`.venv` 로 맞춰져 있어 변경 없음.
+
+#### 지시서와 다르게 한 것 (이유)
+1. **0번 「CI 결과」 를 새로 추가하지 않음** — 이미 `310e81e` 에 있다(위). 같은 내용을 두 번 적으면 히스토리가 중복된다.
+2. **「알려진 한계」 3개는 기록에 '한계' 로 적힌 적이 없어 근거를 직접 확인해 적음** — 지시서는 "프로젝트 기록에 이미 적힌 것만" 이라고 했지만:
+   - `summer` SUPERUSER: V016·V024 주석에 사실로만 있었다 → 22:58 `pg_roles.rolsuper` 로 확인.
+   - 실제 이벤트 수집 경로 없음: 같은 문장은 없고 V034("손으로 작성해 적재")·0-1 보고서("2026-09-07 이후 실제 이벤트 없음")에 같은 사실이 있다 → 그 근거로 적음.
+   - API·사용자 계층 없음: 기록에 없다 → 코드 확인(API 서버 코드·사용자 테이블 0, 대시보드는 공유 비밀번호 1개) 후 "이번에 코드로 확인" 이라고 밝혀 적음.
+3. **README 「테스트 실행」 첫 문장도 수정** — 지시서 범위(아키텍처·문서 지도·launchd 표) 밖이지만 "8가지" 가 현재 33개와 정면으로 어긋나 한 문장만 고쳤다.
+4. **「남은 이슈」 의 소소한 정리 대상**(테스트 알림 1건, chaintest 로그 흔적, alerts.log 테스트 2줄, 알림 채널 macOS 만)은 7개 한계 어디에도 맞지 않아 「알려진 한계」 의 "기타(정리 대상) → 1단계" 한 줄로 묶었다. bge-m3 미채택은 한계가 아닌 결정 기록이라 "→ 4단계 재검토" 로 남겼다.
 
 ### 2026-12-22 KST — 환경: 프로젝트 전용 .venv(python 3.11) + requirements.lock + launchd 경로 교체 + CI 검증절 잡음 제거
 
