@@ -506,6 +506,78 @@ brew list --pinned                         # postgresql@15 확인
 - 4)에서 `ALTER EXTENSION vector UPDATE` 는 하지 않는다. 확장 버전을 올리는 건 별도 작업으로 다룬다.
 - 5)가 FAIL 이면 6)으로 가지 말고 원인부터 본다. 백업 FAIL 은 2) 결과, `extension` FAIL 은 4) 결과를 확인한다.
 
+## 컨테이너 DB (병행 운영) — 1-1, 2026-12-22
+
+> ⚠️ **지금은 PostgreSQL 이 이 맥에 여러 개 떠 있다.** 포트를 반드시 확인하고 쓴다.
+>
+> | 포트 | 무엇 | 역할 |
+> |---|---|---|
+> | **5432** | Homebrew `postgresql@15` (`security_db`) | **운영** — launchd 잡 7종이 여기에 쓴다. trust 인증 |
+> | **5434** | 이 저장소 `compose.yaml` 의 `db` (`security-db-postgres`) | **검증용 병행 DB** — scram + TLS |
+> | 5433 | 다른 프로젝트 컨테이너 `aegis-postgres` (pg17) | **이 프로젝트와 무관 — 접속 금지** |
+>
+> 컨테이너 포트는 `.env` 의 `PG_CONTAINER_PORT`(기본 5433, 이 맥은 5433 충돌로 5434). 셸에 `PGPORT`/`PGHOST` 를
+> **전역 export 하지 않는다** — 명령마다 앞에 붙이고, 쓰기·삭제 전에 대상 포트를 출력해 확인한다.
+
+구성: `compose.yaml`(서비스 `db` 하나) · `deploy/postgres/postgresql.conf`(바꾸는 항목만) ·
+`deploy/postgres/pg_hba.conf`(trust 없음, `hostssl`/`local` 만 scram, 비SSL `host` 는 reject) ·
+`deploy/certs/`(TLS, 커밋 금지) · `.env`(관리자 비밀번호, 커밋 금지). 이미지는
+`pgvector/pgvector:0.8.0-pg15@sha256:1dec32aa…`(PG 15.14, vector 0.8.0 — 운영 DB extversion 과 같음).
+
+### 기동 / 정지
+```
+bash scripts/gen_dev_certs.sh                 # 처음 한 번 (deploy/certs/)
+cp .env.example .env                           # POSTGRES_PASSWORD 를 secrets.token_urlsafe(32) 로 채움(화면 출력 금지)
+docker compose up -d db
+docker compose ps                              # STATUS 가 (healthy), PORTS 가 127.0.0.1:5434->5432
+docker compose logs -f db                      # 접속·인증 실패 로그(log_connections=on)
+docker compose stop db                         # 정지 (데이터 볼륨 security-db_pgdata 는 남음)
+docker compose down                            # 컨테이너 삭제 (볼륨은 남음). 볼륨까지 지우는 -v 는 쓰지 말 것
+```
+
+### 접속 (항상 `sslmode=verify-full`)
+```
+PGHOST=localhost PGPORT=5434 PGUSER=postgres PGSSLMODE=verify-full PGSSLROOTCERT=deploy/certs/ca.crt \
+  psql -d security_db                           # 비밀번호는 프롬프트 입력 또는 ~/.pgpass(600)
+# 또는 URI
+psql "postgresql://postgres@localhost:5434/security_db?sslmode=verify-full&sslrootcert=deploy/certs/ca.crt"
+```
+- `localhost` 는 `::1` 을 먼저 시도해 `Connection refused` 한 줄을 찍은 뒤 `127.0.0.1` 로 붙는다(포트는 IPv4 에만 바인딩). 오류 판단은 마지막 줄을 본다.
+- `sslmode=disable` 은 `pg_hba.conf rejects connection … no encryption` 으로 거부된다(의도).
+- 운영 role(`security_*`, `dept_*`, `svc_*`)과 `summer` 는 복원 시 비밀번호 없이 넘어와 로그인할 수 없다 — 1-2 에서 잡별 계정과 함께 정리.
+
+### 복원 절차 (운영 DB 덤프 → 컨테이너)
+```
+# 1) 운영 DB(5432)에서 새 덤프 — 운영 db_backups/ 와 보존정책은 건드리지 않게 임시 폴더로
+PGPORT=5432 BACKUP_DIR=/tmp/sdb_restore PGDATABASE=security_db bash scripts/backup_scheduled.sh
+
+# 2) 컨테이너(5434)에 role → DB 순서로 복원 (아래 C 는 컨테이너 접속 환경변수 묶음)
+C="PGHOST=localhost PGPORT=5434 PGUSER=postgres PGSSLMODE=verify-full PGSSLROOTCERT=deploy/certs/ca.crt"
+env $C psql -X -d postgres -v ON_ERROR_STOP=0 -f /tmp/sdb_restore/roles_<ts>.sql
+env $C createdb -T template0 -E UTF8 --locale=en_US.utf8 security_db
+env $C pg_restore -d security_db --no-owner /tmp/sdb_restore/security_db_<ts>.dump
+
+# 3) 검증: env $C python scripts/migrate.py status --database security_db  → 적용 38 · 미적용 0 · drift 0
+```
+- roles 파일에는 같은 Homebrew 클러스터의 다른 프로젝트 role(`course_*`, `svc_fds_scorer`)도 들어 있다 — 비밀번호가 없어 로그인 불가, 무해.
+- 덤프가 `--no-owner` 라 복원된 객체 소유자는 `postgres` 다(운영 DB 는 `summer`).
+
+### 주의: 컨테이너에 pytest 를 돌리면 운영 role 비밀번호가 V016 값으로 바뀐다
+pytest 의 스크래치 DB 프로비저닝(`migrate.py up`)이 V016 을 다시 실행하고, role 은 **클러스터 전체** 객체라
+`security_*`·`dept_*` 6개 role 비밀번호가 V016 의 공개된 값(`…#Tmp-2026!chg`)으로 덮인다(1-1 에서 발견 —
+Homebrew 운영 DB 도 같은 이유로 현재 V016 값이다). 컨테이너에서 pytest 를 돌린 뒤에는
+`ALTER ROLE <role> PASSWORD NULL` 로 되돌린다. 근본 수정(테스트 격리·role 비밀번호 관리)은 1-2.
+
+### 인증서 재생성
+```
+bash scripts/gen_dev_certs.sh --force          # CA·서버 인증서를 새로 만든다(825일)
+docker compose restart db                       # 시작 명령이 deploy/certs → /var/lib/postgresql/certs 로 다시 복사
+```
+- **개발용 자체 서명 인증서다.** 운영 장비로 옮길 때는 정식 CA 발급 인증서(서버 이름 SAN 포함)로 교체하고,
+  클라이언트 `sslrootcert` 도 그 CA 로 바꾼다. SAN 은 `localhost, 127.0.0.1, ::1, db`.
+- 키는 호스트에 600 으로 두고, 컨테이너가 시작할 때 root 단계에서 `postgres:postgres 600` 으로 복사한다
+  (맥 바인드 마운트는 uid 999 소유권을 그대로 보여주지 않고, PostgreSQL 은 키 파일 소유자·권한을 검사한다).
+
 ## 운영 검증 (2026-09-07 수행)
 
 - **복구 드릴**: `db_backups/` 최신 덤프를 `security_db_restore_test` 로 `pg_restore` →

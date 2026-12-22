@@ -12,7 +12,9 @@
 _최종 갱신: 2026-12-22 22:58 KST (0단계 완료 — 0-1 장애 복구 · 0-2 재발 방지 · 0-3 전용 .venv 반영. 아래 값은 이 시각에 직접 확인한 것)_
 
 ### 1. 위치 · 환경
-- 경로 **`~/security_db_project/`** (macOS TCC 때문에 `~/Desktop` 에서 이동). GitHub 비공개 저장소 `origin` → `github.com/hyeonggeun0721/security-db-project`, 매 라운드 `git add -A && commit && push`.
+- 경로 **`~/security_db_project/`** (macOS TCC 때문에 `~/Desktop` 에서 이동). GitHub **공개(PUBLIC)** 저장소 `origin` → `github.com/hyeonggeun0721/security-db-project` (2026-12-22 `gh repo view` 확인 — 이전 기록의 "비공개" 는 틀린 값). 비밀번호·키·인증서·덤프는 절대 커밋 금지. 매 라운드 `git add -A && commit && push`.
+- **컨테이너 DB 병행 기동(1-1, 2026-12-22)**: `compose.yaml` 의 `db`(pgvector 0.8.0 / PG 15.14, scram + TLS)를 `127.0.0.1:5434` 에 띄워 운영 DB 덤프로 복원·검증 완료(행 수·객체 수 34항목 일치). **운영은 여전히 Homebrew 5432** — 5433 은 다른 프로젝트(aegis-postgres). 사용법: `RUN_ORDER.md` 「컨테이너 DB (병행 운영)」.
+- ⚠️ **운영 role 6개 비밀번호가 현재 V016 공개 값이다(1-1 에서 발견)**: pytest 프로비저닝이 V016 을 재실행하면서 클러스터 전체 role 비밀번호를 되돌려, 2026-09-08 V037 로테이션이 무효화됨. 라이브는 trust 라 지금은 영향 없음 → 1-2 에서 수정.
 - 파이썬: 프로젝트 전용 **`.venv`** (Homebrew `python@3.11` **3.11.18**, arm64). 버전 고정 **`requirements.lock`**(78 패키지, `pip install -r requirements-dev.txt -c requirements.lock`). Anaconda 기본 환경은 더 이상 쓰지 않음(2026-12-22 「환경」).
 - DB: **PostgreSQL 15.20** (Homebrew `postgresql@15`, `brew services`) + **pgvector 0.8.0** 소스 빌드(`lib/postgresql/vector.so`). 업그레이드 후 재빌드는 `scripts/rebuild_pgvector.sh`, 절차는 `RUN_ORDER.md` 「PostgreSQL 업그레이드 절차」.
 - **`brew list --pinned`: `postgresql@15`, `python@3.11`**.
@@ -91,6 +93,85 @@ exit 는 2026-12-22 22:58 `launchctl list | grep security-db` 의 가운데 값(
 ---
 
 ## 히스토리
+
+### 2026-12-22 KST — 운영기반(1-1): 컨테이너 DB 병행 기동 — scram+TLS, 덤프 복원 검증, V037 보류 검증
+
+지시서: `reports/prompts/1-1_컨테이너DB.md`. Homebrew DB(5432)와 launchd 잡 7종은 건드리지 않음(라이브에는 읽기 전용 통계·덤프만).
+`sql/V###` 변경 없음.
+
+#### 0. 사전 확인
+- Docker Desktop 이 꺼져 있어 `open -a Docker` 로 기동. `docker version` 29.0.1 (linux/arm64), CPU 10, 메모리 7.65 GiB, 스토리지 overlayfs.
+  `Docker.raw` 실사용 7.2 GB(최대 460 GB 희소 파일), `/System/Volumes/Data` 여유 45 GiB(사용률 90%). 다른 프로젝트 컨테이너 7개 실행 중(lago-*, aegis-postgres).
+- `gh repo view --json visibility` → **`PUBLIC`**. 「현재 상태」의 "비공개" 를 "공개(PUBLIC)" 로 고침.
+
+#### 1. 파일 구성
+- `compose.yaml`: 서비스 `db` 하나, 프로젝트 이름 `security-db`, 컨테이너 `security-db-postgres`, 볼륨 `pgdata`, healthcheck `pg_isready`, `TZ=Asia/Seoul`, `POSTGRES_INITDB_ARGS=--auth=scram-sha-256`, 포트 `127.0.0.1:${PG_CONTAINER_PORT}:5432`.
+- 이미지 **`pgvector/pgvector:0.8.0-pg15@sha256:1dec32aaba982ea73c51e93bee0319abf54150110321e24101c3d9de0b88db98`** (생성 2025-08-15, arm64) — **PG 15.14**, `vector.control` default_version **0.8.0**(운영 DB extversion 과 같음 → 진행).
+- `deploy/postgres/postgresql.conf`(바꾸는 항목만: listen, hba_file, `password_encryption=scram-sha-256`, `ssl=on`, `ssl_min_protocol_version=TLSv1.2`, 인증서 경로, `timezone/log_timezone=Asia/Seoul`, datestyle, `log_connections`), `deploy/postgres/pg_hba.conf`(`local`·`hostssl` scram, 비SSL `host` reject, trust 없음).
+- `scripts/gen_dev_certs.sh`: 자체 서명 CA(RSA 4096) + 서버(RSA 2048, SAN `localhost, 127.0.0.1, ::1, db`, 825일), 키 600. `deploy/certs/` 를 `.gitignore` 에 추가. `openssl verify` OK.
+- `.env`(600, 커밋 안 함): `POSTGRES_PASSWORD`(secrets.token_urlsafe(32), 화면 출력 없이 파일에 직접), `PG_CONTAINER_PORT=5434`. `.env.example` 에 두 항목을 빈 값/기본값과 설명으로 추가.
+
+#### 2. 기동과 복원
+- `docker compose up -d db` → `(healthy)`, `127.0.0.1:5434->5432/tcp`. 서버 로그 `starting PostgreSQL 15.14 … KST`.
+- 복원 원본: `PGPORT=5432 BACKUP_DIR=<scratchpad>/restore_src bash scripts/backup_scheduled.sh` → `security_db_20261222_231640.dump` 28,385,421 B + `roles_20261222_231640.sql`, exit 0. 운영 `db_backups/`(덤프 2개)·보존정책 영향 없음.
+- 역할: roles 파일 적용 **오류 0**. `postgres` 관련 오류도 없었음(파일에 postgres role 이 없음). 같은 Homebrew 클러스터의 다른 프로젝트 role(`course_analyst`·`course_dept_viewer` NOLOGIN, `svc_fds_scorer` LOGIN)도 함께 넘어옴 — 비밀번호가 없어 로그인 불가. `summer` 는 SUPERUSER·비밀번호 없음(의도대로 로그인 불가).
+- DB: `createdb -T template0 -E UTF8 --locale=en_US.utf8 security_db` → `pg_restore -d security_db --no-owner` **exit 0, 오류 0줄**, 2초. 덤프가 `--no-owner` 라 복원 객체 소유자는 `postgres`(운영은 `summer`).
+
+#### 3. 같은지 검증 (덤프 직전 라이브 통계 = 덤프 직후 통계, 변화 없음)
+| 항목 | 라이브(덤프 직전) | 컨테이너 | 결과 |
+|---|---|---|---|
+| 테이블 19개 행 수 (security_events 3,572 · event_threat_matches 10,782 · audit_log 8,339 · responses 1,082 · alert_log 182 · nvd_watch_candidates 38 · schema_migrations 38 …) | 19개 값 | 19개 값 | 전부 같음 |
+| 뷰 / 매트뷰 / 함수(public, 확장 제외) / 트리거 | 8 / 1 / 11 / 5 | 8 / 1 / 11 / 5 | 같음 |
+| 인덱스 / RLS 정책 / RLS 켠 테이블 / FK / CHECK | 41 / 9 / 3 / 17 / 23 | 41 / 9 / 3 / 17 / 23 | 같음 |
+| HNSW `indisvalid` (security_events, threat_reports) | t / t | t / t | 같음 |
+| `extversion` vector | 0.8.0 | 0.8.0 | 같음 |
+| `fn_verify_audit_chain()` | 0행 | 0행 | 같음 |
+| max(audit_id) / max(event_id) | 8359 / 4142 | 8359 / 4142 | 같음 |
+
+- 34개 항목 전부 일치. 비교 시점(23:17)의 라이브 현재값도 덤프 직전과 같아 "덤프 이후 잡이 쓴 행" 차이는 없음.
+- `migrate.py status --database security_db` (컨테이너, verify-full) → **적용됨 38 · 미적용 0 · drift 0**.
+- 벡터: `'[1,2,3]'::vector <=> '[1,2,4]'::vector` = 0.00853986601633272 (양쪽 같음). `threat_reports` report 1 기준 유사도 상위 3 = **4:0.768132, 2:0.716601, 8:0.683212** (양쪽 같음).
+- **pytest (컨테이너 대상): 33 passed.** trust 를 가정해 깨진 테스트 없음.
+
+#### 4. 보안 설정 검증
+| 검증 | 결과 |
+|---|---|
+| `sslmode=disable` | 거부 — `pg_hba.conf rejects connection for host "172.19.0.1" … no encryption` ✅ |
+| `sslmode=verify-full` + `ca.crt` | 접속, `pg_stat_ssl` **ssl=t, TLSv1.3**, `TLS_AES_256_GCM_SHA384` ✅ |
+| `verify-full` + 다른 CA | 거부 — `SSL 오류: certificate verify failed` ✅ |
+| 틀린 비밀번호(postgres) | 거부 — `password authentication failed for user "postgres"` ✅ |
+| `summer`(비밀번호 없음) — 빈 값 / 임의 값 | 둘 다 거부 — `password authentication failed for user "summer"` ✅ |
+| 컨테이너 안 local 소켓, 비밀번호 없이 | 거부 — `fe_sendauth: no password supplied` ✅ |
+| 적용된 pg_hba (`pg_hba_file_rules`) | `local`·`hostssl` scram 3줄 + `host` reject 2줄, **trust 0줄** ✅ |
+| 포트 | `lsof`: `TCP 127.0.0.1:5434 (LISTEN)` 만, compose `{127.0.0.1 5432 5434 tcp}` ✅ |
+
+**V037 보류 검증 (V016 옛 비밀번호로 6개 운영 role 로그인, 컨테이너 대상)**:
+
+| role | pytest 직후 (1차) | 비밀번호 NULL 복원 후 (2차) |
+|---|---|---|
+| security_analyst | **로그인 성공** ❌ | 거부 `password authentication failed` |
+| security_admin | **로그인 성공** ❌ | 거부 |
+| security_manager | **로그인 성공** ❌ | 거부 |
+| dept_infra | **로그인 성공** ❌ | 거부 |
+| dept_dev | **로그인 성공** ❌ | 거부 |
+| dept_sales | **로그인 성공** ❌ | 거부 |
+
+- **1차 실패 원인**: pytest 의 스크래치 DB 프로비저닝(`conftest.py` → `migrate.py up`)이 V016 본문 `ALTER ROLE … PASSWORD '…#Tmp-2026!chg'` 을 다시 실행한다. role 은 클러스터 전체 객체라 같은 클러스터의 운영 role 비밀번호가 V016 공개 값으로 덮인다.
+- **라이브(Homebrew 5432)도 같은 상태로 확인**: `pg_authid` 의 SCRAM 검증값을 V016 비밀번호로 오프라인 계산해 비교(해시 출력 없음, 읽기 전용) → **6개 전부 "V016 옛 비밀번호와 일치"**. 2026-09-08 V037 로테이션 이후 pytest 를 돌릴 때마다 되돌려진 것으로 보인다. 라이브는 trust 라 지금은 비밀번호를 쓰지 않아 실제 영향은 없지만, scram 전환 순간 공개 저장소의 비밀번호로 로그인 가능해진다. `test_v037_…_use_scram_verifier` 는 저장 형식만 봐서 이를 못 잡았다. **라이브는 이번 단계 규칙대로 건드리지 않았다 → 1-2 에서 수정**(테스트 격리 + role 비밀번호 재로테이션 + 테스트에 "V016 값이 아님" 검사 추가).
+- **2차 6건 거부는 비밀번호가 아예 없어서 나온 결과**다. "로테이션된 새 비밀번호가 있고 옛 값은 거부" 상태의 검증은 role 에 실제 비밀번호를 넣는 1-2 에서 다시 한다.
+
+#### 5. 문서
+- `sql/RUN_ORDER.md` 「컨테이너 DB (병행 운영)」: 포트 경고 표(5432 운영 / 5434 이 컨테이너 / 5433 다른 프로젝트), 기동·정지, verify-full 접속 예시, 복원 절차, pytest 가 role 비밀번호를 바꾸는 문제, 인증서 재생성·운영 교체 안내.
+- README 문서 지도에 `compose.yaml`, `deploy/` 한 줄씩. PROJECT_LOG 「현재 상태」에 컨테이너 DB 병행 기동·공개 저장소·role 비밀번호 발견 3줄.
+
+#### 지시서와 다르게 한 것 (이유)
+1. **호스트 포트 5433 → 5434** — 5433 은 다른 프로젝트 컨테이너 `aegis-postgres`(pgvector pg17)가 `0.0.0.0:5433` 으로 쓰고 있다. 이 프로젝트 소관이 아니라 멈추지 않았다. compose 는 `${PG_CONTAINER_PORT:-5433}` 로 두고(다른 장비에선 지시서대로 5433), 이 맥의 `.env` 만 5434. 5433 으로 접속하면 aegis DB 에 붙는다는 경고를 RUN_ORDER 에 표로 남겼다.
+2. **인증서 소유권은 호스트가 아니라 컨테이너 시작 시 맞춤** — 지시서는 `gen_dev_certs.sh` 가 "컨테이너 postgres 가 읽을 수 있는 소유권" 으로 두라고 했지만, 맥에서 uid 999 로 chown 하려면 sudo 가 필요하고 바인드 마운트는 그 소유권을 그대로 보여주지 않는다. 호스트엔 600 으로 두고, compose 의 시작 명령이 root 단계에서 `install -o postgres -g postgres -m 600` 으로 복사한 뒤 공식 `docker-entrypoint.sh` 로 넘긴다.
+3. **이미지 PG 마이너가 15.14(운영 15.20)** — vector 0.8.0 이 든 PG15 고정 태그는 `0.8.0-pg15`(2025-08) 하나뿐. 더 새 태그(0.8.1~1.0.0)를 쓰면 덤프의 `CREATE EXTENSION vector` 가 기본 버전으로 만들어져 extversion 이 0.8.0 과 달라진다(지시서의 정지 조건). 그래서 0.8.0-pg15 를 digest 로 고정하고 마이너 차이는 기록만 했다. 확장 버전을 올리는 시점에 이미지도 함께 올린다.
+4. **V037 검증을 두 번 실행하고, 컨테이너 role 비밀번호를 NULL 로 되돌림** — pytest 가 V016 비밀번호를 다시 넣은 상태(1차)와 복원 직후 상태(2차)를 모두 기록했다. 컨테이너는 검증용이라 되돌렸고, 라이브는 건드리지 않았다.
+5. **라이브 `pg_authid` 를 읽어 비밀번호 상태를 확인함** — 지시서 범위 밖이지만 1차 결과의 원인이 라이브에도 해당하는지 확인해야 했다. 읽기 전용이고 해시는 출력하지 않았다.
+6. **「현재 상태」에 role 비밀번호 경고 1줄 추가** — 지시서는 컨테이너 DB·공개 여부만 반영하라고 했지만, "완료된 기능: 노출 비밀번호 로테이션(V037)" 이 사실과 달라져 그대로 두면 잘못된 현재 상태가 된다.
+7. **pg_restore 대상 DB 를 `-T template0 --locale=en_US.utf8` 로 생성** — 운영 DB 와 같은 인코딩·로캘을 명시했다. 다만 macOS 와 glibc(Debian)의 `en_US.UTF-8` 정렬 규칙은 다를 수 있어 문자열 `ORDER BY` 결과가 운영과 다를 수 있다(이번 비교 항목에는 영향 없음).
 
 ### 2026-12-22 KST — 0단계 완료: 「현재 상태」 전체 갱신 + 로드맵
 

@@ -1,0 +1,57 @@
+# security_db — Docker Compose (1단계 운영 기반)
+#
+# 1-1: 서비스 `db` 하나 — 기존 Homebrew DB(5432)와 **병행**으로 뜨는 검증용 컨테이너 DB.
+#      처음부터 scram-sha-256 + TLS. 이후 단계에서 워커/스케줄러·백업·대시보드 서비스를 추가한다.
+#
+# 준비:  bash scripts/gen_dev_certs.sh      # deploy/certs/ (개발용 자체 서명, 커밋 금지)
+#        cp .env.example .env 후 POSTGRES_PASSWORD 등 채우기   # .env 커밋 금지
+# 기동:  docker compose up -d db && docker compose ps
+# 접속:  sql/RUN_ORDER.md 「컨테이너 DB (병행 운영)」 — 반드시 sslmode=verify-full
+#
+# 이 파일 + .env + deploy/ 만 있으면 다른 장비로 옮길 수 있게 둔다(경로는 전부 상대경로).
+name: security-db
+
+services:
+  db:
+    # pgvector 0.8.0 + PG15 고정 태그. digest 까지 고정해 같은 이미지만 쓴다.
+    # (vector 0.8.0 이 든 PG15 태그는 이것뿐이고 PG 마이너는 15.14 — 기존 DB 의 extversion 0.8.0 과 맞추려고 선택)
+    image: pgvector/pgvector:0.8.0-pg15@sha256:1dec32aaba982ea73c51e93bee0319abf54150110321e24101c3d9de0b88db98
+    container_name: security-db-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?.env 에 POSTGRES_PASSWORD 를 넣어야 한다}
+      POSTGRES_INITDB_ARGS: --auth=scram-sha-256
+      TZ: Asia/Seoul
+    # 인증서는 root 단계에서 postgres 소유·600 으로 복사한 뒤 공식 entrypoint 로 넘긴다.
+    # (맥 바인드 마운트는 소유권을 uid 999 로 보여주지 않고, PostgreSQL 은 키 파일 소유자·권한을 검사한다)
+    entrypoint:
+      - sh
+      - -c
+      - |
+        set -e
+        install -d -o postgres -g postgres -m 700 /var/lib/postgresql/certs
+        install -o postgres -g postgres -m 600 /certs-src/server.key /var/lib/postgresql/certs/server.key
+        install -o postgres -g postgres -m 644 /certs-src/server.crt /var/lib/postgresql/certs/server.crt
+        install -o postgres -g postgres -m 644 /certs-src/ca.crt     /var/lib/postgresql/certs/ca.crt
+        exec docker-entrypoint.sh "$$@"
+      - sh
+    command: ["postgres", "-c", "config_file=/etc/postgresql/postgresql.conf"]
+    ports:
+      # 로컬에서만. 이 맥은 5433 을 다른 프로젝트(aegis-postgres)가 쓰고 있어 .env 에서 5434 로 둔다.
+      - "127.0.0.1:${PG_CONTAINER_PORT:-5433}:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./deploy/postgres/postgresql.conf:/etc/postgresql/postgresql.conf:ro
+      - ./deploy/postgres/pg_hba.conf:/etc/postgresql/pg_hba.conf:ro
+      - ./deploy/certs:/certs-src:ro
+    shm_size: 256mb
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d postgres -h /var/run/postgresql"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+
+volumes:
+  pgdata:

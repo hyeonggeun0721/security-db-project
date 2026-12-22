@@ -6,6 +6,8 @@
 # .env.example 은 값 없는 설명용 템플릿이라 커밋한다
 !.env.example
 secrets/
+# 컨테이너 DB TLS 인증서·키 (scripts/gen_dev_certs.sh 가 생성, 개발용 자체 서명)
+deploy/certs/
 **/secrets*
 **/*secret*
 **/*credential*

@@ -143,6 +143,8 @@ pytest tests/ -v
 | `tests/` | pytest 회귀 스위트 (33개: 검증절 이관 + 헬스체크 판정 로직, DB 테스트는 스크래치 DB 전용) |
 | `.github/workflows/migrate-check.yml` | `requirements.lock` 설치 + 빈 DB 전체 마이그레이션 재현(`--skip-verify`) + drift 0 + pytest 자동 검증 (CI) |
 | `reports/prompts/` | 단계별 작업 지시서 보관 (0-1 장애복구 ~ 0-4 현재상태정리 …) |
+| `compose.yaml` | 컨테이너 DB(`db`, scram+TLS) — 1-1 부터 Homebrew DB 와 병행 운영. 사용법: `RUN_ORDER.md` 「컨테이너 DB (병행 운영)」 |
+| `deploy/` | 컨테이너 설정: `postgres/`(postgresql.conf·pg_hba.conf), `certs/`(개발용 TLS 인증서 — `scripts/gen_dev_certs.sh` 로 생성, 커밋 안 함) |
 
 > 프로젝트 초기 단계의 스냅샷/스크래치 출력은 [`reports/archive/`](reports/archive/) 에 있다(활성 문서 아님, 낡았을 수 있음).
 
