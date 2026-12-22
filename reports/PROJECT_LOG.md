@@ -227,6 +227,12 @@ exit 는 2026-12-22 22:58 `launchctl list | grep security-db` 의 가운데 값(
 10. **웹훅 저장 안내를 pbpaste → `read -rs` 로 교체(사용자 요청)** — 명령을 복사하는 순간 클립보드의 URL 이 덮어써져 1회차 저장이 명령 문자열이 됐다.
 11. **`sql/schema_dump.sql` 재생성** — 지시서엔 없지만 스키마가 바뀐 라운드마다 해 왔다(V041 반영, Homebrew 5432 기준).
 
+#### CI 결과 (push 후, 별도 커밋)
+- 커밋 `7da18a7` → `gh run list --limit 1`: **`completed success`** migrate-check, run 51123712443, 2m38s.
+- 로그: `server PostgreSQL 15.20 … x86_64` · `vector 0.8.0` → `✔ 완료. 41건 적용.` · `적용됨 41 · 미적용 0 · drift 0` → pytest **`123 passed`**. `password authentication failed` 0줄.
+- CI 는 DB 이미지(db-test)만 빌드한다. 워커 이미지(`deploy/worker/Dockerfile`)는 이번 지시서 범위에 CI 빌드가 없어 로컬(arm64)에서만 빌드·검증했다 — 1-5(문서·CI) 후보.
+- 스케줄러는 계속 켜 둔다(Discord 알림 동작 중). 24시간 그림자 비교는 다음 확인 때.
+
 ### 2026-12-22 KST — 운영기반(1-2): PG 15.20+pgvector 자체 이미지, 테스트 격리(db-test), role 비밀번호 재로테이션, 잡별 최소권한 계정(V039·V040)
 
 지시서: `reports/prompts/1-2_이미지_격리_최소권한.md`. Homebrew 5432 에 한 변경은 허용된 두 가지(C-2 비밀번호 재로테이션,
