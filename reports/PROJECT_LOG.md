@@ -221,7 +221,10 @@ _최종 갱신: 2026-09-08 KST (저장소 정리 — ERD 중복 제거 + README 
 - 보존정책 2차 실행에서는 테스트가 만든 "0일 전 0바이트" 더미가 같은 초에 생성된 새 덤프와 이름이 겹쳐 덮어써졌다(테스트 아티팩트, 판정 영향 없음).
 
 #### 6. CI
-- push 후 결과는 다음 커밋에서 기록(아래 「CI 결과」).
+- push(`aebeb8c`) 후 `gh run list --limit 1`: **`completed success`** migrate-check, run 50993712827, 2m30s.
+  - 로그: `→ V038 V038__alert_log_health.sql` 적용 → `적용됨 38 · 미적용 0 · drift 0` → `OK: 빈 DB 재현 성공, drift 없음` → pytest `31 passed`.
+  - 로그의 `password authentication failed for user "security_admin"` 등 42줄은 기존 검증절(V014/V015/V024) `\!` 서브셸 출력이다. 직전 실행(50989785648, `d83e018`)도 같은 42줄이라 이번 변경과 무관하다(검증절은 `ON_ERROR_STOP=0`).
+- 이 CI 결과 기록은 push 뒤에야 알 수 있어 별도 커밋으로 남긴다.
 
 #### 7. 0-1 잔여 파일 정리 (사용자 승인분)
 - 남길 덤프 `security_db_20261126_034547.dump` `pg_restore --list` 402 엔트리 OK, SHA256 일치 확인 후 삭제.
