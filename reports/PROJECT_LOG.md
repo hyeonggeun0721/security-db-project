@@ -218,6 +218,13 @@ V037 재검증:
 9. **「현재 상태」 에 "1-2 반영 수치" 한 줄 추가** — 지시서는 role 경고·superuser 항목만 고치라고 했지만, 스키마 38·pytest 33 같은 옛 수치가 남으면 현재 상태가 틀린다. 전체 갱신은 1단계 끝.
 10. **`sql/schema_dump.sql` 재생성** — 지시서엔 없지만 스키마가 바뀐 라운드마다 재생성해 왔다(V039·V040 반영, Homebrew 5432 기준 `pg_dump --schema-only --no-owner`).
 
+#### CI 결과 (push 후, 별도 커밋)
+- 커밋 `d2e2325` → `gh run list --limit 1`: **`completed success`** migrate-check, run 51087279481, **3m11s** (이미지 빌드 포함, 직전 2m40s).
+- 로그: 자체 이미지 빌드 `naming to docker.io/security-db/postgres:15.20-pgvector0.8.0 done` → `security-db-postgres-test` Started/Healthy →
+  `server PostgreSQL 15.20 (Debian 15.20-1.pgdg12+1) on x86_64-pc-linux-gnu` · `vector 0.8.0` → `✔ 완료. 40건 적용.` · `적용됨 40 · 미적용 0 · drift 0` →
+  `run_tests.sh`(cluster_name=security_db_test) **`105 passed`**. `password authentication failed` 0줄.
+- 같은 Dockerfile 이 로컬(arm64)과 CI(x86_64) 양쪽에서 빌드됨을 확인 — `OPTFLAGS=""` 로 CPU 전용 최적화를 뺀 효과.
+
 ### 2026-12-22 KST — 운영기반(1-1): 컨테이너 DB 병행 기동 — scram+TLS, 덤프 복원 검증, V037 보류 검증
 
 지시서: `reports/prompts/1-1_컨테이너DB.md`. Homebrew DB(5432)와 launchd 잡 7종은 건드리지 않음(라이브에는 읽기 전용 통계·덤프만).
