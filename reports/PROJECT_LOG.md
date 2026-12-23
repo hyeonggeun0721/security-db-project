@@ -98,6 +98,49 @@ exit 는 2026-12-22 22:58 `launchctl list | grep security-db` 의 가운데 값(
 
 ## 히스토리
 
+### 2026-12-24 KST — 1-5B B-0 재점검: 최신 시점 드릴 실패로 전환 시작 안 함
+
+지시서 `reports/prompts/1-5_최종전환.md` B-0 을 다시 점검했다. **최신 시점 PITR 드릴이 실패해 B-0 미충족 → B(전환)·C 는 시작하지 않았다.** 멈추기·덤프·복원·이름 바꾸기 등 운영 변경은 없음(launchd 7종·컨테이너 그대로).
+
+#### B-0 점검 (2026-12-24 00:16~00:30)
+| 조건 | 결과 | |
+|---|---|---|
+| 맥 디스크 여유 40GB 이상 | 43.1 GB (`shutil.disk_usage`, GB=10^9) | ✅ |
+| 그림자 운영 24시간 이상, 설명되지 않는 실패 0 | 24시간 경과(00:14 → 00:16 점검 시작). 그 24시간 동안의 실패 6건은 1-5A 표와 같은 run(23·489·492·493·494·496, 원인 기록됨) — 설명되지 않는 실패 0 | ✅ |
+| 컨테이너 헬스체크 OK, 직전 pgBackRest 백업·**최신 시점 드릴** 성공 | 컨테이너 4개 Up(db·dashboard healthy), 직전 백업 full·diff 12-23 11:42 성공, pgbackrest_check 13회 실패 0. **최신 시점 드릴(00:17, run 1033) 실패** | ❌ |
+| A 전체·V044 완료, CI 성공, 재예행연습 문제 0건 | ff8f0be CI run 51282541901 성공(적용 44·미적용 0·drift 0, 189 passed), 재예행연습 0건 | ✅ |
+
+그림자 운영 24시간 집계(12-23 00:14 ~ 12-24 00:16, 컨테이너 `job_runs` / launchd `launchctl print`):
+| 잡 | 실행 | 실패 | 마지막 |
+|---|---|---|---|
+| alertpoll | 695 | 0 | 12-24 00:16 |
+| threatlink | 140 | 0 | 12-24 00:10 |
+| synth | 71 | 0 | 12-24 00:00 |
+| healthcheck | 52 | 2 | 12-24 00:00 |
+| refresh_risk | 24 | 0 | 12-24 00:05 |
+| archive_audit · purge_job_runs · auditverify · nvd_sync · epss · nvd_watch | 각 1 | 0 | 12-23 03:16~05:47 |
+| backup (pg_dump) | 2 | 0 | 12-23 16:15 |
+| pgbackrest_full · diff | 각 1 | 0 | 12-23 11:42 |
+| pgbackrest_check | 13 | 0 | 12-23 23:20 |
+| pitr_drill | 7 | 4 | 12-23 11:46 (이 집계 뒤 00:17 run 1033 실패 — 아래) |
+| launchd 8종(7종 + dockerwatch) | — | last exit code 0 전부 | 00:27 |
+- 행 수(00:27 `shadow_snap.sh`): security_events Homebrew 3,687 / 컨테이너 3,726 · event_threat_matches 11,127 / 11,235 · audit_log 8,601 / 8,690 · alert_log 187 / 185 — 1-3·1-4·1-5A 와 같은 양상(두 DB 독립, 합성 이벤트만큼 차이).
+- 참고: 12-24 03:30 의 scheduler `backup`, 02:00 의 pgbackrest_diff 는 아직 오지 않은 시각이라 위 표의 일일 잡은 12-23 실행분 1회씩.
+
+#### 드릴 실패 원인 (run 1033)
+- 실행: `docker compose exec -u postgres backup /deploy/scripts/run_job.sh pitr_drill`(최신 시점). 복원 후 임시 서버가 WAL 을 재생하다 `FATAL: could not extend file "base/25760/1249" … Check free disk space`(WAL 0/431DC9C8, 세그먼트 …43) 로 00:17:12 에 멈췄다.
+- **`/drill` tmpfs(1 GiB)가 가득 참.** DB 는 92 MB 뿐이지만, 마지막 백업(11:42, WAL …0D 부근) 이후 12시간 반 동안 WAL 이 …A9 까지 쌓였다(`archive_timeout=300` 로 5분마다 세그먼트 전환 → 약 150개 × 16 MB ≈ 2.4 GB). 임시 서버의 `max_wal_size` 가 기본 1 GB 라, 재생 중 restartpoint 로 지워지기 전에 복원된 세그먼트가 `pg_wal` 에 1 GB 가까이 쌓였다(실패 시점 …0D→…43 ≈ 54개 ≈ 860 MB + 데이터 92 MB).
+- 1-4·1-5A 의 드릴이 성공한 것은 백업 직후(4분 뒤)라 재생할 WAL 이 거의 없었기 때문. 주간 정기 드릴(일 02:40)도 full 40분 뒤라 드러나지 않았다. **백업에서 멀어질수록 최신 시점 드릴이 실패하는 결함**이다.
+- 부수 결함: `pitr_drill.sh` 의 대기 반복문이 임시 서버가 죽은 뒤에도 10분을 다 기다린다(서버 종료를 감지하지 않음). 그래서 실패 판정이 00:27 에야 났다.
+- 임시 데이터는 스크립트가 정리(`/drill` 0% 사용 확인). pgdata·저장소는 건드리지 않았다.
+- 영향: `job_runs` 의 마지막 pitr_drill 이 실패라 다음 healthcheck(30분 주기)가 FAIL 알림(맥·Discord)을 보낸다 — **이 드릴 실패가 원인**. 성공한 드릴이 기록될 때까지 유지된다.
+
+#### 고칠 방향 (결정 필요, 이번에 바꾸지 않음)
+1. 드릴 임시 서버에 `-c max_wal_size=…`(예: 128MB)를 줘 재생 중 restartpoint 가 자주 일어나게 — 근본 수정, tmpfs 1 GiB 유지.
+2. 대기 반복문에서 `pg_ctl status` 로 서버 종료를 감지해 바로 실패 처리.
+3. (보조) B-0 재점검 때는 diff 백업 직후 드릴. 다만 1 없이 이것만 하면 결함이 남는다.
+- 1·2 는 `scripts/pitr_drill.sh` 변경 + 드릴 재시험(최신 시점·시각 지정·의도적 실패 3종 — 1-4 방식)이 필요하다. 지시서 B 범위 밖이라 사용자 확인 후 진행.
+
 ### 2026-12-23 KST — 운영기반(1-5B 준비): 새 테이블 자동 권한 제거(V044) + 예행연습 재확인
 
 지시서 `1-5_최종전환.md` 「B 준비」만 했다(사용자 결정 2026-12-23: 새 테이블에 사람용 role 권한을 자동으로 주지 않고 마이그레이션마다 명시 GRANT). **B-0 이후는 시작하지 않았다.**
