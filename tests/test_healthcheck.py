@@ -292,11 +292,14 @@ def test_jobs_period_x2_plus_grace_boundary():
     assert r.status == "FAIL" and r.reason.startswith("threatlink: 마지막 성공")
 
 
-def test_job_periods_match_worker_crontab():
-    """healthcheck 의 주기 표와 deploy/worker/crontab 의 잡 목록이 어긋나지 않게"""
-    crontab = (Path(__file__).resolve().parent.parent / "deploy" / "worker" / "crontab").read_text()
-    jobs = {line.split("run_job.sh")[1].split()[0] for line in crontab.splitlines()
-            if "run_job.sh" in line and not line.lstrip().startswith("#")}
+def test_job_periods_match_worker_and_backup_crontabs():
+    """healthcheck 의 주기 표와 두 crontab(scheduler: deploy/worker, backup: deploy/backup)의 잡 목록이 어긋나지 않게"""
+    root = Path(__file__).resolve().parent.parent / "deploy"
+    jobs = set()
+    for crontab in (root / "worker" / "crontab", root / "backup" / "crontab"):
+        for line in crontab.read_text().splitlines():
+            if "run_job.sh" in line and not line.lstrip().startswith("#"):
+                jobs.add(line.split("run_job.sh")[1].split()[0])
     assert jobs == set(hc.JOB_PERIODS)
 
 
@@ -309,3 +312,58 @@ def test_healthcheck_job_own_exit_code_does_not_self_perpetuate():
     latest["healthcheck"] = (NOW - dt.timedelta(hours=2), 1, "...")
     r = hc.eval_jobs(latest, last_ok, NOW)
     assert r.status == "FAIL" and r.reason.startswith("healthcheck: 마지막 실행")
+
+
+
+def test_weekly_jobs_before_first_run_do_not_fail():
+    latest, last_ok = _all_ok(NOW)
+    for j in hc.FIRST_RUN_PENDING_OK:
+        del latest[j], last_ok[j]
+    assert hc.eval_jobs(latest, last_ok, NOW).status == "OK"
+    del latest["pgbackrest_check"], last_ok["pgbackrest_check"]       # 매시 잡은 기록 없으면 FAIL
+    assert hc.eval_jobs(latest, last_ok, NOW).status == "FAIL"
+
+
+# ---------------------------------------------------------------------------
+# wal_archive (1-4, pg_stat_archiver)
+# ---------------------------------------------------------------------------
+W = "0000000100000000000000{:02X}".format
+
+
+def _wal(**kw):
+    base = dict(mode="on", current_wal=W(0x10), archived_count=15, last_archived_wal=W(0x0F),
+                last_archived_time=NOW - dt.timedelta(minutes=3), failed_count=0,
+                last_failed_wal=None, last_failed_time=None, now=NOW)
+    base.update(kw)
+    return hc.eval_wal_archive(**base)
+
+
+def test_wal_archive_ok_when_recent():
+    assert _wal().status == "OK"
+
+
+def test_wal_archive_idle_db_is_not_a_failure():
+    """쓰기가 없어 WAL 이 안 생기면 마지막 보관이 오래돼도 OK (현재 = 마지막 보관 + 1)"""
+    assert _wal(last_archived_time=NOW - dt.timedelta(days=2)).status == "OK"
+
+
+def test_wal_archive_fails_when_latest_attempt_failed():
+    r = _wal(failed_count=3, last_failed_wal=W(0x10), last_failed_time=NOW - dt.timedelta(minutes=1))
+    assert r.status == "FAIL" and "최근 보관 실패" in r.reason
+    # 실패 뒤 다시 성공했으면 OK
+    assert _wal(failed_count=3, last_failed_wal=W(0x0E),
+                last_failed_time=NOW - dt.timedelta(minutes=10)).status == "OK"
+
+
+def test_wal_archive_fails_when_backlog_grows():
+    r = _wal(current_wal=W(0x20), last_archived_time=NOW - dt.timedelta(minutes=20))
+    assert r.status == "FAIL" and "보관 밀림" in r.reason
+    # 밀렸어도 방금 보관했으면(따라잡는 중) OK
+    assert _wal(current_wal=W(0x20), last_archived_time=NOW - dt.timedelta(minutes=2)).status == "OK"
+
+
+def test_wal_archive_fails_when_archive_mode_off_or_never_archived():
+    assert _wal(mode="off").status == "FAIL"
+    assert _wal(archived_count=0, last_archived_wal=None, last_archived_time=None).status == "FAIL"
+    assert _wal(current_wal=W(0x01), archived_count=0, last_archived_wal=None,
+                last_archived_time=None).status == "OK"

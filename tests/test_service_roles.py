@@ -255,3 +255,25 @@ def test_v041_svc_healthcheck_reads_job_runs_but_cannot_write(su):
            "SELECT job, max(finished_at) FROM job_runs WHERE exit_code = 0 GROUP BY job")
     assert_denied(su, "svc_healthcheck",
                   "INSERT INTO job_runs (job, started_at, finished_at, exit_code) VALUES ('x', now(), now(), 0)")
+
+
+# ---------------------------------------------------------------------------
+# V042 — pgBackRest 전용 role (1-4)
+# ---------------------------------------------------------------------------
+def test_v042_svc_pgbackrest_has_backup_functions_only(su):
+    cur = su.cursor()
+    cur.execute("SELECT rolsuper, rolreplication, rolbypassrls, "
+                "pg_has_role('svc_pgbackrest', 'pg_read_all_settings', 'MEMBER'), "
+                "pg_has_role('svc_pgbackrest', 'pg_read_all_data', 'MEMBER') "
+                "FROM pg_roles WHERE rolname = 'svc_pgbackrest'")
+    assert cur.fetchone() == (False, False, False, True, False)
+    for fn in ("pg_backup_start(text, boolean)", "pg_backup_stop(boolean)",
+               "pg_switch_wal()", "pg_create_restore_point(text)"):
+        cur.execute("SELECT has_function_privilege('svc_pgbackrest', %s, 'EXECUTE')", (fn,))
+        assert cur.fetchone()[0] is True, fn
+    su.rollback()
+    run_as(su, "svc_pgbackrest", "SELECT current_setting('data_directory'), current_setting('archive_command')")
+    for st in ("SELECT count(*) FROM audit_log", "SELECT count(*) FROM security_events",
+               "SELECT rolpassword FROM pg_authid", "SELECT pg_read_binary_file('global/pg_control')",
+               "SELECT pg_reload_conf()", "CREATE TABLE public.pytest_pgbr_probe (x int)"):
+        assert_denied(su, "svc_pgbackrest", st)

@@ -2,7 +2,7 @@
 -- PostgreSQL database dump
 --
 
-\restrict UdoJpfoZEcWc5GzpyKKYySZ5C1EC1ToiDcHbs4DbDBJePwmrt8IbDu8th5PGQgI
+\restrict ZkJDvCzijk7c7EKK1di5rp2SYSfdY4gokhDSrf2PcK5VdmWWXlEkflw2ZB4o2RE
 
 -- Dumped from database version 15.20 (Homebrew)
 -- Dumped by pg_dump version 15.20 (Homebrew)
@@ -2421,6 +2421,34 @@ GRANT ALL ON FUNCTION public.vector(public.vector, integer, boolean) TO svc_thre
 
 
 --
+-- Name: FUNCTION pg_backup_start(label text, fast boolean); Type: ACL; Schema: pg_catalog; Owner: -
+--
+
+GRANT ALL ON FUNCTION pg_catalog.pg_backup_start(label text, fast boolean) TO svc_pgbackrest;
+
+
+--
+-- Name: FUNCTION pg_backup_stop(wait_for_archive boolean, OUT lsn pg_lsn, OUT labelfile text, OUT spcmapfile text); Type: ACL; Schema: pg_catalog; Owner: -
+--
+
+GRANT ALL ON FUNCTION pg_catalog.pg_backup_stop(wait_for_archive boolean, OUT lsn pg_lsn, OUT labelfile text, OUT spcmapfile text) TO svc_pgbackrest;
+
+
+--
+-- Name: FUNCTION pg_create_restore_point(text); Type: ACL; Schema: pg_catalog; Owner: -
+--
+
+GRANT ALL ON FUNCTION pg_catalog.pg_create_restore_point(text) TO svc_pgbackrest;
+
+
+--
+-- Name: FUNCTION pg_switch_wal(); Type: ACL; Schema: pg_catalog; Owner: -
+--
+
+GRANT ALL ON FUNCTION pg_catalog.pg_switch_wal() TO svc_pgbackrest;
+
+
+--
 -- Name: FUNCTION binary_quantize(public.halfvec); Type: ACL; Schema: public; Owner: -
 --
 
@@ -4172,5 +4200,5 @@ ALTER DEFAULT PRIVILEGES FOR ROLE summer IN SCHEMA public GRANT SELECT ON TABLES
 -- PostgreSQL database dump complete
 --
 
-\unrestrict UdoJpfoZEcWc5GzpyKKYySZ5C1EC1ToiDcHbs4DbDBJePwmrt8IbDu8th5PGQgI
+\unrestrict ZkJDvCzijk7c7EKK1di5rp2SYSfdY4gokhDSrf2PcK5VdmWWXlEkflw2ZB4o2RE
 

@@ -147,6 +147,7 @@ bash scripts/run_tests.sh                # 테스트 전용 컨테이너(db-test
 | `compose.yaml` | 컨테이너 DB(`db`, scram+TLS) — 1-1 부터 Homebrew DB 와 병행 운영. 사용법: `RUN_ORDER.md` 「컨테이너 DB (병행 운영)」 |
 | `deploy/` | 컨테이너 설정: `postgres/`(Dockerfile — postgres 15.20 + pgvector 0.8.0 자체 이미지, postgresql.conf·pg_hba.conf), `certs/`(개발용 TLS 인증서 — `scripts/gen_dev_certs.sh` 로 생성, 커밋 안 함) |
 | `deploy/worker/` · `scripts/run_job.sh` | 워커/스케줄러 컨테이너(supercronic, 1-3 그림자 운영) — 잡 표·Discord 설정: `RUN_ORDER.md` 「스케줄러 컨테이너」 |
+| `deploy/backup/` · `scripts/pitr_drill.sh` | 백업 컨테이너(pgBackRest 2.60.2, WAL 보관, 주간 PITR 드릴, 1-4) — 사용법·장애 복구 절차·키 보관: `RUN_ORDER.md` 「백업과 시점 복구」 |
 | `scripts/run_tests.sh` | 테스트 전용 일회용 클러스터(`db-test`)에서 pytest — 운영 클러스터 pytest 금지. 사용법: `RUN_ORDER.md` 「컨테이너 DB」 |
 | `secrets/` | 비밀번호 파일(600, 커밋 안 함): role 비밀번호, 잡별 서비스 role 의 libpq `pgpass`. 권한 표: `RUN_ORDER.md` 「서비스 role (V039)」 |
 

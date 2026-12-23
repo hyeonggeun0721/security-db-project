@@ -16,6 +16,7 @@ healthcheck.py — security_db 운영 헬스체크 + 실패 알림 (launchd 30�
   launchd      com.security-db.* 6종 등록 + 마지막 종료코드 0          (HEALTHCHECK_MODE=launchd, 맥 기본)
   jobs         job_runs(V041)에서 잡마다 마지막 성공이 "주기 × 2 + 10분" 안, 가장 최근 실행이 성공
                                                                       (HEALTHCHECK_MODE=container, 스케줄러 컨테이너)
+  wal_archive  pg_stat_archiver: 가장 최근 보관 시도가 실패가 아니고, 보관이 밀려 있지 않음 (container 모드, 1-4)
   extension    SELECT '[1,2,3]'::vector 성공 (DB 접속 실패도 FAIL) — 0-1 장애를 바로 잡는 점검
   fresh_sim    [SIM] 이벤트 최신 detected_at 2h 이내          (synth unload 면 SKIP)
   fresh_match  event_threat_matches 최신 matched_at 2h 이내    (synth/threatlink unload 면 SKIP)
@@ -84,7 +85,14 @@ JOB_PERIODS = {
     "nvd_sync": dt.timedelta(days=1),
     "epss": dt.timedelta(days=1),
     "nvd_watch": dt.timedelta(days=1),
+    # backup 컨테이너(1-4, deploy/backup/crontab)
+    "pgbackrest_full": dt.timedelta(days=7),
+    "pgbackrest_diff": dt.timedelta(days=1),     # 월~토. 일요일은 full 이라 토→월 48시간 = 주기×2 안
+    "pgbackrest_check": dt.timedelta(hours=1),
+    "pitr_drill": dt.timedelta(days=7),
 }
+# 주간 잡은 새로 만든 뒤 첫 실행 전일 수 있다 — 기록이 없다는 이유만으로 실패로 보지 않는다
+FIRST_RUN_PENDING_OK = {"pgbackrest_full", "pitr_drill"}
 JOB_GRACE = dt.timedelta(minutes=10)
 # 종료 코드로 성공을 판정하지 않는 잡: healthcheck 자신. 점검이 하나라도 FAIL 이면 exit 1 이라, 이걸 "잡 실패"로
 # 보면 다음 healthcheck 가 영원히 FAIL 에서 못 벗어난다(1-3 에서 발견). 각 점검은 따로 보고되므로 여기선 "최근에 돌았는가"만 본다.
@@ -229,7 +237,8 @@ def eval_jobs(latest, last_ok, now):
     for job, period in JOB_PERIODS.items():
         limit = period * 2 + JOB_GRACE
         if job not in latest:
-            problems.append(f"{job}: 실행 기록 없음")
+            if job not in FIRST_RUN_PENDING_OK:
+                problems.append(f"{job}: 실행 기록 없음")
             continue
         fin, rc, msg = latest[job]
         if job in EXIT_AGNOSTIC_JOBS:
@@ -263,6 +272,58 @@ def check_jobs(conn, conn_err, now):
     finally:
         cur.close()
     return eval_jobs(latest, last_ok, now)
+
+
+# --- 2''. wal_archive (container 모드: pg_stat_archiver, 1-4) ------------------------
+ARCHIVE_TIMEOUT = dt.timedelta(minutes=5)       # compose db 의 -c archive_timeout=300 과 같게
+ARCHIVE_LAG_LIMIT = ARCHIVE_TIMEOUT * 3
+
+
+def _wal_seq(name):
+    """WAL 파일 이름(타임라인 8 + log 8 + seg 8 hex) → 순번. 타임라인은 무시."""
+    return int(name[8:16], 16) * 0x100 + int(name[16:24], 16)
+
+
+def eval_wal_archive(mode, current_wal, archived_count, last_archived_wal, last_archived_time,
+                     failed_count, last_failed_wal, last_failed_time, now):
+    """
+    - archive_mode 가 on 이 아니면 FAIL (컨테이너 db 는 WAL 보관이 켜져 있어야 함)
+    - 가장 최근 시도가 실패(last_failed_time > last_archived_time)면 FAIL
+    - 밀림: 현재 WAL 이 마지막 보관본보다 2개 넘게 앞서 있고 마지막 보관이 ARCHIVE_LAG_LIMIT 넘게 전이면 FAIL
+    - 쓰기가 없어 WAL 이 안 생긴 경우(현재 = 마지막 보관 + 1 이하)는 오래돼도 OK
+    """
+    if mode != "on":
+        return CheckResult("wal_archive", "FAIL", f"archive_mode={mode} — WAL 보관이 꺼져 있다")
+    if last_failed_time and (not last_archived_time or last_failed_time > last_archived_time):
+        return CheckResult("wal_archive", "FAIL",
+                           f"최근 보관 실패 {last_failed_wal} ({fmt_td(now - last_failed_time)} 전, 누적 실패 {failed_count})")
+    if not last_archived_wal:
+        if _wal_seq(current_wal) > 2:
+            return CheckResult("wal_archive", "FAIL", f"보관 기록 없음(현재 {current_wal})")
+        return CheckResult("wal_archive", "OK", "아직 보관할 WAL 없음")
+    behind = _wal_seq(current_wal) - _wal_seq(last_archived_wal)
+    age = now - last_archived_time
+    if behind > 2 and age > ARCHIVE_LAG_LIMIT:
+        return CheckResult("wal_archive", "FAIL",
+                           f"보관 밀림: 현재 {current_wal}, 마지막 보관 {last_archived_wal}({fmt_td(age)} 전, {behind - 1}개 대기)")
+    return CheckResult("wal_archive", "OK",
+                       f"마지막 보관 {fmt_td(age)} 전 ({archived_count}개, 실패 누적 {failed_count})")
+
+
+def check_wal_archive(conn, conn_err, now):
+    if conn is None:
+        return CheckResult("wal_archive", "FAIL", f"DB 접속 실패: {conn_err}")
+    cur = conn.cursor()
+    try:
+        cur.execute("SELECT current_setting('archive_mode'), pg_walfile_name(pg_current_wal_lsn()), "
+                    "archived_count, last_archived_wal, last_archived_time, failed_count, last_failed_wal, last_failed_time "
+                    "FROM pg_stat_archiver")
+        row = cur.fetchone()
+    except Exception as e:
+        return _db_fail("wal_archive", conn, e)
+    finally:
+        cur.close()
+    return eval_wal_archive(*row, now)
 
 
 # --- 3~5. DB 점검 ---------------------------------------------------------------
@@ -441,6 +502,7 @@ def run_checks(backup_dir, database, now):
     # 각 DB 점검은 자체적으로 예외를 잡아 FAIL 로 바꾼다(한 점검 실패가 나머지를 막지 않음)
     if MODE == "container":
         results.append(check_jobs(conn, conn_err, now))
+        results.append(check_wal_archive(conn, conn_err, now))
     results.append(check_extension(conn, conn_err))
     results.extend(check_freshness(conn, conn_err, jobs, now, awake_for))
     results.append(check_audit_chain(conn, conn_err))

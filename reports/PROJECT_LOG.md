@@ -17,6 +17,7 @@ _최종 갱신: 2026-12-22 22:58 KST (0단계 완료 — 0-1 장애 복구 · 0-
 - **role 비밀번호 (1-2 재로테이션 완료)**: 운영 role 6개를 컨테이너 `db`·Homebrew 5432 모두 새 랜덤값으로 바꿨고(`secrets/` 600), Homebrew 의 `svc_event_ingest`(V029 공개 값)도 교체. 컨테이너: V016 옛 값 거부 6/6·새 값 접속 6/6, Homebrew: 오프라인 SCRAM 비교 V016 불일치 6/6. 원인이던 pytest 는 이제 테스트 전용 클러스터에서만 돌고(conftest 가 `cluster_name` 확인), pytest 후에도 운영 두 곳 비밀번호 불변을 확인. ⚠️ 새 클러스터에 마이그레이션만 적용하면 V004·V006·V016·V029 의 공개 비밀번호가 들어간다 → 적용 직후 `bootstrap_role_passwords.py` 필수.
 - **1-2 반영 수치(나머지 「현재 상태」 는 1단계 끝에 전체 갱신)**: 스키마 **적용 40 · 미적용 0 · drift 0**(최신 V040) — 컨테이너 `db`·Homebrew 동일. pytest **105개**(`run_tests.sh`), CI 는 자체 이미지를 빌드해 `db-test` 에서 재현+pytest.
 - **🔁 그림자 운영 중 (1-3, 2026-12-23~)**: `scheduler` 컨테이너(supercronic)가 잡 12개를 **컨테이너 db(5434)** 를 대상으로 돌리고, launchd 7종은 그대로 **Homebrew 5432(운영)** 를 대상으로 돈다. 잡 표·사용법: `sql/RUN_ORDER.md` 「스케줄러 컨테이너 (그림자 운영)」. 실제 전환은 1-5. 스키마는 두 곳 모두 **적용 41**(V041 job_runs). 컨테이너 알림은 **Discord 웹훅으로 동작**(2026-12-23 테스트 1회 성공, `[SIM]` CRITICAL 제외).
+- **백업 (1-4, 2026-12-23~)**: 컨테이너 db 는 **pgBackRest 2.60.2** — WAL 연속 보관(archive_timeout 5분) + full 주 1회·diff 매일·check 매시·**PITR 드릴 주 1회**, 저장소는 이 맥의 로컬 볼륨(aes-256-cbc·zst, full 2개 보존), 전용 `backup` 컨테이너(네트워크 없음, pgdata 읽기 전용, `svc_pgbackrest`). ⚠️ 암호화 키 `secrets/pgbackrest_cipher` 는 **비밀번호 관리자에 따로 보관해야 함**(잃으면 백업 전체 복구 불가). Homebrew 5432 는 기존 pg_dump(launchd backup) 그대로. 절차: `sql/RUN_ORDER.md` 「백업과 시점 복구」.
 - 파이썬: 프로젝트 전용 **`.venv`** (Homebrew `python@3.11` **3.11.18**, arm64). 버전 고정 **`requirements.lock`**(78 패키지, `pip install -r requirements-dev.txt -c requirements.lock`). Anaconda 기본 환경은 더 이상 쓰지 않음(2026-12-22 「환경」).
 - DB: **PostgreSQL 15.20** (Homebrew `postgresql@15`, `brew services`) + **pgvector 0.8.0** 소스 빌드(`lib/postgresql/vector.so`). 업그레이드 후 재빌드는 `scripts/rebuild_pgvector.sh`, 절차는 `RUN_ORDER.md` 「PostgreSQL 업그레이드 절차」.
 - **`brew list --pinned`: `postgresql@15`, `python@3.11`**.
@@ -95,6 +96,115 @@ exit 는 2026-12-22 22:58 `launchctl list | grep security-db` 의 가운데 값(
 ---
 
 ## 히스토리
+
+### 2026-12-23 KST — 운영기반(1-4): pgBackRest 백업 컨테이너 + WAL 보관 + PITR 드릴(V042)
+
+지시서: `reports/prompts/1-4_백업PITR.md`. 대상은 컨테이너 db 뿐 — Homebrew 5432 변경은 V042 적용(스키마 동일 유지)뿐, launchd 7종 그대로.
+
+#### 0. 그림자 운영 비교 (스케줄러 재생성 02:12 → 11:34, **실제 경과 9시간 21분** — 24시간 아님)
+| 지표 | Homebrew 02:12 → 11:34 | 증가 | 컨테이너 02:12 → 11:34 | 증가 |
+|---|---|---|---|---|
+| security_events (`[SIM]`) | 3,585 → 3,626 | +41 | 3,585 → 3,648 | **+63** |
+| event_threat_matches | 10,821 → 10,944 | +123 | 10,821 → 11,010 | **+189** |
+| 임베딩 대기 | 0 → 0 | — | 0 → 0 | — |
+| nvd_cve_details / EPSS 행 | 14 / 12 | — | 14 / 12 | — |
+| epss_updated_at | 12-22 22:45 → **12-23 05:00:05** | launchd 05:00 | 12-23 00:09 → **12-23 05:31:39** | 예약 epss(지연 아래) |
+| nvd_watch_candidates | 38 → 38 | (launchd 에 nvd_watch 없음) | 137 → 139 | +2 |
+| alert_log | 184 → 186 | +2 (`[SIM]` CRITICAL) | 184 → 184 | 0 (`ALERT_INCLUDE_SIM=0`) |
+| audit_log | 8,370 → 8,459 | +89 | 8,369 → 8,511 | +142 |
+
+- 컨테이너 쪽이 이벤트·매칭이 많은 이유: synth 가 `*/25`(시간당 3회) vs launchd 1500초(2.4회), 합성 건수 1~3 무작위. audit_log 는 이벤트·대응·임베딩 갱신에 비례.
+- **job_runs (02:12:55 이후, 전부 예약 실행)**: alertpoll 267/267 · threatlink 54/54 · synth 28/28 · healthcheck 19/19 · refresh_risk 9/9 ·
+  **새벽 잡 7개 모두 1/1 성공**(archive_audit · purge_job_runs · backup · auditverify · nvd_sync · epss · nvd_watch). **실패 0.**
+- **맥 잠자기로 빠지거나 밀린 실행**: pmset 로그상 02:57~03:14, 05:10~05:25 잠자기 — alertpoll 간격 15.8·17.0분(약 14회 누락), threatlink 2회 누락.
+  일일 잡은 예정보다 **16분 40초**(03:00 → 03:16:40 등), 두 번째 잠자기 뒤 epss·nvd_watch 는 **약 31분** 늦게 시작 — 잠자기 동안 Docker VM 이 멈추면서
+  supercronic 의 대기 타이머도 멈췄다가 이어 흐른 것. 매시·분 잡은 실행 때마다 다음 시각을 다시 잡아 곧 정시로 돌아왔다(refresh_risk 11:05 정시).
+  설명되지 않는 실패 없음 → 진행.
+
+#### 1. DB 이미지와 설정
+- `deploy/postgres/Dockerfile`: pgBackRest **`2.60.2-1.pgdg12+1`**(PGDG apt, 버전 고정) + 백업 컨테이너용 supercronic v0.2.52(빌드 단계에서 sha256 `OK`).
+  태그 **`security-db/postgres:15.20-pgvector0.8.0-pgbackrest2.60.2`**. 최종 이미지 PG 15.20 · vector 0.8.0 · gcc/make/curl 없음. 설정 파일·키는 이미지에 없음.
+- `db` 에만 `-c archive_mode=on -c archive_command='pgbackrest --stanza=security_db archive-push %p' -c archive_timeout=300` (db-test compose 설정에 archive 0건 확인).
+  `deploy/postgres/pgbackrest.conf`(비밀 없음): 저장소 `/var/lib/pgbackrest`, aes-256-cbc, zst, full 2개 보존, `archive-async=y`, **`archive-push-queue-max=4GiB`**.
+- 재기동 전 컨테이너 덤프 29,061,500 B(목록 506). 재기동 후 1-2 A-3 재확인 — 15.20 · extversion 0.8.0 · 거리 0.00853986601633272 · HNSW 2개 valid ·
+  해시체인 0행 · 상위 3 `4:0.768132, 2:0.716601, 8:0.683212` · migrate **42 · 0 · 0** · archiver 보관 1 / 실패 0.
+
+#### 2. 백업 컨테이너 `backup`
+- 같은 이미지, entrypoint 가 root 로 비밀을 tmpfs(600, postgres 소유)에 넣고 `gosu postgres` 로 supercronic(`deploy/backup/crontab`). **`network_mode: none`**, 포트 없음.
+  볼륨: `pgdata` **읽기 전용**, `pgsocket`(db 와 유닉스 소켓 공유), `pgbackrest_repo`, `/drill` tmpfs **1 GiB**(pgdata 172 MB 기준).
+- **`V042__pgbackrest_role.sql`**: `svc_pgbackrest` — `pg_read_all_settings` + EXECUTE `pg_backup_start/stop`·`pg_switch_wal`·`pg_create_restore_point`.
+  테이블 권한·`pg_read_all_data`·BYPASSRLS·REPLICATION 없음(데이터 파일은 읽기 전용 볼륨으로 직접 읽음). 검증절 9건 — db-test·컨테이너 db·Homebrew 모두 **0 FAIL / 9**, 세 곳 **42·0·0**.
+  이 role 로 `stanza-create`·`check`·full·diff 가 실제로 성공 — 추가 권한 불필요.
+- 비밀번호: `svc_pgbackrest` 만 새로 설정(컨테이너 db). `--derive-pgpass … --derive-roles svc_pgbackrest svc_jobmon` 로 **두 줄만** 든 `secrets/pgpass_backup`(유닉스 소켓 → host `localhost`).
+- 암호화 키 `secrets/pgbackrest_cipher`(600, 64자, 화면 출력 없이 생성) → db·backup 모두 시작 시 `/run/pgbackrest/conf.d/cipher.conf`(tmpfs 600)로만.
+  pgBackRest 로그엔 `repo1-cipher-pass=<redacted>`. `docker inspect` 3개 컨테이너 모두 키 값 포함 0건.
+  ⚠️ **키를 잃으면 백업 전체를 복구할 수 없다 — 사용자가 비밀번호 관리자에 따로 보관해야 한다**(RUN_ORDER 「암호화 키 보관」).
+
+#### 3. 백업 일정·첫 백업·크기
+| 잡 | 주기 | 첫 실행(수동, run_job.sh → job_runs) |
+|---|---|---|
+| pgbackrest_full | 일 02:00 | exit 0, 2s — DB 91.6 MB → 저장소 **33.1 MB**(zst+암호화), 파일 1,397 |
+| pgbackrest_diff | 월~토 02:00 | exit 0, 1s — 변경 304.3 KB → **29 KB** |
+| pgbackrest_check | 매시 20분 | exit 0, 0s |
+| pitr_drill | 일 02:40 | 아래 4 |
+
+- `stanza-create` 39ms → `check`(WAL 000…06 보관) → full → diff. `pgbackrest info`: status ok, cipher aes-256-cbc, WAL 000…06 ~ 000…0B.
+- 저장소 46 MB(backup 40 MB + archive 6.7 MB). 보관 WAL 은 세그먼트당 0.7~50 KB(5분마다 거의 빈 세그먼트를 전환해도 zst 로 작아짐, 재기동 직후 첫 세그먼트만 6.7 MB).
+  **하루 WAL 추정**: 최대 288 세그먼트 × ~50 KB ≈ **15 MB/일** 안팎, 보존분 전체(full 2개 + 2주 WAL·diff) **< 1 GB** — 디스크 여유 대비 작다.
+  단 **디스크 여유가 30 GiB(사용률 94%)로 1-1(45 GiB, 90%)보다 15 GiB 줄었다** — Docker 이미지 11.8 GB(회수 가능 8.9 GB)·빌드 캐시 4.2 GB. 다른 프로젝트 것도 섞여 있어 정리하지 않고 보고만 함. 24시간 실측은 다음 확인 때.
+- 기존 pg_dump `backup` 잡(scheduler, svc_backup)은 지시대로 1-5 까지 그대로.
+
+#### 4. 복구 드릴 `scripts/pitr_drill.sh`
+- 안전장치: 실행자 postgres 확인, 복원 대상이 pgdata(실경로) 이거나 그 안이면 중단, `/drill` 이 **tmpfs 마운트가 아니면 중단**, 이미 있으면 중단 — 아무것도 바꾸기 전에.
+  임시 서버: `archive_mode=off` · `cluster_name=pitr_drill` · `listen_addresses=''` · 전용 소켓(700)+trust · `max_*` 는 복원본 `pg_controldata` 값으로. 끝나면 항상 정지·삭제.
+
+**(가) 실수로 지운 데이터 되살리기 (수동)**
+| 단계 | 결과 |
+|---|---|
+| 드릴 전용 테이블 `pitr_drill_marker` 생성 → A 삽입 | 운영 테이블 미사용 |
+| T 기록 | **2026-12-23 11:43:10.427218+09** |
+| 2초 뒤 B 삽입 → A 삭제 → `pg_switch_wal()` | 000…0C 보관 확인(archived 9, failed 0) |
+| `run_job.sh pitr_drill time T` | 복원 0.3s + 복구 1.5s(RTO 1.8s), 로그 `recovery stopping before commit of transaction 2056, time 11:43:12.50929` |
+| **복원본** | **`A` 만 있음(B 없음)** ✅ |
+| **원본** | **`B` 만 있음(A 없음)** ✅ |
+| 정리 | 드릴 테이블 DROP, `/drill` 0개, 저장소엔 타임라인 1 만(history 파일 0) — 드릴이 저장소에 쓰지 않음 |
+
+**(나) 최신 시점 (주간 자동과 같은 경로 `run_job.sh pitr_drill`)**
+- 1차 **실패(exit 1)** — 제 스크립트 버그: 최신 모드에 `--target-action` 을 붙여 pgBackRest 가 거부(`option 'target-action' not valid without option 'type'`). job_runs 에 실패로 기록됨. time 모드에만 붙이게 수정.
+- 2차 **성공**: 복원 0.4s + 복구 1.3s → **RTO 1.6s**. 마지막 복구 트랜잭션 11:43:29.85 → **RPO ≈ 22s**.
+  행 수 security_events 3,648 · responses 1,102 · audit_log 8,511 · event_threat_matches 11,010 · vulnerabilities 28 · assets 15 — **원본과 같음**(job_runs 만 487 vs 489:
+  마지막 보관 WAL 이후 기록). `fn_verify_audit_chain()` 0 · vector 0.00853986601633272 · HNSW 2개 valid · 마이그레이션 42(최신 042).
+- 같은 날 다시 돌렸을 때 RTO 1.6s, RPO ≈ 161s — 아직 보관 안 된 현재 세그먼트만큼. 평상시 RPO 상한은 `archive_timeout`(5분) + 비동기 push 지연.
+
+**(다) 실패를 실패로 알리는지**
+| 경우 | 결과 |
+|---|---|
+| 잘못된 키(`PGBACKREST_CONFIG_INCLUDE_PATH` 로 임의 키) | exit 1 — 복호화된 `backup.info` 가 깨진 바이트 → `no backup set found to restore`. **처음엔 job_runs 기록 실패**(아래 「다르게 한 것」 4) → 고친 뒤 exit 1 기록 ✅ |
+| 백업 이전 시점 `2000-01-01` | exit 1 `unable to find backup set with stop time less than …`, job_runs 기록 ✅ |
+| 미래 시점 `2099-01-01` | exit 1, 같은 문구, job_runs 기록 ✅ — 실패는 맞지만 문구가 상황(모든 백업이 그보다 앞섬)과 맞지 않는다. pgBackRest 가 이 시각을 어떻게 해석했는지는 확인하지 못함(관찰만 기록) |
+| 원본·저장소 | 전후 저장소 백업 파일 지문·WAL 파일 수(12) 동일, 원본 events/audit/타임라인 동일, `/drill` 0개 ✅ |
+
+#### 5. 감시
+- healthcheck(container): `JOB_PERIODS` 에 새 잡 4개(full 7일·diff 1일·check 1시간·drill 7일), 주간 잡(full·drill)은 첫 실행 전 기록이 없어도 실패 아님(`FIRST_RUN_PENDING_OK`).
+  crontab 일치 테스트는 scheduler·backup **두 crontab** 을 모두 읽는다.
+- **`wal_archive`**: `pg_stat_archiver` — 가장 최근 시도가 실패면 FAIL, 현재 WAL 이 2개 넘게 앞서고 마지막 보관 15분 초과면 FAIL(밀림), 쓰기가 없어 WAL 이 안 생긴 경우는 OK, archive_mode off·보관 기록 없음은 FAIL.
+- 가짜 입력 pytest 7건(정상·유휴·최근 실패·실패 후 회복·밀림·따라잡는 중·꺼짐·기록 없음). **실제 고장 감지**: db-test 를 `archive_command=/bin/false` 로 띄워(운영 컨테이너 아님)
+  `pg_switch_wal()` → `pg_stat_archiver failed=1` → `check_wal_archive → FAIL: 최근 보관 실패 000…01 (0분 전, 누적 실패 1)`. 테스트 컨테이너 정리.
+- 워커 이미지 재빌드(`security-db/worker:1-4`, scripts 갱신) 후 healthcheck: 처음엔 **jobs FAIL**(가장 최근 pitr_drill = (다)의 고의 실패) → **Discord FAIL 알림 1건 발송**,
+  정상 드릴 1회 뒤 **8개 점검 전부 OK**(jobs 16개 잡 · wal_archive 마지막 보관 2분 전) → **Discord 복구 알림 1건**. 두 알림 모두 시험으로 생긴 것.
+- pytest(`run_tests.sh`) **130 passed** (+7: wal_archive 6 · 주간 잡 1, V042 role 1 — crontab 테스트는 이름 변경).
+
+#### 지시서와 다르게 한 것 (이유)
+1. **pgBackRest 2.60.2 (릴리스 이틀 된 버전)** — 2.60.1(5주 전)도 저장소에 있었지만, 2.60.2 는 버그 수정만 담은 릴리스이고 그중 "백업의 타임라인을 대상으로 한 restore 수정", "살아 있는 백업의 history 매니페스트를 expire 가 지우는 문제 수정" 이 이번 단계(복원·보존)와 직접 관련돼 골랐다.
+2. **순서: V042·비밀번호를 db 재기동보다 먼저** — db 를 먼저 archive_mode=on 으로 재기동하면 stanza 가 없어 archive-push 가 계속 실패한다. 계정·키·pgpass 를 준비한 뒤 db 재기동 → backup 기동 → 바로 stanza-create.
+3. **스크립트·crontab 을 이미지에 넣지 않고 읽기 전용 마운트** — DB 이미지의 빌드 컨텍스트가 `deploy/postgres` 라 `scripts/` 를 넣으려면 컨텍스트를 바꿔야 한다. `run_job.sh`·`pitr_drill.sh`·`deploy/backup/` 을 `:ro` 로 마운트(crontab 만 바꿀 땐 재빌드 불필요).
+   이 과정에서 `scripts/run_job.sh` 에 **실행 비트가 없던 것**을 발견(1-3 은 워커 이미지 빌드 때 chmod 해서 가려짐) — 첫 실행 3건 exit 255(스크립트가 시작조차 못 해 job_runs 기록 없음) → `chmod +x`(git 모드 100755).
+4. **`run_job.sh` 가 job_runs 메시지를 UTF-8 로 정리** — 잘못된 키 시험의 출력에 깨진 바이트가 섞여 psql 변수 치환이 `invalid multibyte character` 로 거부되고 INSERT 가 문법 오류가 났다(잡은 exit 1 인데 기록이 없음). `iconv -c` 로 유효한 UTF-8 만 남기게 고쳐 재시험 → 기록됨.
+5. **db 의 `POSTGRES_PASSWORD` 환경변수 → `POSTGRES_PASSWORD_FILE` + secret `secrets/postgres_password`** — 지시서 "비밀번호를 docker inspect 환경변수에 남기지 않는다" 를 점검하다 1-1 부터 db 에 관리자 비밀번호가 환경변수로 있던 것을 발견. 같은 값으로 파일을 만들어(초기화 때만 쓰이는 값이라 DB 비밀번호 변화 없음) db 재생성, 로그인·archive·check 정상. db-test(일회용, tmpfs) 의 `PG_TEST_PASSWORD` 는 그대로 — 1-5 후보.
+6. **실제 장애 복구 절차는 문서화만** — 복원 경로는 드릴(tmpfs)로 검증했지만 "새 볼륨 → 검증 → compose 볼륨 전환" 을 끝까지 실행하진 않았다(운영 볼륨 전환이 필요). RUN_ORDER 에 미검증이라고 표시.
+7. **워커 이미지 태그 `1-3` → `1-4`** — healthcheck(wal_archive·새 잡)·run_job.sh 가 이미지에 복사돼 있어 재빌드가 필요했다.
+8. **시험 중 Discord 알림 2건 발생** — 헬스체크가 (다) 의 고의 실패를 실제 실패로 알린 것(정상 동작). 시험 실패를 job_runs 에서 지우진 않았다(기록은 있는 그대로).
+9. **`sql/schema_dump.sql` 재생성** — 스키마가 바뀐 라운드마다 해 왔다(V042 반영, Homebrew 5432 기준).
 
 ### 2026-12-23 KST — 운영기반(1-3): 워커/스케줄러 컨테이너(supercronic) 그림자 운영 + job_runs(V041) + Discord 알림
 

@@ -717,6 +717,70 @@ docker compose run --rm --no-deps --entrypoint sh -v "$HOME/.cache/huggingface/h
 - 웹훅 URL 은 비밀번호와 같다(아는 사람은 누구나 채널에 글을 쓸 수 있음). 커밋·로그 금지 — `alert_notifier.py` 는 URL 을 어떤 로그에도 남기지 않고,
   URL 형식이 아닌 값이면 보내지 않는다. 메시지는 embed 1개·2000자 이내, 실패 시 재시도 3회(429 는 retry_after) 후 포기 — 잡은 계속 돈다.
 
+## 백업과 시점 복구 (pgBackRest) — 1-4, 2026-12-23
+
+대상은 **컨테이너 db(5434)** 뿐(Homebrew 5432 는 기존 pg_dump `backup` 잡이 계속 — 1-5 전환 전까지).
+
+- **WAL 보관**: db 가 `archive_mode=on`, `archive_command=pgbackrest --stanza=security_db archive-push %p`, `archive_timeout=300`(compose `command` 의 `-c` — db-test 엔 없음).
+  비동기 push(`archive-async`) + `archive-push-queue-max=4GiB`.
+- **백업 컨테이너 `backup`**: db 와 같은 이미지(pgBackRest 2.60.2), postgres(비root), **네트워크 없음**(`network_mode: none`), pgdata **읽기 전용**,
+  DB 는 공유 유닉스 소켓(`pgsocket` 볼륨)으로만 `svc_pgbackrest`(V042: 백업 시작·종료·WAL 전환·설정 조회만, 테이블 권한 없음)로 접속.
+  저장소 `pgbackrest_repo` 볼륨, 암호화 `aes-256-cbc`, 압축 zst, 보존 full 2개. 드릴 공간 `/drill`(tmpfs 1 GiB). 일정은 supercronic(`deploy/backup/crontab`).
+- **잡**(모두 `job_runs` 기록, healthcheck `jobs` 가 감시): `pgbackrest_full` 일 02:00 · `pgbackrest_diff` 월~토 02:00 · `pgbackrest_check` 매시 20분 · `pitr_drill` 일 02:40.
+- **감시**: healthcheck(container) `wal_archive` — `pg_stat_archiver` 의 가장 최근 시도가 실패면 FAIL, 현재 WAL 이 2개 넘게 앞서고 마지막 보관이 15분 넘으면 FAIL. 쓰기가 없어 WAL 이 안 생기는 건 OK.
+
+### 상태 확인 / 수동 백업
+```
+docker compose exec -u postgres backup pgbackrest --stanza=security_db info          # 백업 목록·크기·WAL 범위
+docker compose exec -u postgres backup pgbackrest --stanza=security_db check         # WAL 1개 보관까지 확인
+docker compose exec -u postgres backup /deploy/scripts/run_job.sh pgbackrest_full    # 수동 full (job_runs 기록)
+docker compose exec -u postgres backup /deploy/scripts/run_job.sh pgbackrest_diff    # 수동 차등
+```
+처음 한 번: `docker compose exec -u postgres backup pgbackrest --stanza=security_db stanza-create` → `check` → full.
+
+### 드릴 (`scripts/pitr_drill.sh`, backup 컨테이너 안)
+```
+docker compose exec -u postgres backup /deploy/scripts/run_job.sh pitr_drill                       # 최신 시점: 행 수·해시체인·vector·HNSW·마이그레이션 + RTO/RPO
+docker compose exec -u postgres -e DRILL_QUERY="SELECT ..." backup \
+    /deploy/scripts/run_job.sh pitr_drill time '2026-12-23 11:43:10+09'                            # 그 시각으로 복원해 DRILL_QUERY 실행
+```
+- 복원은 `/drill`(tmpfs)에만. 대상이 pgdata 거나 그 안이면, `/drill` 이 tmpfs 가 아니면 아무것도 안 하고 exit 1.
+- 임시 서버는 `archive_mode=off`(같은 저장소에 WAL·타임라인을 올리지 않음), `cluster_name=pitr_drill`, TCP 없음(전용 소켓 + trust), 상한은 복원본 pg_control 이상.
+  끝나면 항상 정지·삭제. 실패는 exit 1 → `job_runs` 에 실패로 남는다(잘못된 키·없는 시점으로 확인).
+
+### 실제 장애 때 복구 (새 볼륨에 복원 → 검증 → 전환)
+> ⚠️ 이 절차의 **복원 단계**는 드릴(tmpfs)로 검증했지만, **볼륨 전환까지 한 번에 해 본 적은 없다**. 처음 할 때는 아래 순서를 그대로 따르고 각 단계 결과를 확인한다.
+> **복구 대상은 절대 기존 `pgdata` 볼륨이 아니다**(기존 볼륨은 원인 조사·되돌리기용으로 남긴다).
+```
+# 0) 쓰기를 멈춘다
+docker compose stop scheduler
+# 1) 새 볼륨에 복원 (최신 시점. 특정 시각이면 --type=time --target='…' --target-action=promote 추가)
+docker volume create security-db_pgdata_restore
+docker compose run --rm --no-deps --entrypoint sh -v security-db_pgdata_restore:/restore backup -c \
+  'chown postgres:postgres /restore && chmod 700 /restore && exec /bin/sh /deploy/backup/entrypoint.sh \
+   pgbackrest --stanza=security_db --pg1-path=/restore restore'
+# 2) 검증: 새 볼륨으로 임시 서버(WAL 보관 끔)를 띄워 행 수·fn_verify_audit_chain()·migrate.py status 확인
+docker compose run --rm --no-deps -v security-db_pgdata_restore:/var/lib/postgresql/data db \
+  postgres -c config_file=/etc/postgresql/postgresql.conf -c archive_mode=off      # 다른 셸에서 접속해 확인 후 종료
+# 3) 전환: db 정지 → compose.yaml 의 volumes.pgdata 에 `name: security-db_pgdata_restore` 지정 → db 기동
+docker compose stop db && docker compose up -d db
+# 4) 복구 후 첫 full 백업(새 타임라인 기준) → scheduler 재개
+docker compose exec -u postgres backup /deploy/scripts/run_job.sh pgbackrest_full && docker compose start scheduler
+```
+
+### 암호화 키 보관 (사용자가 할 일)
+- 키 파일: `secrets/pgbackrest_cipher`(600, gitignore). db·backup 컨테이너는 시작할 때 tmpfs 의 `/run/pgbackrest/conf.d/cipher.conf`(600)로만 받는다 —
+  이미지·볼륨·`docker inspect` 환경변수에 없다(1-4 확인). pgBackRest 로그에는 `<redacted>` 로 표시된다.
+- ⚠️ **이 키를 잃으면 저장소의 백업 전체를 복구할 수 없다.** 같은 맥이 고장 나면 키도 함께 잃으므로 **비밀번호 관리자에 따로 보관**한다.
+  (`cat secrets/pgbackrest_cipher` 를 화면에 띄우지 말고, 관리자 앱의 "파일 첨부" 또는 클립보드 복사 `pbcopy < secrets/pgbackrest_cipher` 후 붙여넣기.)
+
+### 한계
+- **저장소가 DB 와 같은 디스크(이 맥의 Docker 볼륨)에 있다.** 맥이나 디스크가 고장 나면 DB 와 백업을 함께 잃는다 — 원격 저장소(repo2: S3 호환 등)를 추가해야 해결된다(장비를 옮길 때).
+- `archive-push-queue-max=4GiB`: 저장소가 막혀 pg_wal 이 4 GiB 를 넘으면 pgBackRest 가 WAL 을 **버리고** PostgreSQL 에는 성공으로 알린다 → 디스크는 지키지만 그 구간은 PITR 공백.
+  보관 실패는 healthcheck `wal_archive` 가 큐가 차기 훨씬 전에 FAIL(30분 주기)로 알리고, 공백은 주간 `pitr_drill`(최신 시점 복원)이 실패로 드러낸다.
+- RPO 는 최대 `archive_timeout`(5분) + 비동기 push 지연. 맥 잠자기 동안은 Docker VM 이 멈춰 보관·백업도 멈춘다(1-3 관찰).
+- 백업 컨테이너는 db 의 소켓 디렉터리를 `pgsocket` 볼륨으로 공유한다 — db 컨테이너를 다시 만들어도 backup 재시작 없이 새 소켓을 본다(1-4 에서 db 재생성 직후 `check` 성공 확인).
+
 ## 운영 검증 (2026-09-07 수행)
 
 - **복구 드릴**: `db_backups/` 최신 덤프를 `security_db_restore_test` 로 `pg_restore` →

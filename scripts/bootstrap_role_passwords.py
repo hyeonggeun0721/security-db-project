@@ -42,6 +42,9 @@ bootstrap_role_passwords.py — 운영 role 6종의 비밀번호를 암호학적
   # 비밀번호는 그대로 두고 접속 주소만 다른 pgpass 를 만든다 (DB 접속·변경 없음) — 1-3 스케줄러 컨테이너용
   python3 scripts/bootstrap_role_passwords.py --derive-pgpass localhost:5434 db:5432 \
       --pgpass-file secrets/pgpass --derive-out secrets/pgpass_container
+  # 일부 role 만 (1-4 backup 컨테이너: 유닉스 소켓은 pgpass 의 host 가 localhost)
+  python3 scripts/bootstrap_role_passwords.py --derive-pgpass localhost:5434 localhost:5432 \
+      --derive-roles svc_pgbackrest svc_jobmon --pgpass-file secrets/pgpass --derive-out secrets/pgpass_backup
 
   기본은 파일로 저장하지 않는다. 출력된 비밀번호를 즉시 비밀번호 관리자(1Password 등)에
   넣어야 하며, 스크립트를 다시 돌리기 전에는 재조회할 수 없다.
@@ -78,6 +81,7 @@ SERVICE_ROLES = [
     "svc_kisa_import",
     "svc_jobmon",        # V041 잡 실행 기록(job_runs)
     "svc_backup",        # V041 pg_dump 전용(1-4 pgBackRest 전까지)
+    "svc_pgbackrest",    # V042 pgBackRest 전용(backup 컨테이너, 유닉스 소켓)
 ]
 
 DB_NAME = os.environ.get("PGDATABASE", "security_db")
@@ -100,8 +104,8 @@ def _write_secret_file(path: str, text: str):
     os.replace(tmp, path)
 
 
-def derive_pgpass(src_path, src_hostport, dst_hostport, out_path):
-    """src 의 host:port 줄을 dst host:port 로 바꿔 out 에 쓴다(비밀번호·role·db 그대로). 반환: 줄 수."""
+def derive_pgpass(src_path, src_hostport, dst_hostport, out_path, roles=None):
+    """src 의 host:port 줄을 dst host:port 로 바꿔 out 에 쓴다(비밀번호·role·db 그대로). roles 가 있으면 그 role 줄만. 반환: 줄 수."""
     sh, sp = src_hostport.rsplit(":", 1)
     dh, dp = dst_hostport.rsplit(":", 1)
     out = ["# libpq pgpass — " + dst_hostport + " 용 (bootstrap_role_passwords.py --derive-pgpass, 커밋 금지)\n"]
@@ -110,6 +114,8 @@ def derive_pgpass(src_path, src_hostport, dst_hostport, out_path):
             continue
         parts = line.split(":", 2)
         if len(parts) == 3 and parts[0] == sh and parts[1] == sp:
+            if roles and parts[2].split(":", 2)[1] not in roles:
+                continue
             rest = parts[2] if parts[2].endswith("\n") else parts[2] + "\n"
             out.append(f"{dh}:{dp}:{rest}")
     _write_secret_file(out_path, "".join(out))
@@ -165,6 +171,8 @@ def main():
     ap.add_argument("--derive-pgpass", nargs=2, metavar=("SRC_HOST:PORT", "DST_HOST:PORT"),
                     help="DB 접속 없이 --pgpass-file 의 SRC 줄을 DST 주소로 복사해 --derive-out 에 쓴다(비밀번호 유지)")
     ap.add_argument("--derive-out", metavar="PATH", default=None)
+    ap.add_argument("--derive-roles", nargs="+", default=None, metavar="ROLE",
+                    help="--derive-pgpass 에서 이 role 줄만 옮긴다(기본: 전부)")
     ap.add_argument("--database", default=DB_NAME)
     ap.add_argument("--dry-run", action="store_true",
                     help="대상 role 만 출력하고 비밀번호 생성/변경을 하지 않음")
@@ -179,7 +187,9 @@ def main():
             sys.exit("거부: --derive-pgpass 는 --pgpass-file(원본)과 --derive-out(대상)이 필요하다")
         if not _git_ignored(a.derive_out):
             sys.exit(f"거부: '{a.derive_out}' 가 .gitignore 로 걸려 있지 않습니다.")
-        n = derive_pgpass(a.pgpass_file, a.derive_pgpass[0], a.derive_pgpass[1], a.derive_out)
+        n = derive_pgpass(a.pgpass_file, a.derive_pgpass[0], a.derive_pgpass[1], a.derive_out, a.derive_roles)
+        if a.derive_roles and n != len(set(a.derive_roles)):
+            sys.exit(f"거부: 요청한 role {len(set(a.derive_roles))}개 중 {n}개만 원본에 있다 — {a.derive_out} 확인")
         print(f"(파생 pgpass: {a.derive_out} — {a.derive_pgpass[0]} → {a.derive_pgpass[1]} {n}줄, chmod 600, DB 변경 없음)")
         return
 

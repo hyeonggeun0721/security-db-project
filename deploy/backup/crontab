@@ -1,0 +1,10 @@
+# security_db 백업 컨테이너 일정 (supercronic, TZ=Asia/Seoul) — 1-4
+# 각 줄은 run_job.sh <잡> (role svc_pgbackrest, 결과는 job_runs). pgBackRest 는 백업 뒤 보존정책(full 2개)으로 자동 expire.
+# 잡 하나만 멈추려면 그 줄을 '#' 으로 막고 `docker compose restart backup` (이 파일은 읽기 전용 마운트라 재빌드 불필요).
+#
+# min hour dom mon dow  command
+0     2    *   *   0    /deploy/scripts/run_job.sh pgbackrest_full
+0     2    *   *   1-6  /deploy/scripts/run_job.sh pgbackrest_diff
+20    *    *   *   *    /deploy/scripts/run_job.sh pgbackrest_check
+# 최신 시점 복원 드릴(주간) — 임시 공간(/drill tmpfs)에만, archive_mode=off 로 띄워 확인 후 정리
+40    2    *   *   0    /deploy/scripts/run_job.sh pitr_drill

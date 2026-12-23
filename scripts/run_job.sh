@@ -10,7 +10,8 @@
 #   - 출력은 줄마다 [job] 접두사를 붙여 stdout 으로(docker logs).
 #
 # 사용 (컨테이너 안):  /app/scripts/run_job.sh alertpoll
-#        (호스트에서):  docker compose exec scheduler /app/scripts/run_job.sh epss
+#        (호스트에서):  docker compose exec -u app scheduler /app/scripts/run_job.sh epss
+#        (backup):       docker compose exec -u postgres backup /deploy/scripts/run_job.sh pgbackrest_check
 # 잡 표·주기: deploy/worker/crontab, sql/RUN_ORDER.md 「스케줄러 컨테이너(그림자 운영)」
 # =====================================================================
 set -uo pipefail
@@ -35,6 +36,12 @@ case "$JOB" in
     # 보존 1년 = fn_archive_audit_log 의 기본값(V014 코드·주석, PERFORMANCE_NOTES.md)
     archive_audit)  ROLE=svc_maintenance;  LIMIT=900;  CMD=(psql -X -q -v ON_ERROR_STOP=1 -Atc "SELECT 'archived=' || fn_archive_audit_log(interval '1 year')") ;;
     purge_job_runs) ROLE=svc_maintenance;  LIMIT=300;  CMD=(psql -X -q -v ON_ERROR_STOP=1 -Atc "SELECT 'purged=' || fn_purge_job_runs()") ;;
+    # --- backup 컨테이너(1-4, deploy/backup/crontab): pgBackRest 는 설정 파일의 pg1-user(svc_pgbackrest)로 접속 ---
+    pgbackrest_full)  ROLE=svc_pgbackrest; LIMIT=7200; CMD=(pgbackrest --stanza=security_db --type=full backup) ;;
+    pgbackrest_diff)  ROLE=svc_pgbackrest; LIMIT=3600; CMD=(pgbackrest --stanza=security_db --type=diff backup) ;;
+    pgbackrest_check) ROLE=svc_pgbackrest; LIMIT=600;  CMD=(pgbackrest --stanza=security_db check) ;;
+    # 인자 없으면 최신 시점 드릴. 수동 PITR: run_job.sh pitr_drill time '<시각>'
+    pitr_drill)       ROLE=svc_pgbackrest; LIMIT=3600; CMD=(/bin/bash "$S/pitr_drill.sh" "${@:2}") ;;
     *)
         echo "run_job.sh: 알 수 없는 잡 '$JOB' — deploy/worker/crontab 의 잡 이름만 허용" >&2
         exit 64 ;;
@@ -64,7 +71,9 @@ END="$(date -Iseconds)"
 echo "[$JOB] 종료 exit=$RC"
 
 # --- 기록 (svc_jobmon) — 실패해도 잡 결과는 바꾸지 않는다 ---------------------
-MSG="$(tail -n 20 "$OUT" | tail -c 1500)"
+# 출력에 깨진 바이트(예: 잘못된 키로 복호화된 파일 내용)가 섞이면 psql 변수 치환이 "invalid multibyte character" 로
+# 거부돼 기록이 통째로 실패한다(1-4 에서 발생) — 유효한 UTF-8 만 남긴다
+MSG="$(tail -n 20 "$OUT" | tail -c 1500 | { iconv -c -f UTF-8 -t UTF-8 2>/dev/null || LC_ALL=C tr -cd '\11\12\15\40-\176'; })"
 if ! PGUSER=svc_jobmon psql -X -q -v ON_ERROR_STOP=1 \
         -v job="$JOB" -v st="$START" -v ft="$END" -v rc="$RC" -v host="$(hostname)" -v msg="$MSG" <<'SQL' >/dev/null 2>"$OUT.rec"
 INSERT INTO job_runs (job, started_at, finished_at, exit_code, host, message)

@@ -3,7 +3,9 @@
 # 1-1: 서비스 `db` — 기존 Homebrew DB(5432)와 **병행**으로 뜨는 컨테이너 DB. 처음부터 scram-sha-256 + TLS.
 # 1-2: `db` 이미지를 자체 빌드(postgres 15.20 + pgvector 0.8.0)로 교체, 테스트 전용 `db-test`(profile test) 추가.
 # 1-3: 워커/스케줄러 `scheduler`(supercronic) — **그림자 운영**: 모든 잡이 컨테이너 db 를 대상으로 돈다.
-#      Homebrew DB + launchd 7종은 그대로(실제 전환은 1-5). 이후 단계에서 백업(pgBackRest)·대시보드를 추가한다.
+#      Homebrew DB + launchd 7종은 그대로(실제 전환은 1-5).
+# 1-4: `db` 에 WAL 보관(pgBackRest archive-push), 백업 전용 `backup`(pgBackRest + PITR 드릴, 네트워크 없음).
+#      이후 단계에서 대시보드를 추가한다.
 #
 # 준비:  bash scripts/gen_dev_certs.sh      # deploy/certs/ (개발용 자체 서명, 커밋 금지)
 #        cp .env.example .env 후 POSTGRES_PASSWORD 등 채우기   # .env 커밋 금지
@@ -16,11 +18,11 @@ name: security-db
 
 # db / db-test 공통: 같은 자체 이미지·설정·인증서·시작 방식
 x-db-base: &db-base
-  # 자체 이미지: 공식 postgres:15.20(digest 고정) + pgvector 0.8.0 소스 빌드 (deploy/postgres/Dockerfile).
+  # 자체 이미지: 공식 postgres:15.20(digest 고정) + pgvector 0.8.0 소스 빌드 + pgBackRest 2.60.2 (deploy/postgres/Dockerfile).
   # (1-1 의 pgvector/pgvector:0.8.0-pg15 는 PG 15.14 로 멈춰 있어 1-2 에서 교체. 운영 DB extversion 0.8.0 유지)
   build:
     context: ./deploy/postgres
-  image: security-db/postgres:15.20-pgvector0.8.0
+  image: security-db/postgres:15.20-pgvector0.8.0-pgbackrest2.60.2
   # 인증서는 root 단계에서 postgres 소유·600 으로 복사한 뒤 공식 entrypoint 로 넘긴다.
   # (맥 바인드 마운트는 소유권을 uid 999 로 보여주지 않고, PostgreSQL 은 키 파일 소유자·권한을 검사한다)
   entrypoint:
@@ -32,6 +34,12 @@ x-db-base: &db-base
       install -o postgres -g postgres -m 600 /certs-src/server.key /var/lib/postgresql/certs/server.key
       install -o postgres -g postgres -m 644 /certs-src/server.crt /var/lib/postgresql/certs/server.crt
       install -o postgres -g postgres -m 644 /certs-src/ca.crt     /var/lib/postgresql/certs/ca.crt
+      # pgBackRest 저장소 암호화 키(1-4): secret 이 있을 때만 tmpfs 에 postgres 소유 600 설정 파일로 (환경변수·이미지에 안 남김)
+      if [ -s /run/secrets/pgbackrest_cipher ]; then
+        install -d -o postgres -g postgres -m 700 /run/pgbackrest/conf.d
+        ( umask 077; printf '[global]\nrepo1-cipher-pass=%s\n' "$$(cat /run/secrets/pgbackrest_cipher)" > /run/pgbackrest/conf.d/cipher.conf )
+        chown postgres:postgres /run/pgbackrest/conf.d/cipher.conf
+      fi
       exec docker-entrypoint.sh "$$@"
     - sh
   shm_size: 256mb
@@ -49,18 +57,41 @@ services:
     restart: unless-stopped
     environment:
       POSTGRES_USER: postgres
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?.env 에 POSTGRES_PASSWORD 를 넣어야 한다}
+      # 관리자 비밀번호는 환경변수가 아니라 secret 파일로(1-4) — docker inspect 에 남지 않게. initdb 때만 쓰인다
+      POSTGRES_PASSWORD_FILE: /run/secrets/postgres_password
       POSTGRES_INITDB_ARGS: --auth=scram-sha-256
       TZ: Asia/Seoul
-    command: ["postgres", "-c", "config_file=/etc/postgresql/postgresql.conf"]
+      PGBACKREST_CONFIG: /etc/pgbackrest/pgbackrest.conf
+      PGBACKREST_CONFIG_INCLUDE_PATH: /run/pgbackrest/conf.d
+    # WAL 보관은 db 에만 — postgresql.conf 는 db-test 와 공유하므로 -c 로 넣는다(1-4)
+    command:
+      - postgres
+      - -c
+      - config_file=/etc/postgresql/postgresql.conf
+      - -c
+      - archive_mode=on
+      - -c
+      - archive_command=pgbackrest --stanza=security_db archive-push %p
+      - -c
+      - archive_timeout=300
     ports:
       # 로컬에서만. 이 맥은 5433 을 다른 프로젝트(aegis-postgres)가 쓰고 있어 .env 에서 5434 로 둔다.
       - "127.0.0.1:${PG_CONTAINER_PORT:-5433}:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
+      - pgsocket:/var/run/postgresql            # 유닉스 소켓을 backup 컨테이너와 공유(1-4)
+      - pgbackrest_repo:/var/lib/pgbackrest     # archive-push 가 WAL 을 저장소에 쓴다
       - ./deploy/postgres/postgresql.conf:/etc/postgresql/postgresql.conf:ro
       - ./deploy/postgres/pg_hba.conf:/etc/postgresql/pg_hba.conf:ro
+      - ./deploy/postgres/pgbackrest.conf:/etc/pgbackrest/pgbackrest.conf:ro
       - ./deploy/certs:/certs-src:ro
+    secrets:
+      - source: postgres_password
+        target: postgres_password
+      - source: pgbackrest_cipher
+        target: pgbackrest_cipher
+    tmpfs:
+      - /run/pgbackrest:mode=0755
 
   # 테스트 전용 일회용 클러스터. pytest(tests/conftest.py)는 cluster_name 이 security_db_test 인
   # 클러스터에서만 돈다 — role 은 클러스터 전체 객체라 운영 클러스터에서 돌리면 role 비밀번호가 바뀐다(1-1 발견).
@@ -83,12 +114,58 @@ services:
       - ./deploy/postgres/pg_hba.conf:/etc/postgresql/pg_hba.conf:ro
       - ./deploy/certs:/certs-src:ro
 
+  # 백업 전용 (1-4) — pgBackRest 백업·check·PITR 드릴. db 와 같은 이미지, postgres(비root)로 실행.
+  # 네트워크 없음(network_mode: none): DB 는 공유 유닉스 소켓으로만, pgdata 는 읽기 전용.
+  # 스케줄러에 DB 원본 파일을 열어 주지 않으려고 분리했다(원본 파일이 보이면 권한·RLS 를 거치지 않고 데이터와 비밀번호 해시를 읽을 수 있음).
+  backup:
+    image: security-db/postgres:15.20-pgvector0.8.0-pgbackrest2.60.2
+    container_name: security-db-backup
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    network_mode: none
+    entrypoint: ["/bin/sh", "/deploy/backup/entrypoint.sh"]
+    command: ["supercronic", "-passthrough-logs", "/deploy/backup/crontab"]
+    environment:
+      TZ: Asia/Seoul
+      PGHOST: /var/run/postgresql
+      PGPORT: "5432"
+      PGDATABASE: security_db
+      PGPASSFILE: /run/app/pgpass
+      PGBACKREST_CONFIG: /etc/pgbackrest/pgbackrest.conf
+      PGBACKREST_CONFIG_INCLUDE_PATH: /run/pgbackrest/conf.d
+      APP_DIR: /deploy                 # run_job.sh 가 /deploy/scripts 에서 pitr_drill.sh 를 찾는다
+      DRILL_DIR: /drill
+    secrets:
+      - source: pgbackrest_cipher
+        target: pgbackrest_cipher
+      - source: pgpass_backup
+        target: pgpass
+    tmpfs:
+      - /run/pgbackrest:mode=0755
+      - /run/app:mode=0700
+      - /drill:size=1g,mode=0700        # PITR 드릴 복원 공간(pgdata 172 MB 기준 여유). pgdata 볼륨과 별개
+    volumes:
+      - pgdata:/var/lib/postgresql/data:ro
+      - pgsocket:/var/run/postgresql
+      - pgbackrest_repo:/var/lib/pgbackrest
+      - ./deploy/postgres/pgbackrest.conf:/etc/pgbackrest/pgbackrest.conf:ro
+      - ./deploy/backup:/deploy/backup:ro
+      - ./scripts/run_job.sh:/deploy/scripts/run_job.sh:ro
+      - ./scripts/pitr_drill.sh:/deploy/scripts/pitr_drill.sh:ro
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+
   # 워커/스케줄러 — 잡마다 서비스 role(V039·V041)로만 접속, superuser 비밀번호 없음
   scheduler:
     build:
       context: .
       dockerfile: deploy/worker/Dockerfile
-    image: security-db/worker:1-3
+    image: security-db/worker:1-4
     container_name: security-db-scheduler
     restart: unless-stopped
     depends_on:
@@ -136,9 +213,20 @@ secrets:
   # DISCORD_WEBHOOK_SECRET_FILE=./secrets/discord_webhook_url 을 넣는다. 없으면 빈 자리표시 파일 → 채널 건너뜀
   discord_webhook_url:
     file: ${DISCORD_WEBHOOK_SECRET_FILE:-./deploy/worker/no_discord_webhook}
+  # 컨테이너 db 관리자(postgres) 비밀번호 — .env 의 POSTGRES_PASSWORD 와 같은 값(호스트 도구용 .env 와 병행)
+  postgres_password:
+    file: ./secrets/postgres_password
+  # pgBackRest 저장소 암호화 키(1-4). 잃으면 백업 전체 복구 불가 — 비밀번호 관리자에 따로 보관
+  pgbackrest_cipher:
+    file: ./secrets/pgbackrest_cipher
+  # backup 컨테이너용: svc_pgbackrest·svc_jobmon 두 줄만(유닉스 소켓 → host 는 localhost)
+  pgpass_backup:
+    file: ./secrets/pgpass_backup
 
 volumes:
   pgdata:
+  pgsocket:
+  pgbackrest_repo:
   hfcache:
   backups:
   workerstate:
