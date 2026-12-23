@@ -2,7 +2,7 @@
 -- PostgreSQL database dump
 --
 
-\restrict R0WWA8XFlYHaEVgipM0NsCjXKHY8bS8PjDTlfOs4ECq6OaXXVVPDKHgaQFWEymX
+\restrict NJwWhzFsqncxtAZXgYmiNju5Sm11m8eX6jhOLoMmHSR9hmkqzUKqNI0TYEqDBEV
 
 -- Dumped from database version 15.20 (Homebrew)
 -- Dumped by pg_dump version 15.20 (Homebrew)
@@ -3526,10 +3526,8 @@ GRANT SELECT ON TABLE public.event_types TO svc_event_ingest;
 -- Name: TABLE job_runs; Type: ACL; Schema: public; Owner: -
 --
 
-GRANT SELECT ON TABLE public.job_runs TO security_analyst;
-GRANT ALL ON TABLE public.job_runs TO security_admin;
-GRANT SELECT ON TABLE public.job_runs TO security_manager;
 GRANT SELECT ON TABLE public.job_runs TO svc_jobmon;
+GRANT SELECT ON TABLE public.job_runs TO security_admin;
 
 
 --
@@ -3583,7 +3581,6 @@ GRANT SELECT(message) ON TABLE public.job_runs TO svc_healthcheck;
 -- Name: SEQUENCE job_runs_run_id_seq; Type: ACL; Schema: public; Owner: -
 --
 
-GRANT ALL ON SEQUENCE public.job_runs_run_id_seq TO security_admin;
 GRANT USAGE ON SEQUENCE public.job_runs_run_id_seq TO svc_jobmon;
 
 
@@ -4308,24 +4305,8 @@ GRANT SELECT ON TABLE public.vw_priority_vulnerabilities TO svc_dashboard;
 
 
 --
--- Name: DEFAULT PRIVILEGES FOR SEQUENCES; Type: DEFAULT ACL; Schema: public; Owner: -
---
-
-ALTER DEFAULT PRIVILEGES FOR ROLE summer IN SCHEMA public GRANT ALL ON SEQUENCES  TO security_admin;
-
-
---
--- Name: DEFAULT PRIVILEGES FOR TABLES; Type: DEFAULT ACL; Schema: public; Owner: -
---
-
-ALTER DEFAULT PRIVILEGES FOR ROLE summer IN SCHEMA public GRANT SELECT ON TABLES  TO security_analyst;
-ALTER DEFAULT PRIVILEGES FOR ROLE summer IN SCHEMA public GRANT ALL ON TABLES  TO security_admin;
-ALTER DEFAULT PRIVILEGES FOR ROLE summer IN SCHEMA public GRANT SELECT ON TABLES  TO security_manager;
-
-
---
 -- PostgreSQL database dump complete
 --
 
-\unrestrict R0WWA8XFlYHaEVgipM0NsCjXKHY8bS8PjDTlfOs4ECq6OaXXVVPDKHgaQFWEymX
+\unrestrict NJwWhzFsqncxtAZXgYmiNju5Sm11m8eX6jhOLoMmHSR9hmkqzUKqNI0TYEqDBEV
 

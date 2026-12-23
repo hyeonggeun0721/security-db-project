@@ -132,6 +132,18 @@ awk '/^-- @migrate:verify/{f=1} f' sql/V014__audit_log_hardening.sql | psql -X -
 - 운영에서 배포 직후 문제가 발견되면: 즉시 대응은 **마지막 정상 백업으로 복구**
   (`db_backups/`, `backup_scheduled.sh`), 항구적 수정은 **새 `V###`** 로.
 
+## 마이그레이션 작성 방법 — 새 테이블 권한 규칙 (V044 부터)
+
+- **새 테이블·시퀀스에는 자동으로 붙는 사람용 권한이 없다.** V004 의 `ALTER DEFAULT PRIVILEGES`(security_admin ALL, security_manager·security_analyst SELECT)는
+  V044 에서 없앴다. 기본 권한은 그 문장을 실행한 role 에 묶여, 적용한 role(Homebrew `summer` / 컨테이너 `postgres`)에 따라 같은 마이그레이션이 다른 권한을 만들었기 때문이다(1-5A 예행연습에서 `job_runs` 로 발견).
+- 그래서 새 객체를 만드는 마이그레이션은 **필요한 role 에만 직접 GRANT** 한다:
+  - 서비스 role: 쓰는 컬럼·작업만(V039·V041·V043 방식). 시퀀스를 쓰면 `USAGE` 도.
+  - 사람용 role(security_admin·security_manager·security_analyst·dept_*): 그 테이블을 볼 이유가 있을 때만, 정한 수준으로. 정하지 않았으면 주지 않는다.
+  - RLS 테이블이면 BYPASSRLS 대신 role 별 정책.
+- 검증절에 허용·거부를 SET ROLE + ROLLBACK 으로 넣고, `tests/test_service_roles.py` 에 같은 내용을 넣는다.
+- 함수는 PUBLIC 이 기본으로 EXECUTE 를 받는다(V022 의 스키마 단위 REVOKE 는 PG15 에서 기본 권한 항목을 남기지 않음) → 새 함수마다 `REVOKE EXECUTE … FROM PUBLIC` 후 필요한 role 에 GRANT.
+- 예외 없이 적용 role 과 무관한 결과가 나와야 한다. 확인: 두 클러스터에서 `scripts/cutover_fingerprint.sql` 의 `relacl.*`·`acl.default` 가 같은지.
+
 ## 순서·의존성 표
 
 | V### | 파일 | 구분 | 선행 의존 |
@@ -841,7 +853,8 @@ python scripts/docker_watch.py --dry-run          # (plist 의 PGHOST/PGPORT 등
 - `scripts/cutover_fingerprint.sql`: 전 테이블 행 수·시퀀스, 1-1 의 구조 항목(뷰·매트뷰·함수·트리거·인덱스·정책·RLS·FK·CHECK), HNSW, 확장 버전, 해시체인, 최대 id,
   마이그레이션 개수·체크섬, 벡터 연산·상위 3, DB 권한(`datacl`), DB 단위 설정(`pg_db_role_setting`), 시스템 함수 권한(`svc_pgbackrest`),
   테이블·컬럼·함수 권한, 스키마 권한, RLS 정책 본문, 소유자. 정렬은 `COLLATE "C"`(macOS 와 glibc 의 정렬이 달라 해시가 달라지는 것 방지).
-- 1-5A 결과와 발견한 문제는 PROJECT_LOG 1-5A 항목.
+- 1-5A 결과와 발견한 문제(`job_runs` 권한)는 PROJECT_LOG 1-5A, V044 로 해결한 뒤의 재확인(108항목, 문제 0)은 PROJECT_LOG 1-5B 준비 항목.
+- 1-5B 준비부터 지문에 테이블·뷰·시퀀스별 권한 전체(`relacl.*`, 소유자는 OWNER 로)와 `acl.default`(pg_default_acl)도 들어간다.
 
 ## 운영 검증 (2026-09-07 수행)
 

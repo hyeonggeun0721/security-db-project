@@ -18,7 +18,7 @@ _최종 갱신: 2026-12-22 22:58 KST (0단계 완료 — 0-1 장애 복구 · 0-
 - **1-2 반영 수치(나머지 「현재 상태」 는 1단계 끝에 전체 갱신)**: 스키마 **적용 40 · 미적용 0 · drift 0**(최신 V040) — 컨테이너 `db`·Homebrew 동일. pytest **105개**(`run_tests.sh`), CI 는 자체 이미지를 빌드해 `db-test` 에서 재현+pytest.
 - **🔁 그림자 운영 중 (1-3, 2026-12-23~)**: `scheduler` 컨테이너(supercronic)가 잡 12개를 **컨테이너 db(5434)** 를 대상으로 돌리고, launchd 7종은 그대로 **Homebrew 5432(운영)** 를 대상으로 돈다. 잡 표·사용법: `sql/RUN_ORDER.md` 「스케줄러 컨테이너 (그림자 운영)」. 실제 전환은 1-5. 스키마는 두 곳 모두 **적용 41**(V041 job_runs). 컨테이너 알림은 **Discord 웹훅으로 동작**(2026-12-23 테스트 1회 성공, `[SIM]` CRITICAL 제외).
 - **백업 (1-4, 2026-12-23~)**: 컨테이너 db 는 **pgBackRest 2.60.2** — WAL 연속 보관(archive_timeout 5분) + full 주 1회·diff 매일·check 매시·**PITR 드릴 주 1회**, 저장소는 이 맥의 로컬 볼륨(aes-256-cbc·zst, full 2개 보존), 전용 `backup` 컨테이너(네트워크 없음, pgdata 읽기 전용, `svc_pgbackrest`). ⚠️ 암호화 키 `secrets/pgbackrest_cipher` 는 **비밀번호 관리자에 따로 보관해야 함**(잃으면 백업 전체 복구 불가). Homebrew 5432 는 기존 pg_dump(launchd backup) 그대로. 절차: `sql/RUN_ORDER.md` 「백업과 시점 복구」.
-- **1-5A 준비 완료, 전환(1-5B) 전 (2026-12-23 16:25)**: SOC 대시보드 컨테이너 `dashboard`(`127.0.0.1:8501`, 읽기 전용 **`svc_dashboard` V043**, 로그인 해시 secret — ⚠️ **비밀번호 미설정이라 지금은 열리지 않음, 사용자 조치 필요**), Docker 바깥 감시 launchd **`com.security-db.dockerwatch`**(5분, 알림만 — launchd 잡은 이제 8종), scheduler 의 pg_dump 사본을 맥 폴더 `db_backups/container/`(700·600)로. 스키마 세 곳 모두 **적용 43**(V043). pytest **185개**. 운영은 여전히 Homebrew 5432. B-0 미충족 내역·예행연습 결과: 히스토리 1-5A.
+- **1-5A 준비 완료, 전환(1-5B) 전 (2026-12-23 16:25)**: SOC 대시보드 컨테이너 `dashboard`(`127.0.0.1:8501`, 읽기 전용 **`svc_dashboard` V043**, 로그인 해시 secret — ⚠️ **비밀번호 미설정이라 지금은 열리지 않음, 사용자 조치 필요**), Docker 바깥 감시 launchd **`com.security-db.dockerwatch`**(5분, 알림만 — launchd 잡은 이제 8종), scheduler 의 pg_dump 사본을 맥 폴더 `db_backups/container/`(700·600)로. 스키마 세 곳 모두 **적용 44**(1-5B 준비 V044: 새 테이블 자동 권한 제거 + job_runs 권한 정리, 17:04). pytest **189개**. 재예행연습 문제 0건. 운영은 여전히 Homebrew 5432. B-0 미충족 내역·예행연습 결과: 히스토리 1-5A.
 - 파이썬: 프로젝트 전용 **`.venv`** (Homebrew `python@3.11` **3.11.18**, arm64). 버전 고정 **`requirements.lock`**(78 패키지, `pip install -r requirements-dev.txt -c requirements.lock`). Anaconda 기본 환경은 더 이상 쓰지 않음(2026-12-22 「환경」).
 - DB: **PostgreSQL 15.20** (Homebrew `postgresql@15`, `brew services`) + **pgvector 0.8.0** 소스 빌드(`lib/postgresql/vector.so`). 업그레이드 후 재빌드는 `scripts/rebuild_pgvector.sh`, 절차는 `RUN_ORDER.md` 「PostgreSQL 업그레이드 절차」.
 - **`brew list --pinned`: `postgresql@15`, `python@3.11`**.
@@ -97,6 +97,45 @@ exit 는 2026-12-22 22:58 `launchctl list | grep security-db` 의 가운데 값(
 ---
 
 ## 히스토리
+
+### 2026-12-23 KST — 운영기반(1-5B 준비): 새 테이블 자동 권한 제거(V044) + 예행연습 재확인
+
+지시서 `1-5_최종전환.md` 「B 준비」만 했다(사용자 결정 2026-12-23: 새 테이블에 사람용 role 권한을 자동으로 주지 않고 마이그레이션마다 명시 GRANT). **B-0 이후는 시작하지 않았다.**
+
+#### V044 `V044__explicit_grants.sql`
+- `pg_default_acl` 을 읽어(주인 role·스키마 하드코딩 없음) 사람용 role 3개의 테이블(r)·시퀀스(S) 기본 권한을 `ALTER DEFAULT PRIVILEGES FOR ROLE <주인> IN SCHEMA <스키마> REVOKE ALL` 로 제거. 함수(f) 기본 권한은 건드리지 않음.
+- `job_runs`: security_admin **SELECT 만**, security_manager·security_analyst **없음**. 시퀀스의 사람용 권한 제거. V041 서비스 role 권한(svc_jobmon·svc_healthcheck) 유지.
+- 검증절 15건: job_runs 허용·거부(security_admin 조회 ALLOW / INSERT·DELETE·TRUNCATE·nextval DENY, 나머지 둘 조회 DENY), V041 유지 2건, 기존 테이블 권한 유지 3건, **새 테이블 `v044_probe` 를 하위 트랜잭션에서 만들어 세 role 모두 권한 NONE**.
+- pytest 4개 추가(기본 권한 0, job_runs 세 role, 새 테이블 자동 권한 없음, 기존 권한 유지) → `run_tests.sh` **189 passed**.
+
+| 적용 | 적용 전 기본 권한 | 검증 | 결과 |
+|---|---|---|---|
+| db-test(새 DB, V001~V043 → V044, `cluster_name=security_db_test`) | `postgres` 소유 2건(r·S) | 0 / 15 FAIL | 44·0·0, 기본 권한 0 |
+| 컨테이너 db 5434 | 복원된 `summer` 소유 2건 | 0 / 15 FAIL | 44·0·0, 기본 권한 0 |
+| Homebrew 5432 | `summer` 소유 2건 | 0 / 15 FAIL | 44·0·0, 기본 권한 0 |
+
+- **다른 테이블 권한 불변 확인**
+  - Homebrew: 커밋돼 있던 `sql/schema_dump.sql`(V043 후·V044 전)과 적용 후 덤프의 GRANT·REVOKE·ALTER DEFAULT 문(490줄 → 483줄)을 비교. 차이는 기본 권한 4줄, job_runs 테이블 3줄(security_admin ALL→SELECT, analyst·manager SELECT 제거), 시퀀스 1줄뿐.
+  - 컨테이너: 1-5A 예행연습 때 뽑은 테이블·컬럼 권한 목록(16:23, 2,044줄)과 적용 후(2,052줄)를 비교. 차이는 job_runs 에 security_admin SELECT 가 붙은 8줄뿐.
+- 적용 후 두 클러스터의 job_runs ACL 은 소유자만 다르고 같다: `OWNER=arwdDxt, svc_jobmon=r, security_admin=r` / 시퀀스 `OWNER=rwU, svc_jobmon=U`.
+- `sql/schema_dump.sql` 재생성(Homebrew 5432, V044 반영 — 전환 전 마지막 Homebrew 기준).
+
+#### 예행연습 재확인 (`security_db_rehearsal`, 문제 **0건**)
+- 지문 `scripts/cutover_fingerprint.sql` 에 **테이블·뷰·매트뷰·시퀀스별 권한 전체 `relacl.*`**(소유자는 OWNER, grantor 제거)와 **`acl.default`(pg_default_acl)** 를 추가해 68 → **108항목**.
+- 순서·시간: Homebrew 스냅샷 지문 + `pg_dump --snapshot` 28,993,643 B **2.8초** → `createdb` 0.1초 → `pg_restore --no-owner --exit-on-error` **1.9초**(rc 0, stderr 0줄) → 지문 0.4초 → job_runs 이동 0.1초.
+- Homebrew 스냅샷 ↔ 복원본: 소유자(owner.*, summer→postgres)를 빼고 **차이 0**(행 수·시퀀스·최대 id 포함).
+- 복원본 ↔ 현재 컨테이너 `security_db`: 구조·권한·소유자 전 항목 **차이 0**(1-5A 의 job_runs 권한 차이 해소). 행 수는 두 DB 가 독립이라 비교 대상 아님.
+- job_runs 이동: 713행·max run_id 715·시퀀스 715·내용 md5 원본과 같음.
+- 연습용 DB 삭제. 연습 덤프는 scratchpad 에 600 으로 둠(삭제 안 함).
+
+#### 지시서와 다르게 한 것 (이유)
+1. **"적용 전" 권한 스냅샷을 새로 뜨지 못하고 기존 기록과 비교** — 제가 쓴 스냅샷 쿼리가 형 변환 오류(`text || "char"`)로 실패했는데, 그 뒤 명령이 그대로 이어져 5434·5432 적용이 먼저 됐다. 그래서 적용 전 기준으로 이미 있던 두 기록(Homebrew 는 커밋된 schema_dump.sql, 컨테이너는 1-5A 16:23 권한 목록 — 둘 다 V043 이후·V044 이전)을 썼다. 컨테이너 쪽 기록은 information_schema 기준이라 시퀀스 ACL 은 포함되지 않는다(시퀀스는 적용 후 relacl 로 확인).
+2. **V022 의 함수 기본 권한은 "남길" 항목 자체가 없었다** — 세 클러스터 모두 `pg_default_acl` 에 함수(f) 항목이 0건. V022 의 스키마 단위 `REVOKE EXECUTE ON FUNCTIONS FROM PUBLIC` 은 PG15 에서 항목을 남기지 않는다(V022 주석에 이미 기록, 새 함수마다 REVOKE 로 대신해 옴). V044 는 f 항목을 건드리지 않게만 했고, 이 규칙을 RUN_ORDER 「마이그레이션 작성 방법」에 적었다.
+3. **db-test 적용은 run_tests.sh(검증절 생략)와 별도로 한 번 더** — pytest 스크래치 DB 는 `--skip-verify` 라 검증절이 돌지 않는다. db-test 를 띄워 새 DB 에 V001~V043 을 먼저 적용(임시 sql 폴더)한 뒤 V044 를 검증절과 함께 적용하고 db-test 를 정리했다.
+
+#### B-0 (참고, 시작하지 않음)
+- 이번에 채운 것: V044 완료, 재예행연습 문제 0건. CI 는 이 커밋 push 후.
+- 남은 것: 그림자 운영 24시간(**2026-12-24 00:14** 이후, 지금 16시간 50분), 그 시점의 헬스체크·백업·드릴·디스크 재확인.
 
 ### 2026-12-23 KST — 운영기반(1-5A): 대시보드 컨테이너(V043) + 바깥 감시 + 백업 사본 + 워커 CI
 

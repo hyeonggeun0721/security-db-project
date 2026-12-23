@@ -67,6 +67,16 @@ SELECT k, v FROM (
               SELECT regexp_replace(split_part(a, '/', 1), '^' || pg_get_userbyid(p.proowner) || '=', 'OWNER=') AS e
               FROM unnest(p.proacl::text[]) a) ee), 'default') AS x
      FROM pg_proc p WHERE p.pronamespace = 'public'::regnamespace) g
+  -- 테이블·뷰·매트뷰·시퀀스 권한 전체(relacl, 1-5B 준비). 소유자 항목은 OWNER, grantor 는 지움
+  UNION ALL SELECT 'relacl.' || c.relname, coalesce((SELECT string_agg(e, ',' ORDER BY e COLLATE "C") FROM (
+              SELECT regexp_replace(split_part(a, '/', 1), '^' || pg_get_userbyid(c.relowner) || '=', 'OWNER=') AS e
+              FROM unnest(c.relacl::text[]) a) ee), 'default')
+     FROM pg_class c WHERE c.relnamespace = 'public'::regnamespace AND c.relkind IN ('r', 'p', 'v', 'm', 'S')
+  -- 기본 권한(pg_default_acl, 1-5B 준비 — V044 이후 사람용 role 항목 0). 주인 role 은 OWNER
+  UNION ALL SELECT 'acl.default', coalesce(string_agg(x, ' ; ' ORDER BY x COLLATE "C"), '(없음)') FROM (
+     SELECT d.defaclobjtype::text || ':' || coalesce(d.defaclnamespace::regnamespace::text, '*') || ':' ||
+            regexp_replace(regexp_replace(d.defaclacl::text, '/[a-z_]+', '', 'g'), pg_get_userbyid(d.defaclrole) || '=', 'OWNER=', 'g') AS x
+     FROM pg_default_acl d) g
   UNION ALL SELECT 'acl.schema_public', regexp_replace(nspacl::text, '/[a-z_]+', '', 'g') FROM pg_namespace WHERE nspname = 'public'
   UNION ALL SELECT 'rls.policies', md5(string_agg(x, ',' ORDER BY x COLLATE "C")) FROM (
      SELECT tablename || ':' || policyname || ':' || cmd || ':' || roles::text || ':' || coalesce(qual, '') || ':' || coalesce(with_check, '') AS x

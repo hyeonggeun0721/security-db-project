@@ -350,3 +350,52 @@ def test_v043_svc_dashboard_runs_every_dashboard_query(su, query):
 ])
 def test_v043_svc_dashboard_denied_outside_dashboard(su, statement):
     assert_denied(su, "svc_dashboard", statement)
+
+
+# ---------------------------------------------------------------------------
+# V044 — 새 테이블 자동 권한 제거 + job_runs 권한 정리 (1-5B 준비)
+# ---------------------------------------------------------------------------
+HUMAN_ROLES = ("security_admin", "security_manager", "security_analyst")
+
+
+def test_v044_no_human_default_privileges_for_tables_or_sequences(su):
+    cur = su.cursor()
+    cur.execute("SELECT count(*) FROM pg_default_acl a, aclexplode(a.defaclacl) e "
+                "WHERE a.defaclobjtype IN ('r', 'S') AND pg_get_userbyid(e.grantee) = ANY(%s)", (list(HUMAN_ROLES),))
+    assert cur.fetchone()[0] == 0
+    su.rollback()
+
+
+def test_v044_job_runs_human_roles(su):
+    run_as(su, "security_admin", "SELECT count(*) FROM job_runs")
+    for st in ("INSERT INTO job_runs (job, started_at, finished_at, exit_code) VALUES ('x', now(), now(), 0)",
+               "UPDATE job_runs SET exit_code = exit_code", "DELETE FROM job_runs", "TRUNCATE job_runs",
+               "SELECT nextval('job_runs_run_id_seq')"):
+        assert_denied(su, "security_admin", st)
+    for role in ("security_manager", "security_analyst"):
+        assert_denied(su, role, "SELECT count(*) FROM job_runs")
+    # V041 서비스 role 권한은 그대로
+    run_as(su, "svc_jobmon",
+           "INSERT INTO job_runs (job, started_at, finished_at, exit_code) VALUES ('pytest', now(), now(), 0)")
+    run_as(su, "svc_healthcheck", "SELECT job, max(finished_at) FROM job_runs WHERE exit_code = 0 GROUP BY job")
+
+
+def test_v044_new_table_gets_no_human_privileges(su):
+    cur = su.cursor()
+    try:
+        cur.execute("CREATE TABLE public.pytest_v044_probe (id serial PRIMARY KEY, x int)")
+        for role in HUMAN_ROLES:
+            cur.execute("SELECT has_table_privilege(%s, 'public.pytest_v044_probe', 'SELECT,INSERT,UPDATE,DELETE,TRUNCATE'),"
+                        " has_sequence_privilege(%s, 'public.pytest_v044_probe_id_seq', 'USAGE,SELECT,UPDATE')",
+                        (role, role))
+            assert cur.fetchone() == (False, False), role
+    finally:
+        cur.close()
+        su.rollback()
+
+
+def test_v044_existing_table_privileges_unchanged(su):
+    # 대표 권한 — V004 등이 준 기존 테이블 권한은 V044 이후에도 그대로
+    run_as(su, "security_admin", "UPDATE assets SET asset_name = asset_name")
+    run_as(su, "security_manager", "SELECT count(*) FROM security_events")
+    run_as(su, "security_analyst", "UPDATE responses SET action_taken = action_taken WHERE false")
