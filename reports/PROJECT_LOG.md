@@ -206,6 +206,12 @@ exit 는 2026-12-22 22:58 `launchctl list | grep security-db` 의 가운데 값(
 8. **시험 중 Discord 알림 2건 발생** — 헬스체크가 (다) 의 고의 실패를 실제 실패로 알린 것(정상 동작). 시험 실패를 job_runs 에서 지우진 않았다(기록은 있는 그대로).
 9. **`sql/schema_dump.sql` 재생성** — 스키마가 바뀐 라운드마다 해 왔다(V042 반영, Homebrew 5432 기준).
 
+#### CI 결과 (push 후, 별도 커밋)
+- 커밋 `ee98cd4` → `gh run list --limit 1`: **`completed success`** migrate-check, run 51231754109, 3m13s.
+- 로그: DB 이미지 x86_64 빌드에서 `/out/supercronic: OK`(amd64 sha256 검증) · `pgBackRest 2.60.2` → `server PostgreSQL 15.20 … x86_64` · `vector 0.8.0` →
+  `✔ 완료. 42건 적용.` · `적용됨 42 · 미적용 0 · drift 0` → pytest **`130 passed`**. `password authentication failed` 0줄.
+- CI 는 db-test 만 띄운다 — WAL 보관·backup 컨테이너·드릴은 로컬(arm64)에서만 검증. backup·scheduler·db 는 계속 동작 중.
+
 ### 2026-12-23 KST — 운영기반(1-3): 워커/스케줄러 컨테이너(supercronic) 그림자 운영 + job_runs(V041) + Discord 알림
 
 지시서: `reports/prompts/1-3_스케줄러컨테이너.md`. Homebrew 5432·launchd 7종은 그대로(5432 변경은 V041 적용 — 스키마 동일 유지 — 뿐).
