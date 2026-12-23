@@ -187,6 +187,10 @@ exit 는 2026-12-22 22:58 `launchctl list | grep security-db` 의 가운데 값(
 13. **「현재 상태」 전체 갱신과 README 퀵스타트의 compose 전환은 1-5B 로 미룸** — 지시서 C 는 "1단계가 끝났으므로" 라고 했는데 전환 전이라 1단계가 끝나지 않았고, 운영 DB 가 아직 Homebrew 라 지금 compose 기준으로 쓰면 사실과 다르다. 이번에는 1-5A 한 줄만 추가.
 14. **시험 알림 2건** — dockerwatch 실제 감지 시험에서 FAIL 1건·복구 1건이 맥 팝업과 Discord 로 갔다(감시 대상 이름 `security-db-watchtest` 로 시험임이 드러남).
 
+#### CI 결과
+- run **51275979979 성공**(커밋 `bb1d908`, 4분 33초): db-test 비밀번호 secret 파일 단계 ✓, 자체 DB 이미지 빌드 ✓(PG 15.20 x86_64), **워커 이미지 빌드 + 점검 ✓**(crontab 2개 valid, 컴파일 19개, import 13개 + 대시보드 의존성, pg_dump 15.20), 빈 DB 재현 **적용됨 43 · 미적용 0 · drift 0**, pytest **185 passed**, 인증 실패 로그 0줄.
+- 이로써 B-0 의 "CI 성공" 은 충족. 남은 미충족: 그림자 운영 24시간(2026-12-24 00:14 이후), 예행연습 문제 1건(job_runs 권한·기본 권한 결정).
+
 #### 사용자가 할 일
 - 대시보드 비밀번호: `python scripts/set_dashboard_password.py` → `.env` 에 `DASHBOARD_AUTH_HASH_SECRET_FILE=./secrets/dashboard_auth_hash` → `docker compose up -d --force-recreate dashboard`.
 - 전환 전 결정: 위 A-5 의 `job_runs` 권한·기본 권한 처리 방향.
