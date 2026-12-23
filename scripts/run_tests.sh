@@ -13,7 +13,9 @@
 # 사용:
 #   bash scripts/run_tests.sh                 # 전체 (pytest tests/ -v)
 #   bash scripts/run_tests.sh -k healthcheck  # 추가 인자는 pytest 로 전달
-# 환경변수(없으면 .env 에서 읽음): PG_TEST_PASSWORD, PG_TEST_PORT(기본 5435), POSTGRES_PASSWORD(compose 보간용)
+# db-test 비밀번호는 secret 파일 PG_TEST_PASSWORD_FILE(기본 secrets/pg_test_password, 600)로 넘긴다(1-5, 환경변수 아님).
+#   파일이 없으면 PG_TEST_PASSWORD(환경변수 또는 .env)로, 그것도 없으면 새 난수로 만든다 — db-test 는 매번 새로 만드는 일회용.
+# 환경변수(없으면 .env 에서 읽음): PG_TEST_PORT(기본 5435), POSTGRES_PASSWORD(compose 보간용)
 #   PYTHON(기본 .venv/bin/python, CI 는 python3)
 # =====================================================================
 set -uo pipefail
@@ -27,11 +29,20 @@ env_get() {  # $1 = 키. 환경변수 우선, 없으면 .env 에서 (값은 출�
     printf '%s' "$v"
 }
 
-export PG_TEST_PASSWORD="$(env_get PG_TEST_PASSWORD)"
+export PG_TEST_PASSWORD_FILE="${PG_TEST_PASSWORD_FILE:-./secrets/pg_test_password}"
+if [ ! -s "$PG_TEST_PASSWORD_FILE" ]; then
+    seed="$(env_get PG_TEST_PASSWORD)"
+    [ -n "$seed" ] || seed="$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')"
+    mkdir -p "$(dirname "$PG_TEST_PASSWORD_FILE")"
+    ( umask 077; printf '%s' "$seed" > "$PG_TEST_PASSWORD_FILE" )
+    unset seed
+    echo ">>> $PG_TEST_PASSWORD_FILE 생성(600)"
+fi
+PG_TEST_PASSWORD="$(cat "$PG_TEST_PASSWORD_FILE")"
 export PG_TEST_PORT="$(env_get PG_TEST_PORT)"; PG_TEST_PORT="${PG_TEST_PORT:-5435}"
 export POSTGRES_PASSWORD="$(env_get POSTGRES_PASSWORD)"     # compose 파일 전체 보간에 필요(db 서비스는 건드리지 않음)
 PYTHON="${PYTHON:-$PROJECT_DIR/.venv/bin/python}"
-[ -n "$PG_TEST_PASSWORD" ] || { echo "PG_TEST_PASSWORD 가 없음 (.env 또는 환경변수)" >&2; exit 2; }
+[ -n "$PG_TEST_PASSWORD" ] || { echo "$PG_TEST_PASSWORD_FILE 가 비어 있음" >&2; exit 2; }
 [ -f deploy/certs/ca.crt ] || { echo "deploy/certs/ca.crt 없음 — bash scripts/gen_dev_certs.sh 먼저" >&2; exit 2; }
 
 cleanup() {

@@ -2,7 +2,7 @@
 -- PostgreSQL database dump
 --
 
-\restrict ZkJDvCzijk7c7EKK1di5rp2SYSfdY4gokhDSrf2PcK5VdmWWXlEkflw2ZB4o2RE
+\restrict R0WWA8XFlYHaEVgipM0NsCjXKHY8bS8PjDTlfOs4ECq6OaXXVVPDKHgaQFWEymX
 
 -- Dumped from database version 15.20 (Homebrew)
 -- Dumped by pg_dump version 15.20 (Homebrew)
@@ -2086,6 +2086,13 @@ CREATE POLICY p_events_rbac_all ON public.security_events TO security_analyst, s
 
 
 --
+-- Name: security_events p_events_svc_dashboard; Type: POLICY; Schema: public; Owner: -
+--
+
+CREATE POLICY p_events_svc_dashboard ON public.security_events FOR SELECT TO svc_dashboard USING (true);
+
+
+--
 -- Name: security_events p_events_svc_ingest; Type: POLICY; Schema: public; Owner: -
 --
 
@@ -2118,6 +2125,13 @@ CREATE POLICY p_responses_dept_scope ON public.responses FOR SELECT TO dept_infr
 --
 
 CREATE POLICY p_responses_rbac_all ON public.responses TO security_analyst, security_admin, security_manager USING (true) WITH CHECK (true);
+
+
+--
+-- Name: responses p_responses_svc_dashboard; Type: POLICY; Schema: public; Owner: -
+--
+
+CREATE POLICY p_responses_svc_dashboard ON public.responses FOR SELECT TO svc_dashboard USING (true);
 
 
 --
@@ -2541,6 +2555,7 @@ REVOKE ALL ON FUNCTION public.fn_cvss_band(p_score numeric) FROM PUBLIC;
 GRANT ALL ON FUNCTION public.fn_cvss_band(p_score numeric) TO security_analyst;
 GRANT ALL ON FUNCTION public.fn_cvss_band(p_score numeric) TO security_admin;
 GRANT ALL ON FUNCTION public.fn_cvss_band(p_score numeric) TO security_manager;
+GRANT ALL ON FUNCTION public.fn_cvss_band(p_score numeric) TO svc_dashboard;
 
 
 --
@@ -2581,6 +2596,7 @@ REVOKE ALL ON FUNCTION public.fn_severity_rank(p_label text) FROM PUBLIC;
 GRANT ALL ON FUNCTION public.fn_severity_rank(p_label text) TO security_analyst;
 GRANT ALL ON FUNCTION public.fn_severity_rank(p_label text) TO security_admin;
 GRANT ALL ON FUNCTION public.fn_severity_rank(p_label text) TO security_manager;
+GRANT ALL ON FUNCTION public.fn_severity_rank(p_label text) TO svc_dashboard;
 
 
 --
@@ -3365,6 +3381,48 @@ GRANT SELECT ON TABLE public.audit_log TO svc_auditverify;
 
 
 --
+-- Name: COLUMN audit_log.audit_id; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(audit_id) ON TABLE public.audit_log TO svc_dashboard;
+
+
+--
+-- Name: COLUMN audit_log.table_name; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(table_name) ON TABLE public.audit_log TO svc_dashboard;
+
+
+--
+-- Name: COLUMN audit_log.row_pk; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(row_pk) ON TABLE public.audit_log TO svc_dashboard;
+
+
+--
+-- Name: COLUMN audit_log.operation; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(operation) ON TABLE public.audit_log TO svc_dashboard;
+
+
+--
+-- Name: COLUMN audit_log.changed_by; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(changed_by) ON TABLE public.audit_log TO svc_dashboard;
+
+
+--
+-- Name: COLUMN audit_log.changed_at; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(changed_at) ON TABLE public.audit_log TO svc_dashboard;
+
+
+--
 -- Name: SEQUENCE audit_log_audit_id_seq; Type: ACL; Schema: public; Owner: -
 --
 
@@ -3403,6 +3461,7 @@ GRANT SELECT ON TABLE public.event_threat_matches TO svc_threatlink;
 --
 
 GRANT INSERT(event_id) ON TABLE public.event_threat_matches TO svc_threatlink;
+GRANT SELECT(event_id) ON TABLE public.event_threat_matches TO svc_dashboard;
 
 
 --
@@ -3410,6 +3469,7 @@ GRANT INSERT(event_id) ON TABLE public.event_threat_matches TO svc_threatlink;
 --
 
 GRANT INSERT(match_type) ON TABLE public.event_threat_matches TO svc_threatlink;
+GRANT SELECT(match_type) ON TABLE public.event_threat_matches TO svc_dashboard;
 
 
 --
@@ -3417,6 +3477,7 @@ GRANT INSERT(match_type) ON TABLE public.event_threat_matches TO svc_threatlink;
 --
 
 GRANT INSERT(matched_report_id) ON TABLE public.event_threat_matches TO svc_threatlink;
+GRANT SELECT(matched_report_id) ON TABLE public.event_threat_matches TO svc_dashboard;
 
 
 --
@@ -3537,6 +3598,13 @@ GRANT SELECT ON TABLE public.vulnerabilities TO svc_kisa_import;
 
 
 --
+-- Name: COLUMN vulnerabilities.vuln_id; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(vuln_id) ON TABLE public.vulnerabilities TO svc_dashboard;
+
+
+--
 -- Name: COLUMN vulnerabilities.cve_id; Type: ACL; Schema: public; Owner: -
 --
 
@@ -3571,6 +3639,13 @@ GRANT INSERT(severity),UPDATE(severity) ON TABLE public.vulnerabilities TO svc_k
 --
 
 GRANT INSERT(published_date) ON TABLE public.vulnerabilities TO svc_kisa_import;
+
+
+--
+-- Name: COLUMN vulnerabilities.attack_tactic; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(attack_tactic) ON TABLE public.vulnerabilities TO svc_dashboard;
 
 
 --
@@ -3737,6 +3812,7 @@ GRANT SELECT ON TABLE public.nvd_watch_candidates TO svc_nvd;
 --
 
 GRANT INSERT(cve_id) ON TABLE public.nvd_watch_candidates TO svc_nvd;
+GRANT SELECT(cve_id) ON TABLE public.nvd_watch_candidates TO svc_dashboard;
 
 
 --
@@ -3744,6 +3820,7 @@ GRANT INSERT(cve_id) ON TABLE public.nvd_watch_candidates TO svc_nvd;
 --
 
 GRANT INSERT(matched_keywords),UPDATE(matched_keywords) ON TABLE public.nvd_watch_candidates TO svc_nvd;
+GRANT SELECT(matched_keywords) ON TABLE public.nvd_watch_candidates TO svc_dashboard;
 
 
 --
@@ -3751,6 +3828,7 @@ GRANT INSERT(matched_keywords),UPDATE(matched_keywords) ON TABLE public.nvd_watc
 --
 
 GRANT INSERT(nvd_cvss_score),UPDATE(nvd_cvss_score) ON TABLE public.nvd_watch_candidates TO svc_nvd;
+GRANT SELECT(nvd_cvss_score) ON TABLE public.nvd_watch_candidates TO svc_dashboard;
 
 
 --
@@ -3758,6 +3836,7 @@ GRANT INSERT(nvd_cvss_score),UPDATE(nvd_cvss_score) ON TABLE public.nvd_watch_ca
 --
 
 GRANT INSERT(nvd_severity),UPDATE(nvd_severity) ON TABLE public.nvd_watch_candidates TO svc_nvd;
+GRANT SELECT(nvd_severity) ON TABLE public.nvd_watch_candidates TO svc_dashboard;
 
 
 --
@@ -3772,6 +3851,7 @@ GRANT INSERT(nvd_description),UPDATE(nvd_description) ON TABLE public.nvd_watch_
 --
 
 GRANT INSERT(nvd_published_date),UPDATE(nvd_published_date) ON TABLE public.nvd_watch_candidates TO svc_nvd;
+GRANT SELECT(nvd_published_date) ON TABLE public.nvd_watch_candidates TO svc_dashboard;
 
 
 --
@@ -3786,6 +3866,13 @@ GRANT INSERT(nvd_reference_urls),UPDATE(nvd_reference_urls) ON TABLE public.nvd_
 --
 
 GRANT INSERT(already_in_vulnerabilities),UPDATE(already_in_vulnerabilities) ON TABLE public.nvd_watch_candidates TO svc_nvd;
+
+
+--
+-- Name: COLUMN nvd_watch_candidates.review_status; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(review_status) ON TABLE public.nvd_watch_candidates TO svc_dashboard;
 
 
 --
@@ -3806,6 +3893,20 @@ GRANT SELECT ON TABLE public.responses TO dept_infra;
 GRANT SELECT ON TABLE public.responses TO dept_dev;
 GRANT SELECT ON TABLE public.responses TO dept_sales;
 GRANT INSERT ON TABLE public.responses TO svc_event_ingest;
+
+
+--
+-- Name: COLUMN responses.response_id; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(response_id) ON TABLE public.responses TO svc_dashboard;
+
+
+--
+-- Name: COLUMN responses.action_taken; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(action_taken) ON TABLE public.responses TO svc_dashboard;
 
 
 --
@@ -3966,6 +4067,7 @@ GRANT INSERT ON TABLE public.security_events TO svc_event_ingest;
 
 GRANT SELECT(event_id) ON TABLE public.security_events TO svc_threatlink;
 GRANT SELECT(event_id) ON TABLE public.security_events TO svc_alertpoll;
+GRANT SELECT(event_id) ON TABLE public.security_events TO svc_dashboard;
 
 
 --
@@ -3973,6 +4075,13 @@ GRANT SELECT(event_id) ON TABLE public.security_events TO svc_alertpoll;
 --
 
 GRANT SELECT(asset_id) ON TABLE public.security_events TO svc_alertpoll;
+
+
+--
+-- Name: COLUMN security_events.vuln_id; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(vuln_id) ON TABLE public.security_events TO svc_dashboard;
 
 
 --
@@ -3987,6 +4096,7 @@ GRANT SELECT(event_type) ON TABLE public.security_events TO svc_alertpoll;
 --
 
 GRANT SELECT(severity) ON TABLE public.security_events TO svc_alertpoll;
+GRANT SELECT(severity) ON TABLE public.security_events TO svc_dashboard;
 
 
 --
@@ -3995,6 +4105,7 @@ GRANT SELECT(severity) ON TABLE public.security_events TO svc_alertpoll;
 
 GRANT SELECT(detected_at) ON TABLE public.security_events TO svc_alertpoll;
 GRANT SELECT(detected_at) ON TABLE public.security_events TO svc_healthcheck;
+GRANT SELECT(detected_at) ON TABLE public.security_events TO svc_dashboard;
 
 
 --
@@ -4002,6 +4113,7 @@ GRANT SELECT(detected_at) ON TABLE public.security_events TO svc_healthcheck;
 --
 
 GRANT SELECT(status) ON TABLE public.security_events TO svc_alertpoll;
+GRANT SELECT(status) ON TABLE public.security_events TO svc_dashboard;
 
 
 --
@@ -4011,6 +4123,7 @@ GRANT SELECT(status) ON TABLE public.security_events TO svc_alertpoll;
 GRANT SELECT(description) ON TABLE public.security_events TO svc_threatlink;
 GRANT SELECT(description) ON TABLE public.security_events TO svc_alertpoll;
 GRANT SELECT(description) ON TABLE public.security_events TO svc_healthcheck;
+GRANT SELECT(description) ON TABLE public.security_events TO svc_dashboard;
 
 
 --
@@ -4072,6 +4185,7 @@ GRANT SELECT ON TABLE public.threat_reports TO security_analyst;
 --
 
 GRANT SELECT(report_id) ON TABLE public.threat_reports TO svc_threatlink;
+GRANT SELECT(report_id) ON TABLE public.threat_reports TO svc_dashboard;
 
 
 --
@@ -4079,6 +4193,14 @@ GRANT SELECT(report_id) ON TABLE public.threat_reports TO svc_threatlink;
 --
 
 GRANT SELECT(title) ON TABLE public.threat_reports TO svc_threatlink;
+GRANT SELECT(title) ON TABLE public.threat_reports TO svc_dashboard;
+
+
+--
+-- Name: COLUMN threat_reports.related_event_id; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(related_event_id) ON TABLE public.threat_reports TO svc_dashboard;
 
 
 --
@@ -4110,6 +4232,7 @@ GRANT USAGE ON SEQUENCE public.vulnerabilities_vuln_id_seq TO svc_kisa_import;
 GRANT ALL ON TABLE public.vw_asset_risk_score TO security_admin;
 GRANT SELECT ON TABLE public.vw_asset_risk_score TO security_manager;
 GRANT SELECT ON TABLE public.vw_asset_risk_score TO security_analyst;
+GRANT SELECT ON TABLE public.vw_asset_risk_score TO svc_dashboard;
 
 
 --
@@ -4141,6 +4264,7 @@ GRANT SELECT ON TABLE public.vw_cvss_nvd_mismatch TO security_analyst;
 GRANT ALL ON TABLE public.vw_cvss_nvd_mismatch TO security_admin;
 GRANT SELECT ON TABLE public.vw_cvss_nvd_mismatch TO security_manager;
 GRANT SELECT ON TABLE public.vw_cvss_nvd_mismatch TO svc_nvd;
+GRANT SELECT ON TABLE public.vw_cvss_nvd_mismatch TO svc_dashboard;
 
 
 --
@@ -4150,6 +4274,7 @@ GRANT SELECT ON TABLE public.vw_cvss_nvd_mismatch TO svc_nvd;
 GRANT SELECT ON TABLE public.vw_cvss_severity_mismatch TO security_analyst;
 GRANT ALL ON TABLE public.vw_cvss_severity_mismatch TO security_admin;
 GRANT SELECT ON TABLE public.vw_cvss_severity_mismatch TO security_manager;
+GRANT SELECT ON TABLE public.vw_cvss_severity_mismatch TO svc_dashboard;
 
 
 --
@@ -4159,6 +4284,7 @@ GRANT SELECT ON TABLE public.vw_cvss_severity_mismatch TO security_manager;
 GRANT SELECT ON TABLE public.vw_event_threat_matches TO security_analyst;
 GRANT ALL ON TABLE public.vw_event_threat_matches TO security_admin;
 GRANT SELECT ON TABLE public.vw_event_threat_matches TO security_manager;
+GRANT SELECT ON TABLE public.vw_event_threat_matches TO svc_dashboard;
 
 
 --
@@ -4178,6 +4304,7 @@ GRANT SELECT ON TABLE public.vw_priority_vulnerabilities TO security_analyst;
 GRANT ALL ON TABLE public.vw_priority_vulnerabilities TO security_admin;
 GRANT SELECT ON TABLE public.vw_priority_vulnerabilities TO security_manager;
 GRANT SELECT ON TABLE public.vw_priority_vulnerabilities TO svc_epss;
+GRANT SELECT ON TABLE public.vw_priority_vulnerabilities TO svc_dashboard;
 
 
 --
@@ -4200,5 +4327,5 @@ ALTER DEFAULT PRIVILEGES FOR ROLE summer IN SCHEMA public GRANT SELECT ON TABLES
 -- PostgreSQL database dump complete
 --
 
-\unrestrict ZkJDvCzijk7c7EKK1di5rp2SYSfdY4gokhDSrf2PcK5VdmWWXlEkflw2ZB4o2RE
+\unrestrict R0WWA8XFlYHaEVgipM0NsCjXKHY8bS8PjDTlfOs4ECq6OaXXVVPDKHgaQFWEymX
 

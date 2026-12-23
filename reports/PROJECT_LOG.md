@@ -18,6 +18,7 @@ _최종 갱신: 2026-12-22 22:58 KST (0단계 완료 — 0-1 장애 복구 · 0-
 - **1-2 반영 수치(나머지 「현재 상태」 는 1단계 끝에 전체 갱신)**: 스키마 **적용 40 · 미적용 0 · drift 0**(최신 V040) — 컨테이너 `db`·Homebrew 동일. pytest **105개**(`run_tests.sh`), CI 는 자체 이미지를 빌드해 `db-test` 에서 재현+pytest.
 - **🔁 그림자 운영 중 (1-3, 2026-12-23~)**: `scheduler` 컨테이너(supercronic)가 잡 12개를 **컨테이너 db(5434)** 를 대상으로 돌리고, launchd 7종은 그대로 **Homebrew 5432(운영)** 를 대상으로 돈다. 잡 표·사용법: `sql/RUN_ORDER.md` 「스케줄러 컨테이너 (그림자 운영)」. 실제 전환은 1-5. 스키마는 두 곳 모두 **적용 41**(V041 job_runs). 컨테이너 알림은 **Discord 웹훅으로 동작**(2026-12-23 테스트 1회 성공, `[SIM]` CRITICAL 제외).
 - **백업 (1-4, 2026-12-23~)**: 컨테이너 db 는 **pgBackRest 2.60.2** — WAL 연속 보관(archive_timeout 5분) + full 주 1회·diff 매일·check 매시·**PITR 드릴 주 1회**, 저장소는 이 맥의 로컬 볼륨(aes-256-cbc·zst, full 2개 보존), 전용 `backup` 컨테이너(네트워크 없음, pgdata 읽기 전용, `svc_pgbackrest`). ⚠️ 암호화 키 `secrets/pgbackrest_cipher` 는 **비밀번호 관리자에 따로 보관해야 함**(잃으면 백업 전체 복구 불가). Homebrew 5432 는 기존 pg_dump(launchd backup) 그대로. 절차: `sql/RUN_ORDER.md` 「백업과 시점 복구」.
+- **1-5A 준비 완료, 전환(1-5B) 전 (2026-12-23 16:25)**: SOC 대시보드 컨테이너 `dashboard`(`127.0.0.1:8501`, 읽기 전용 **`svc_dashboard` V043**, 로그인 해시 secret — ⚠️ **비밀번호 미설정이라 지금은 열리지 않음, 사용자 조치 필요**), Docker 바깥 감시 launchd **`com.security-db.dockerwatch`**(5분, 알림만 — launchd 잡은 이제 8종), scheduler 의 pg_dump 사본을 맥 폴더 `db_backups/container/`(700·600)로. 스키마 세 곳 모두 **적용 43**(V043). pytest **185개**. 운영은 여전히 Homebrew 5432. B-0 미충족 내역·예행연습 결과: 히스토리 1-5A.
 - 파이썬: 프로젝트 전용 **`.venv`** (Homebrew `python@3.11` **3.11.18**, arm64). 버전 고정 **`requirements.lock`**(78 패키지, `pip install -r requirements-dev.txt -c requirements.lock`). Anaconda 기본 환경은 더 이상 쓰지 않음(2026-12-22 「환경」).
 - DB: **PostgreSQL 15.20** (Homebrew `postgresql@15`, `brew services`) + **pgvector 0.8.0** 소스 빌드(`lib/postgresql/vector.so`). 업그레이드 후 재빌드는 `scripts/rebuild_pgvector.sh`, 절차는 `RUN_ORDER.md` 「PostgreSQL 업그레이드 절차」.
 - **`brew list --pinned`: `postgresql@15`, `python@3.11`**.
@@ -96,6 +97,100 @@ exit 는 2026-12-22 22:58 `launchctl list | grep security-db` 의 가운데 값(
 ---
 
 ## 히스토리
+
+### 2026-12-23 KST — 운영기반(1-5A): 대시보드 컨테이너(V043) + 바깥 감시 + 백업 사본 + 워커 CI
+
+지시서 `reports/prompts/1-5_최종전환.md` 의 **A 부분만** 했다. **B(최종 전환)는 시작하지 않았다** — B-0 조건을 다 채우지 못했다(아래 「B-0 점검」).
+
+#### B-0 점검 (16:25 기준)
+| 조건 | 결과 | |
+|---|---|---|
+| 맥 디스크 여유 40GB 이상 | 46.7 GB (`shutil.disk_usage`, GB=10^9 · `df -g` 43 GiB) | ✅ |
+| 그림자 운영 24시간 이상, 설명되지 않는 실패 0 | **16시간 11분**(시작 00:14) — 24시간은 **2026-12-24 00:14** 이후. 지금까지 실패 6건은 전부 이미 원인이 기록된 것(아래) | ❌ |
+| 컨테이너 헬스체크 전부 OK, 직전 pgBackRest 백업·최신 시점 드릴 성공 | 헬스체크 8개 OK(16:24), full·diff 11:42 성공, 드릴 latest 11:46 성공(run 495) | ✅ |
+| A 전체 완료, CI 성공, 예행연습 문제 0건 | A 완료 · CI 는 이 커밋 push 후 · **예행연습 문제 1건**(job_runs 권한·기본 권한, 아래 A-5) | ❌ |
+
+그림자 운영 중간 집계(00:14~16:24, `job_runs` 컨테이너 / launchd `launchctl list`):
+| 잡 | 실행 | 실패 | 마지막 |
+|---|---|---|---|
+| alertpoll | 459 | 0 | 16:24 |
+| threatlink | 93 | 0 | 16:20 |
+| synth | 47 | 0 | 16:00 |
+| healthcheck | 35 | 2 | 16:00 |
+| refresh_risk | 16 | 0 | 16:05 |
+| archive_audit · purge_job_runs · auditverify · nvd_sync · epss · nvd_watch | 각 1 | 0 | 03:16~05:47 |
+| backup (pg_dump) | 2 | 0 | 16:15 (1-5A 수동 1회 포함) |
+| pgbackrest_full · diff | 각 1 | 0 | 11:42 |
+| pgbackrest_check | 6 | 0 | 16:20 |
+| pitr_drill | 7 | 4 | 11:46 |
+| launchd 7종(Homebrew) | — | exit 0 전부 | 16:25 |
+- 실패 6건: healthcheck run 23(00:30, 새 기동 직후 일일 잡 기록 없음 — 1-3 기록), pitr_drill 489·492·493·494(1-4 (다) 의도적 실패 시험 + 제 스크립트 옵션 버그 — 1-4 기록), healthcheck 496(그 드릴 실패를 잡은 것 — 1-4 기록). **설명되지 않는 실패 0.**
+- 행 수(16:24 `shadow_snap.sh`): Homebrew security_events 3,642 / 컨테이너 3,672 · event_threat_matches 10,992 / 11,082 · audit_log 8,494 / 8,566 · alert_log 186 / 185 — 두 DB 는 독립이라 합성 이벤트만큼 차이(1-3·1-4 와 같은 양상).
+
+#### A-1. 대시보드 컨테이너
+- **V043 `svc_dashboard`**: LOGIN NOSUPERUSER NOBYPASSRLS, `CONNECTION LIMIT 5`, `statement_timeout 30s`, **`default_transaction_read_only=on`**. 대시보드 쿼리 전수에서 뽑은 컬럼 단위 SELECT 7개 테이블 + 뷰 5개 + 뷰가 부르는 함수 2개(`fn_cvss_band`, `fn_severity_rank`) EXECUTE. 쓰기 GRANT 0. RLS 는 SELECT 전용 정책 `p_events_svc_dashboard`·`p_responses_svc_dashboard`. `security_manager` 는 바꾸지 않음.
+  - 검증절 **18/18 OK**(5434·5432 각각). 적용: 컨테이너 db 5434 → Homebrew 5432 (db-test 는 pytest 가 매번 적용). 세 곳 **적용 43 · 미적용 0 · drift 0**.
+  - pytest(V039 방식) 29개 추가: 속성·쓰기 권한 0, 대시보드 쿼리 16개 각각 허용, 범위 밖 12개 거부.
+  - 비밀번호: `bootstrap_role_passwords.py --roles svc_dashboard` 로 5434 에만 설정(`--no-print`, `secrets/pgpass` 해당 줄만) → `--derive-roles svc_dashboard` 로 `secrets/pgpass_dashboard`(600, 1줄). Homebrew 쪽은 비밀번호 없음(trust, 쓰지 않음).
+- **컨테이너**: 워커 이미지 재사용(`security-db/worker:1-5`), `streamlit run`, 비root(PID 1 uid 10001, CapEff 0), 루트 FS 읽기 전용, `cap_drop: ALL` + 5개, `no-new-privileges`, `127.0.0.1:8501` 만(`lsof` 확인), 헬스체크 healthy. `docker inspect` 환경변수에 비밀값 0(파일 경로만).
+- **로그인 해시**: `SOC_DASHBOARD_AUTH_HASH_FILE`(compose secret `dashboard_auth_hash`, 없으면 빈 자리표시 파일). `scripts/set_dashboard_password.py`: getpass 2번·12자 이상·bcrypt 해시만 600 원자적 저장·gitignore 경로만.
+- **시험**: 해시 없음 → "로그인 비밀번호가 설정되지 않아…", 비밀번호 칸·표 0개(열리지 않음) ✅. 일회용 난수 비밀번호(화면에 안 띄움)로 해시를 `secrets/dashboard_auth_hash_test` 에 만들어 재생성 → `_shoot_dashboard.py` **로그인 OK · 9개 섹션 전부 OK · stException 0 · stError 0** (접속 계정 표시 `svc_dashboard`). 끝나고 시험 해시 삭제 → 재생성 → 다시 열리지 않음 확인. **실제 비밀번호는 정하지 않았다 → 사용자 조치 필요.**
+
+#### A-2. 바깥 감시 `com.security-db.dockerwatch`
+- `scripts/docker_watch.py`: docker(`docker info` 20초 제한), containers(4개 running + 헬스체크 있는 것 healthy), scheduler(마지막 alertpoll 10분 — 컨테이너 db 를 `svc_healthcheck` 로 읽기), disk(20GB WARN / 10GB FAIL). 알림·중복 방지·복구·잠자기 유예는 healthcheck.py 의 함수를 import 해 재사용, WARN 단계와 "악화 시 재알림"만 추가. 재시작 명령 없음(테스트가 소스에서 확인).
+- pytest 26개(가짜 inspect JSON·시각·바이트 수, 시나리오는 run_checks·notify 교체 + 임시 경로).
+- **실제 감지**: 이름이 다른 임시 컨테이너 `security-db-watchtest`(네트워크 없음, `sleep`)를 감시 목록에 더해 ① 실행 중 OK → ② `docker stop` → **FAIL "security-db-watchtest exited(exit 137)"**, 알림 1건(macos·discord) → ③ 반복 실행은 알림 0 → ④ `docker start` → **복구 알림 1건**. 임시 상태·로그 파일 사용, 시험 컨테이너 삭제. 운영 컨테이너는 멈추지 않았다.
+- plist 등록 → 첫 실행 16:18 **4개 OK, exit 0**. 웹훅·pgpass 는 파일 경로만 plist 에.
+
+#### A-3. Docker 밖 백업 사본
+- scheduler `backup` 잡 출력: 볼륨 `backups` → 바인드 마운트 `./db_backups/container`(700). `run_job.sh` 가 backup 잡에만 `umask 077`.
+- 수동 1회 16:15: `security_db_20261223_161538.dump` 29,264,049 B · roles · backup.log 모두 **600**, `pg_restore -l` 정상, 보존정책 동작. 헬스체크 `backup` 이 새 폴더를 보고 OK. 옛 볼륨은 그대로 둠.
+
+#### A-4. CI
+- `scripts/ci_worker_smoke.sh`(로컬·CI 공용): `supercronic -test` 두 crontab, `scripts/*.py` 19개 컴파일, 주요 13개 import + streamlit/plotly/bcrypt/psycopg2/pandas, uid 10001, 이미지에 secrets·.env·인증서 없음, pg_dump 15.20. 로컬 통과. 워크플로에 "워커 이미지 빌드 + 점검" 단계 추가.
+- **db-test 비밀번호를 secret 파일로**: `POSTGRES_PASSWORD_FILE=/run/secrets/pg_test_password`. `run_tests.sh` 가 파일이 없으면 `.env` 의 값(없으면 난수)으로 600 생성. CI 는 마스킹된 일회용 값으로 파일 생성. db-test `docker inspect` → `POSTGRES_PASSWORD_FILE` 만.
+- `run_tests.sh` 전체 **185 passed**(1-4 의 130 + V043 29 + docker_watch 26). 
+
+#### A-5. 전환 예행연습 (`security_db_rehearsal`, 이름 바꾸기 없음)
+| 단계 | 시간 |
+|---|---|
+| Homebrew 스냅샷(REPEATABLE READ + `pg_export_snapshot`) 지문 + `pg_dump --snapshot` (28,970,771 B) | 2.8초 |
+| 컨테이너 `createdb -T template0 -E UTF8 --locale=en_US.utf8` | 0.1초 |
+| `pg_restore --no-owner --exit-on-error` | 1.9초, rc 0, stderr 0줄 |
+| 지문 2곳 | 0.4초 |
+| job_runs 이동(`pg_dump --data-only -t job_runs` → restore, SEQUENCE SET 포함) | 0.1초 |
+- 비교(`scripts/cutover_fingerprint.sql`, 68항목): Homebrew 스냅샷 ↔ 복원본 — **19개 테이블 행 수·시퀀스·최대 id 전부 같음**, 뷰 8·매트뷰 1·함수 12·트리거 5·인덱스 43·정책 15·RLS 테이블 3·FK 17·CHECK 26, HNSW 2개 valid, vector 0.8.0, 해시체인 0행, 마이그레이션 43·체크섬, 벡터 연산 0.00853986601633272, report 1 상위 3 `4:0.768132 2:0.716601 8:0.683212`, DB 권한(`datacl`) 기본 = 기본, DB 단위 설정(`pg_db_role_setting`) 양쪽 0건, `svc_pgbackrest` 시스템 함수 권한 4개, 테이블·컬럼·함수 권한, 스키마 권한, RLS 정책 본문 — **전부 같음**. 소유자만 summer → postgres(`--no-owner`, 현재 컨테이너 DB 와 같음 — 의도).
+- job_runs 이동: 682행·max run_id 683·시퀀스 683·내용 md5 원본과 같음.
+- 비교 끝난 뒤 `security_db_rehearsal` 삭제(지시서 허용). 연습 덤프는 지우지 않고 scratchpad 에 600 으로 둠.
+- **발견한 문제 1건 — 전환 전에 결정 필요**: 복원본(=Homebrew)과 **현재 컨테이너 DB 의 `job_runs` 권한이 다르다**. Homebrew 는 `security_admin` ALL(DELETE·UPDATE·TRUNCATE 포함), `security_analyst`·`security_manager` SELECT 가 있고 컨테이너는 없다. 원인: Homebrew 에서 V041 을 summer 가 적용해 `ALTER DEFAULT PRIVILEGES FOR ROLE summer`(V0xx 설계, 새 테이블마다 사람용 role 에 자동 GRANT)가 붙었고, 컨테이너는 postgres 가 적용해 안 붙었다.
+  - 전환하면(B-2) 새 `security_db` 는 Homebrew 쪽(사람용 role 권한 있음)이 된다 — 의도한 최소권한(V041: svc_jobmon·svc_healthcheck 만)과 다르다.
+  - **앞으로도 같은 문제**: 전환 뒤 V044~ 는 컨테이너에서 postgres 가 적용하므로 summer 의 기본 권한이 붙지 않는다 → 새 테이블은 사람용 role 이 못 본다(지금까지와 다른 동작).
+  - 선택지: (가) 새 마이그레이션으로 `job_runs` 의 사람용 role 권한을 명시적으로 정리 + `ALTER DEFAULT PRIVILEGES FOR ROLE postgres` 를 summer 와 같게(또는 일부러 안 두고 매 마이그레이션에서 명시 GRANT), (나) Homebrew 쪽을 그대로 받아들임. 어느 쪽이든 B 전에 정해야 "예행연습 문제 0건" 이 된다. 이번에는 바꾸지 않았다.
+- 부수 발견: macOS 와 glibc 의 `en_US.UTF-8` 정렬이 달라 `string_agg … ORDER BY` 해시가 내용이 같아도 달랐다 → 지문은 전부 `COLLATE "C"`. 함수 ACL 지문은 소유자를 `OWNER` 로 바꿔 비교.
+
+#### 문서
+- `sql/RUN_ORDER.md` 「대시보드 컨테이너 · 바깥 감시 · Docker 밖 백업 사본 — 1-5A」(설정·비밀번호·감시 표·백업 사본·CI·예행연습 절차), 서비스 role 표에 `svc_dashboard`, 스케줄러 표 backup 행. README 문서 지도 3줄 + 퀵스타트 대시보드 단계를 `set_dashboard_password.py` 로(비밀번호가 셸 기록에 남던 예시 교체). `.env.example`(db-test 비밀번호 파일, 대시보드 2개). `sql/schema_dump.sql` 재생성(Homebrew 5432, V043 반영 — 전환 전이라 아직 Homebrew 기준).
+
+#### 지시서와 다르게 한 것 (이유)
+1. **B 를 시작하지 않음** — B-0 의 "24시간"(16시간 11분)과 "예행연습 문제 0건"(1건)이 미충족. 지시대로 A 까지 커밋하고 멈춤.
+2. **V043 을 커밋 전에 한 번 고침** — 5434 에 먼저 적용했더니 검증절이 "뷰 5개 DENY" 를 잡았다(뷰 안 함수 EXECUTE 는 조회 role 기준). 아직 커밋·다른 클러스터 적용 전이라 새 V044 대신 파일을 고치고, 5434 는 본문을 다시 실행(멱등) + `schema_migrations.checksum` 을 새 파일 값으로 맞췄다(drift 0). Homebrew 는 고친 파일을 정상 `migrate.py up` 으로 적용.
+3. **대시보드 전용 이미지를 따로 만들지 않고 워커 이미지 재사용** — 의존성(streamlit 등)이 이미 들어 있고 디스크가 빠듯해서(1-4 이후 13GB 까지 떨어진 적 있음). 명령·secret·권한만 다르게. 태그를 `1-5` 로 올려 scheduler 도 재생성됨(실행 중 잡 끊김 확인 못 함 — 컨테이너에 ps 없음. 재생성 뒤 alertpoll·threatlink·backup·healthcheck 정상).
+4. **entrypoint 의 볼륨 chown 반복문을 "쓰기 가능할 때만"** — dashboard 는 루트 FS 읽기 전용이라 `set -e` 에 걸려 멈춘다. scheduler 동작은 같다.
+5. **`set_dashboard_password.py --password-stdin`** — 자동 시험용(일회용 비밀번호를 화면에 띄우지 않고 넘기기 위해). 사용자 안내는 대화형만.
+6. **`_shoot_dashboard.py` 에 `SOC_DASHBOARD_SHOT_DIR`, 기본 URL 8501** — 시험 스크린샷이 저장소의 `screenshots/` 이미지를 덮어쓰지 않게(시험 이미지는 scratchpad).
+7. **dockerwatch 의 스케줄러 점검은 DB(job_runs)로** — 지시서 기준 "마지막 alertpoll 10분" 을 가장 정확히 보는 곳. 쓰기 권한 없는 `svc_healthcheck` 를 쓰고 plist 에는 파일 경로만. DB 가 안 되면 FAIL 사유에 오류가 찍힌다.
+8. **WARN 단계 추가** — healthcheck.py 에는 OK/FAIL/SKIP 만 있어 디스크 "경고/위험" 을 표현하려고 decide 를 확장(하루 1번 + 악화 시 재알림).
+9. **워커 Dockerfile 에 `chmod -R u=rwX,go=rX /app/scripts`** — 스모크 검사가 로컬 `scripts/kisa_scanner.py`(600)를 app 이 못 읽는 것을 잡았다. 이미지가 호스트 파일 모드에 좌우되지 않게.
+10. **`tests/test_docker_watch.py` 를 작성 직후 한 번 `.venv` pytest 로 직접 돌림** — DB 를 쓰지 않는 단위 테스트지만 "pytest 는 run_tests.sh 로만" 규칙을 글자 그대로는 어겼다. 이후 전체는 run_tests.sh 로 실행(185 passed).
+11. **예행연습에 job_runs 이동(B-2 4번)까지 포함** — 이번 전환에만 있는 단계라 시간·방법을 미리 확인했다(이름 바꾸기는 안 함).
+12. **`scripts/cutover_fingerprint.sql` 을 저장소에 추가** — B-2 3번 비교를 예행연습과 똑같이 하려고.
+13. **「현재 상태」 전체 갱신과 README 퀵스타트의 compose 전환은 1-5B 로 미룸** — 지시서 C 는 "1단계가 끝났으므로" 라고 했는데 전환 전이라 1단계가 끝나지 않았고, 운영 DB 가 아직 Homebrew 라 지금 compose 기준으로 쓰면 사실과 다르다. 이번에는 1-5A 한 줄만 추가.
+14. **시험 알림 2건** — dockerwatch 실제 감지 시험에서 FAIL 1건·복구 1건이 맥 팝업과 Discord 로 갔다(감시 대상 이름 `security-db-watchtest` 로 시험임이 드러남).
+
+#### 사용자가 할 일
+- 대시보드 비밀번호: `python scripts/set_dashboard_password.py` → `.env` 에 `DASHBOARD_AUTH_HASH_SECRET_FILE=./secrets/dashboard_auth_hash` → `docker compose up -d --force-recreate dashboard`.
+- 전환 전 결정: 위 A-5 의 `job_runs` 권한·기본 권한 처리 방향.
+- (1-4 에서 이어짐) `secrets/pgbackrest_cipher` 를 비밀번호 관리자에 보관.
 
 ### 2026-12-23 KST — 운영기반(1-4): pgBackRest 백업 컨테이너 + WAL 보관 + PITR 드릴(V042)
 

@@ -27,7 +27,8 @@ case "$JOB" in
     threatlink)     ROLE=svc_threatlink;   LIMIT=900;  CMD=("$PY" "$S/event_threat_linker.py") ;;
     synth)          ROLE=svc_event_ingest; LIMIT=300;  CMD=("$PY" "$S/generate_synthetic_events.py") ;;
     healthcheck)    ROLE=svc_healthcheck;  LIMIT=300;  CMD=("$PY" "$S/healthcheck.py" --backup-dir "${BACKUP_DIR:-/backups}") ;;
-    backup)         ROLE=svc_backup;       LIMIT=3600; CMD=(/bin/bash "$S/backup_scheduled.sh") ;;
+    # 덤프는 평문 — 1-5 부터 맥 폴더(db_backups/container)에 바로 쓰므로 파일이 600 으로 생기게 umask 077
+    backup)         ROLE=svc_backup;       LIMIT=3600; CMD=(/bin/bash -c 'umask 077 && exec /bin/bash "$0"' "$S/backup_scheduled.sh") ;;
     auditverify)    ROLE=svc_auditverify;  LIMIT=1800; CMD=(/bin/bash "$S/verify_audit_chain.sh") ;;
     nvd_sync)       ROLE=svc_nvd;          LIMIT=3600; CMD=("$PY" "$S/nvd_sync.py") ;;
     epss)           ROLE=svc_epss;         LIMIT=900;  CMD=("$PY" "$S/epss_sync.py") ;;

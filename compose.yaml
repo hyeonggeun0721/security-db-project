@@ -5,7 +5,7 @@
 # 1-3: 워커/스케줄러 `scheduler`(supercronic) — **그림자 운영**: 모든 잡이 컨테이너 db 를 대상으로 돈다.
 #      Homebrew DB + launchd 7종은 그대로(실제 전환은 1-5).
 # 1-4: `db` 에 WAL 보관(pgBackRest archive-push), 백업 전용 `backup`(pgBackRest + PITR 드릴, 네트워크 없음).
-#      이후 단계에서 대시보드를 추가한다.
+# 1-5: SOC 대시보드 `dashboard`(읽기 전용 svc_dashboard, 127.0.0.1 만) + 바깥 감시(launchd dockerwatch, 이 파일 밖).
 #
 # 준비:  bash scripts/gen_dev_certs.sh      # deploy/certs/ (개발용 자체 서명, 커밋 금지)
 #        cp .env.example .env 후 POSTGRES_PASSWORD 등 채우기   # .env 커밋 금지
@@ -101,12 +101,16 @@ services:
     container_name: security-db-postgres-test
     environment:
       POSTGRES_USER: postgres
-      POSTGRES_PASSWORD: ${PG_TEST_PASSWORD:?.env 에 PG_TEST_PASSWORD 를 넣어야 한다}
+      # 1-5: 환경변수 대신 secret 파일(docker inspect 에 안 남게). scripts/run_tests.sh 가 없으면 만든다(600)
+      POSTGRES_PASSWORD_FILE: /run/secrets/pg_test_password
       POSTGRES_INITDB_ARGS: --auth=scram-sha-256
       TZ: Asia/Seoul
     command: ["postgres", "-c", "config_file=/etc/postgresql/postgresql.conf", "-c", "cluster_name=security_db_test"]
     ports:
       - "127.0.0.1:${PG_TEST_PORT:-5435}:5432"
+    secrets:
+      - source: pg_test_password
+        target: pg_test_password
     tmpfs:
       - /var/lib/postgresql/data:size=1g
     volumes:
@@ -165,7 +169,7 @@ services:
     build:
       context: .
       dockerfile: deploy/worker/Dockerfile
-    image: security-db/worker:1-4
+    image: security-db/worker:1-5
     container_name: security-db-scheduler
     restart: unless-stopped
     depends_on:
@@ -195,13 +199,74 @@ services:
       - /run/app:mode=0700
     volumes:
       - hfcache:/hfcache          # 임베딩 모델 캐시(HF_HUB_OFFLINE=1). 처음 한 번 호스트 캐시에서 채움
-      - backups:/backups          # backup 잡의 pg_dump 결과 (1-4 pgBackRest 전까지)
+      # backup 잡의 pg_dump 결과(1-5): Docker.raw 밖, 맥 폴더에 둔다 — pgBackRest 저장소와 한 파일에 같이 잃지 않게.
+      # 덤프는 평문이므로 폴더 700·파일 600(run_job.sh 가 backup 잡에 umask 077). 옛 볼륨 `backups` 는 지우지 않고 남겨 둔다
+      - ./db_backups/container:/backups
       - workerstate:/app/logs     # 헬스체크 상태·로그, alerts.log, audit_verify.log
     logging:
       driver: json-file
       options:
         max-size: "10m"
         max-file: "5"
+
+  # SOC 대시보드 (1-5) — 워커 이미지 재사용(streamlit 포함), 명령만 다르다. 비root(app), 127.0.0.1 에만 공개.
+  # DB 는 읽기 전용 svc_dashboard(V043) 한 줄짜리 pgpass 만 받는다 — 다른 서비스 role 비밀번호·웹훅은 넘기지 않는다.
+  # 로그인 해시가 없으면(자리표시 파일) 대시보드는 열리지 않는다(fail-closed). 설정: scripts/set_dashboard_password.py
+  dashboard:
+    image: security-db/worker:1-5
+    container_name: security-db-dashboard
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    command:
+      - streamlit
+      - run
+      - /app/scripts/soc_dashboard.py
+      - --server.address=0.0.0.0
+      - --server.port=8501
+      - --server.headless=true
+      - --browser.gatherUsageStats=false
+      - --server.fileWatcherType=none
+    environment:
+      TZ: Asia/Seoul
+      PGHOST: db
+      PGPORT: "5432"
+      PGDATABASE: security_db
+      PGSSLMODE: verify-full
+      PGSSLROOTCERT: /run/app/ca.crt
+      PGPASSFILE: /run/app/pgpass
+      SOC_DASHBOARD_DB_USER: svc_dashboard
+      SOC_DASHBOARD_AUTH_HASH_FILE: /run/app/dashboard_auth_hash
+    ports:
+      - "127.0.0.1:${DASHBOARD_PORT:-8501}:8501"
+    secrets:
+      - source: pgpass_dashboard
+        target: pgpass
+      - source: db_ca_crt
+        target: ca_crt
+      - source: dashboard_auth_hash
+        target: dashboard_auth_hash
+    read_only: true
+    tmpfs:
+      - /run/app:mode=0700
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+    cap_drop: [ALL]
+    # entrypoint(root)가 secrets 를 app 소유로 복사(CHOWN·DAC_OVERRIDE·FOWNER)하고 app 으로 내려가는(SETUID·SETGID) 데만 필요
+    cap_add: [CHOWN, DAC_OVERRIDE, FOWNER, SETUID, SETGID]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8501/_stcore/health', timeout=4)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
 
 secrets:
   # 서비스 role 비밀번호 — localhost:5434 의 secrets/pgpass 에서 주소만 db:5432 로 파생(값 동일)
@@ -216,12 +281,22 @@ secrets:
   # 컨테이너 db 관리자(postgres) 비밀번호 — .env 의 POSTGRES_PASSWORD 와 같은 값(호스트 도구용 .env 와 병행)
   postgres_password:
     file: ./secrets/postgres_password
+  # db-test 관리자 비밀번호(1-5) — 일회용 클러스터용. run_tests.sh 가 없으면 .env 의 PG_TEST_PASSWORD 또는 새 난수로 만든다
+  pg_test_password:
+    file: ${PG_TEST_PASSWORD_FILE:-./secrets/pg_test_password}
   # pgBackRest 저장소 암호화 키(1-4). 잃으면 백업 전체 복구 불가 — 비밀번호 관리자에 따로 보관
   pgbackrest_cipher:
     file: ./secrets/pgbackrest_cipher
   # backup 컨테이너용: svc_pgbackrest·svc_jobmon 두 줄만(유닉스 소켓 → host 는 localhost)
   pgpass_backup:
     file: ./secrets/pgpass_backup
+  # dashboard 컨테이너용: svc_dashboard 한 줄만(1-5, --derive-roles svc_dashboard)
+  pgpass_dashboard:
+    file: ./secrets/pgpass_dashboard
+  # 대시보드 로그인 bcrypt 해시(1-5): scripts/set_dashboard_password.py 로 secrets/dashboard_auth_hash 를 만들고 .env 에
+  # DASHBOARD_AUTH_HASH_SECRET_FILE=./secrets/dashboard_auth_hash. 없으면 빈 자리표시 파일 → 대시보드가 열리지 않음
+  dashboard_auth_hash:
+    file: ${DASHBOARD_AUTH_HASH_SECRET_FILE:-./deploy/worker/no_dashboard_auth_hash}
 
 volumes:
   pgdata:

@@ -277,3 +277,76 @@ def test_v042_svc_pgbackrest_has_backup_functions_only(su):
                "SELECT rolpassword FROM pg_authid", "SELECT pg_read_binary_file('global/pg_control')",
                "SELECT pg_reload_conf()", "CREATE TABLE public.pytest_pgbr_probe (x int)"):
         assert_denied(su, "svc_pgbackrest", st)
+
+
+# ---------------------------------------------------------------------------
+# V043 — 대시보드 전용 읽기 전용 role (1-5)
+# ---------------------------------------------------------------------------
+# soc_dashboard.py 가 실제로 내는 쿼리와 같은 형태(합성 데이터 필터 포함)
+DASHBOARD_QUERIES = [
+    "SELECT count(*) FROM security_events WHERE description LIKE '[SIM]%'",
+    "SELECT count(*) FROM responses WHERE action_taken LIKE '[SIM]%'",
+    "SELECT count(*) FROM security_events WHERE status='OPEN' AND coalesce(description,'') NOT LIKE '[SIM]%'",
+    "SELECT count(*) FROM vw_asset_risk_score WHERE risk_label='CRITICAL'",
+    "SELECT count(*) FROM audit_log WHERE NOT (table_name='security_events' AND row_pk::int IN "
+    "(SELECT event_id FROM security_events WHERE description LIKE '[SIM]%')) AND NOT (table_name='responses' "
+    "AND row_pk::int IN (SELECT response_id FROM responses WHERE action_taken LIKE '[SIM]%'))",
+    "SELECT severity, count(*) FROM security_events GROUP BY severity",
+    "SELECT COALESCE(v.attack_tactic, '(미매핑)'), count(*) FROM security_events e "
+    "LEFT JOIN vulnerabilities v ON v.vuln_id = e.vuln_id GROUP BY 1",
+    "SELECT asset_name, department, importance_level, open_vuln_count, max_open_cvss, risk_score, risk_label "
+    "FROM vw_asset_risk_score",
+    "SELECT date_trunc('day', detected_at)::date, count(*) FROM security_events GROUP BY 1",
+    "SELECT * FROM vw_cvss_severity_mismatch",
+    "SELECT * FROM vw_cvss_nvd_mismatch",
+    "SELECT * FROM vw_priority_vulnerabilities",
+    "SELECT changed_at, table_name, operation, row_pk, changed_by FROM audit_log "
+    "ORDER BY changed_at DESC, audit_id DESC LIMIT 20",
+    "SELECT tr.report_id, tr.title, tr.related_event_id, left(coalesce(e.description,''), 55), e.detected_at, "
+    "EXISTS (SELECT 1 FROM event_threat_matches m WHERE m.match_type = 'THREAT_REPORT' "
+    "AND m.event_id = tr.related_event_id AND m.matched_report_id = tr.report_id) "
+    "FROM threat_reports tr LEFT JOIN security_events e ON e.event_id = tr.related_event_id "
+    "WHERE tr.related_event_id IS NOT NULL",
+    "SELECT m.event_id, e.detected_at, e.severity, m.matched_report_title, m.matched_event_description, m.similarity "
+    "FROM vw_event_threat_matches m JOIN security_events e ON e.event_id = m.event_id "
+    "WHERE m.match_type = 'PAST_EVENT' ORDER BY m.similarity DESC LIMIT 15",
+    "SELECT cve_id, matched_keywords, nvd_cvss_score, nvd_severity, nvd_published_date::date, review_status "
+    "FROM nvd_watch_candidates",
+]
+
+
+def test_v043_svc_dashboard_is_read_only_login_role(su):
+    cur = su.cursor()
+    cur.execute("SELECT rolsuper, rolcreatedb, rolcreaterole, rolreplication, rolbypassrls, rolcanlogin, "
+                "'default_transaction_read_only=on' = ANY(rolconfig) FROM pg_roles WHERE rolname = 'svc_dashboard'")
+    assert cur.fetchone() == (False, False, False, False, False, True, True)
+    cur.execute("SELECT count(*) FROM information_schema.role_table_grants "
+                "WHERE grantee = 'svc_dashboard' AND privilege_type <> 'SELECT'")
+    assert cur.fetchone()[0] == 0
+    cur.execute("SELECT count(*) FROM information_schema.role_column_grants "
+                "WHERE grantee = 'svc_dashboard' AND privilege_type <> 'SELECT'")
+    assert cur.fetchone()[0] == 0
+    su.rollback()
+
+
+@pytest.mark.parametrize("query", DASHBOARD_QUERIES, ids=range(len(DASHBOARD_QUERIES)))
+def test_v043_svc_dashboard_runs_every_dashboard_query(su, query):
+    run_as(su, "svc_dashboard", query)
+
+
+@pytest.mark.parametrize("statement", [
+    "SELECT * FROM security_events LIMIT 1",              # 임베딩·원본 컬럼
+    "SELECT row_hash, old_data FROM audit_log LIMIT 1",   # 해시·변경값
+    "SELECT count(*) FROM assets",
+    "SELECT count(*) FROM alert_log",
+    "SELECT count(*) FROM job_runs",
+    "SELECT count(*) FROM staff",
+    "UPDATE security_events SET status = status",
+    "INSERT INTO audit_log (table_name, row_pk, operation) VALUES ('x', '1', 'INSERT')",
+    "DELETE FROM responses",
+    "UPDATE nvd_watch_candidates SET review_status = review_status",
+    "CREATE TABLE public.pytest_dash_probe (x int)",
+    "CREATE ROLE pytest_dash_role_probe",
+])
+def test_v043_svc_dashboard_denied_outside_dashboard(su, statement):
+    assert_denied(su, "svc_dashboard", statement)

@@ -5,7 +5,9 @@ SOC 대시보드 섹션별 스크린샷 (Playwright, 시스템 Chrome).
   export SOC_DASHBOARD_AUTH_HASH='<bcrypt 해시>'          # 대시보드 쪽 (soc_dashboard.py 로그인 게이트)
   streamlit run scripts/soc_dashboard.py --server.port 8502 --server.headless true &
   SOC_DASHBOARD_SHOOT_PW='<위 해시의 평문>' python scripts/_shoot_dashboard.py
-  → screenshots/soc_*.png. 렌더 중 Streamlit 예외 박스가 하나라도 있으면 exit 1.
+  → screenshots/soc_*.png (SOC_DASHBOARD_SHOT_DIR 로 다른 폴더 지정 가능 — 시험 때 저장소 이미지를 덮지 않게).
+  렌더 중 Streamlit 예외 박스가 하나라도 있거나 9개 섹션 중 하나라도 못 찾으면 exit 1.
+  컨테이너(1-5): SOC_DASHBOARD_URL=http://127.0.0.1:8501/ (기본값)
 """
 import os
 import pathlib
@@ -13,8 +15,9 @@ import sys
 
 from playwright.sync_api import sync_playwright
 
-OUT = pathlib.Path(__file__).resolve().parent.parent / "screenshots"; OUT.mkdir(exist_ok=True)
-URL = os.environ.get("SOC_DASHBOARD_URL", "http://localhost:8502/")
+OUT = pathlib.Path(os.environ.get("SOC_DASHBOARD_SHOT_DIR")
+                   or pathlib.Path(__file__).resolve().parent.parent / "screenshots"); OUT.mkdir(exist_ok=True)
+URL = os.environ.get("SOC_DASHBOARD_URL", "http://127.0.0.1:8501/")
 PW = os.environ.get("SOC_DASHBOARD_SHOOT_PW")   # 로그인 게이트(V037) 통과용 — 코드/파일에 두지 않는다
 
 failed = []

@@ -8,6 +8,7 @@ name: migrate-check
 #     cluster_name 을 확인한 뒤 스크래치 DB(security_db_pytest)를 만들어 검증한다. 로컬과 같은 경로.
 # 접속은 로컬과 같이 scram + TLS(sslmode=verify-full, CI 에서 만든 일회용 자체 서명 인증서).
 #
+# (3) 워커 이미지(1-5)도 빌드하고 scripts/ci_worker_smoke.sh 로 crontab 문법·스크립트 import·비root 를 확인한다.
 # 범위: 이미지 빌드 + 스키마 재현성 + pytest. sentence-transformers 임베딩 모델 로딩/다운로드가 필요한
 #       스크립트(event_threat_linker.py 등)는 CI 에서 실행하지 않는다(너무 무겁다).
 
@@ -40,8 +41,19 @@ jobs:
           echo "PG_TEST_PORT=5435" >> "$GITHUB_ENV"
           bash scripts/gen_dev_certs.sh
 
+      - name: db-test 비밀번호 secret 파일 (1-5 — 환경변수 대신 파일)
+        run: |
+          mkdir -p secrets
+          ( umask 077; python3 -c 'import os,sys; sys.stdout.write(os.environ["PG_TEST_PASSWORD"])' > secrets/pg_test_password )
+
       - name: 자체 DB 이미지 빌드 (postgres 15.20 + pgvector 0.8.0)
         run: docker compose --profile test build db-test
+
+      # 워커 이미지(스케줄러·대시보드 공용, 1-5): 빌드 + crontab 문법(supercronic -test) + scripts 컴파일·import + 비root
+      - name: 워커 이미지 빌드 + 점검 (deploy/worker/Dockerfile)
+        run: |
+          docker compose build scheduler
+          bash scripts/ci_worker_smoke.sh "$(grep -E '^    image: security-db/worker:' compose.yaml | head -1 | awk '{print $2}')"
 
       - uses: actions/setup-python@v5
         with:

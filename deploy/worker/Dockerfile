@@ -1,7 +1,7 @@
-# security_db 워커/스케줄러 이미지 (1-3) — python 3.11 + requirements.lock + supercronic
+# security_db 워커/스케줄러/대시보드 이미지 (1-3, 1-5 대시보드 공용) — python 3.11 + requirements.lock + supercronic
 #
 # 빌드(저장소 루트가 컨텍스트, .dockerignore 가 secrets/.env/덤프/로그를 막는다):
-#   docker compose build scheduler
+#   docker compose build scheduler      # dashboard 도 같은 이미지(security-db/worker:<단계>)를 쓴다
 # 실행: compose.yaml 의 scheduler — entrypoint 가 secrets 를 /run/app 으로 복사하고 app(비root)으로 supercronic 실행
 ARG PY_IMAGE=python:3.11-slim-bookworm@sha256:239247b4474bd06f64928957080b8b3f0e6b889288c1d1c9cbe77ad489628254
 FROM ${PY_IMAGE}
@@ -59,7 +59,8 @@ WORKDIR /app
 COPY --chown=root:root scripts/ /app/scripts/
 COPY --chown=root:root deploy/worker/crontab /app/crontab
 COPY --chown=root:root deploy/worker/entrypoint.sh /usr/local/bin/entrypoint.sh
-RUN chmod 755 /usr/local/bin/entrypoint.sh /app/scripts/*.sh
+# 권한을 호스트 파일 모드와 무관하게 고정(1-5: 로컬에 600 인 파일이 있으면 app 이 못 읽던 문제 — ci_worker_smoke.sh 가 잡음)
+RUN chmod -R u=rwX,go=rX /app/scripts /app/crontab && chmod 755 /usr/local/bin/entrypoint.sh /app/scripts/*.sh
 
 ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]
 CMD ["supercronic", "-passthrough-logs", "/app/crontab"]

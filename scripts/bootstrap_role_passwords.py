@@ -45,6 +45,9 @@ bootstrap_role_passwords.py — 운영 role 6종의 비밀번호를 암호학적
   # 일부 role 만 (1-4 backup 컨테이너: 유닉스 소켓은 pgpass 의 host 가 localhost)
   python3 scripts/bootstrap_role_passwords.py --derive-pgpass localhost:5434 localhost:5432 \
       --derive-roles svc_pgbackrest svc_jobmon --pgpass-file secrets/pgpass --derive-out secrets/pgpass_backup
+  # 1-5 dashboard 컨테이너: svc_dashboard 한 줄만
+  python3 scripts/bootstrap_role_passwords.py --derive-pgpass localhost:5434 db:5432 \
+      --derive-roles svc_dashboard --pgpass-file secrets/pgpass --derive-out secrets/pgpass_dashboard
 
   기본은 파일로 저장하지 않는다. 출력된 비밀번호를 즉시 비밀번호 관리자(1Password 등)에
   넣어야 하며, 스크립트를 다시 돌리기 전에는 재조회할 수 없다.
@@ -82,6 +85,7 @@ SERVICE_ROLES = [
     "svc_jobmon",        # V041 잡 실행 기록(job_runs)
     "svc_backup",        # V041 pg_dump 전용(1-4 pgBackRest 전까지)
     "svc_pgbackrest",    # V042 pgBackRest 전용(backup 컨테이너, 유닉스 소켓)
+    "svc_dashboard",     # V043 SOC 대시보드 읽기 전용(dashboard 컨테이너)
 ]
 
 DB_NAME = os.environ.get("PGDATABASE", "security_db")

@@ -1,0 +1,49 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <!-- 1-5: Docker 바깥 감시. 헬스체크가 Docker 안에서 돌아 Docker 가 멈추면 알림도 멈추기 때문에 맥에 하나 남긴다.
+         알리기만 한다(자동 재시작 없음). 전환(1-5B) 때 launchd 7종을 내려도 이것은 남긴다. -->
+    <key>Label</key>
+    <string>com.security-db.dockerwatch</string>
+
+    <key>ProgramArguments</key>
+    <array>
+        <string>/Users/summer/security_db_project/.venv/bin/python</string>
+        <string>/Users/summer/security_db_project/scripts/docker_watch.py</string>
+    </array>
+
+    <!-- 5분마다 + 로그인 시 1회 -->
+    <key>StartInterval</key>
+    <integer>300</integer>
+
+    <key>RunAtLoad</key>
+    <true/>
+
+    <!-- 비밀값은 넣지 않는다 — 파일 경로만(PGPASSFILE, 웹훅 파일). 이 잡 전용 환경이라 셸에 export 하지 않는다 -->
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>PATH</key>
+        <string>/Users/summer/security_db_project/.venv/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+        <key>PGHOST</key>
+        <string>localhost</string>
+        <key>PGPORT</key>
+        <string>5434</string>
+        <key>PGDATABASE</key>
+        <string>security_db</string>
+        <key>PGSSLMODE</key>
+        <string>verify-full</string>
+        <key>PGSSLROOTCERT</key>
+        <string>/Users/summer/security_db_project/deploy/certs/ca.crt</string>
+        <key>PGPASSFILE</key>
+        <string>/Users/summer/security_db_project/secrets/pgpass</string>
+        <key>DISCORD_WEBHOOK_URL_FILE</key>
+        <string>/Users/summer/security_db_project/secrets/discord_webhook_url</string>
+    </dict>
+
+    <key>StandardOutPath</key>
+    <string>/Users/summer/Library/Logs/security-db-dockerwatch.out.log</string>
+    <key>StandardErrorPath</key>
+    <string>/Users/summer/Library/Logs/security-db-dockerwatch.err.log</string>
+</dict>
+</plist>

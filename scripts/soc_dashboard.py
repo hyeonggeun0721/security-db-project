@@ -1,24 +1,23 @@
 """
 soc_dashboard.py - security_db SOC 대시보드 (Streamlit + psycopg2 + plotly.graph_objects)
 
-■ 로그인 게이트 (앱 레벨 방어; DB 레벨 RBAC(security_manager)는 그대로 유지 = defense in depth)
-    사전 준비:  pip install bcrypt --break-system-packages
-    해시 생성:  python3 -c "import bcrypt; print(bcrypt.hashpw(b'비밀번호', bcrypt.gensalt()).decode())"
-    실행 전 설정:  export SOC_DASHBOARD_AUTH_HASH='<위에서 생성한 bcrypt 해시>'
-    - 비밀번호는 bcrypt 해시로만 다룬다(평문 비교 없음). 해시는 환경변수로만 주입, 코드에 넣지 않는다.
-    - SOC_DASHBOARD_AUTH_HASH 가 없으면 대시보드를 열지 않고 에러 후 중단한다(fail-closed).
+■ 로그인 게이트 (앱 레벨 방어; DB 레벨 최소권한(svc_dashboard, V043)과 함께 = defense in depth)
+    비밀번호 설정(사용자가 직접 입력, 해시만 저장):
+        python scripts/set_dashboard_password.py          # → secrets/dashboard_auth_hash (600)
+    해시 주입: SOC_DASHBOARD_AUTH_HASH_FILE(파일 경로, 컨테이너는 compose secret) 또는 SOC_DASHBOARD_AUTH_HASH(값).
+    - 비밀번호는 bcrypt 해시로만 다룬다(평문 비교 없음). 해시는 코드에 넣지 않는다.
+    - 해시가 없으면 대시보드를 열지 않고 에러 후 중단한다(fail-closed).
 
-실행:
-    export SOC_DASHBOARD_AUTH_HASH='...'
-    streamlit run soc_dashboard.py
-    # 헤드리스: streamlit run soc_dashboard.py --server.headless true --server.port 8502
+실행 (1-5 부터 컨테이너가 기본):
+    docker compose up -d dashboard        # http://127.0.0.1:8501 (sql/RUN_ORDER.md 「대시보드 컨테이너」)
+    # 호스트에서 직접(개발용):
+    SOC_DASHBOARD_AUTH_HASH_FILE=secrets/dashboard_auth_hash streamlit run scripts/soc_dashboard.py
 
-DB 접속 계정 = security_manager :
-    security_events / responses 에는 RLS(p_events_dept_scope 등)가 걸려 있어서
-    부서 역할(dept_infra/dev/sales)로 붙으면 "그 부서 자산에서 난 이벤트/대응"만 보인다.
-    SOC 대시보드는 전사(全社) 현황을 봐야 하므로, RBAC 상 전체 SELECT 권한이 있고
-    p_events_rbac_all / p_responses_rbac_all 정책으로 RLS를 우회하는 security_manager 로
-    접속한다. (security_manager 는 쓰기 권한이 없어 읽기 전용 대시보드에 딱 맞다.)
+DB 접속 계정 = SOC_DASHBOARD_DB_USER (컨테이너: svc_dashboard, 기본값은 사람용 security_manager):
+    svc_dashboard(V043)는 이 파일의 쿼리가 읽는 컬럼·뷰만 SELECT 할 수 있고 쓰기 권한이 하나도 없다
+    (default_transaction_read_only=on). security_events / responses 의 RLS 는 SELECT 전용 정책
+    p_events_svc_dashboard / p_responses_svc_dashboard 로 전사 조회한다.
+    쿼리를 추가하면 V043 의 GRANT 와 tests/test_service_roles.py 의 DASHBOARD_QUERIES 도 함께 고친다.
 
 참고: 이 환경의 plotly.express 는 xarray/구버전 numpy 충돌로 import 불가라
       plotly.graph_objects 로 직접 그린다.
@@ -33,8 +32,7 @@ import psycopg2
 import plotly.graph_objects as go
 import streamlit as st
 
-# 로컬 trust 인증이라 비밀번호 불필요. 운영에서 비밀번호 인증으로 전환하면
-# 코드에 넣지 말고 PGPASSWORD 환경변수나 ~/.pgpass(chmod 600) 로 주입한다.
+# 비밀번호는 코드에 넣지 않는다 — 컨테이너는 PGPASSFILE(compose secret → /run/app/pgpass) + PGSSLMODE 등 libpq 환경변수.
 DB_DSN = dict(
     dbname=os.environ.get("PGDATABASE", "security_db"),
     user=os.environ.get("SOC_DASHBOARD_DB_USER", "security_manager"),
@@ -48,19 +46,30 @@ st.set_page_config(page_title="security_db SOC 대시보드", layout="wide")
 
 # =====================================================================
 # 로그인 게이트 — DB 접속/쿼리가 실행되기 전에 여기서 차단한다.
-#   · 앱 레벨 방어. DB 레벨 RBAC(security_manager)는 그대로 유지 → defense in depth.
-#   · 비밀번호는 bcrypt 해시로만 비교. 해시는 SOC_DASHBOARD_AUTH_HASH 환경변수로만 주입.
+#   · 앱 레벨 방어. DB 레벨 최소권한(svc_dashboard)은 그대로 → defense in depth.
+#   · 비밀번호는 bcrypt 해시로만 비교. 해시는 파일(SOC_DASHBOARD_AUTH_HASH_FILE) 또는 환경변수로만 주입.
 #   · 해시 미설정 시 fail-closed (그냥 열어주지 않는다).
 # =====================================================================
-_AUTH_HASH = os.environ.get("SOC_DASHBOARD_AUTH_HASH")
+def _load_auth_hash():
+    path = os.environ.get("SOC_DASHBOARD_AUTH_HASH_FILE")
+    if path:
+        try:
+            with open(path, encoding="utf-8") as f:
+                return f.read().strip() or None
+        except OSError:
+            return None
+    return os.environ.get("SOC_DASHBOARD_AUTH_HASH") or None
+
+
+_AUTH_HASH = _load_auth_hash()
 
 if not _AUTH_HASH:
     st.error(
-        "SOC_DASHBOARD_AUTH_HASH 환경변수가 설정되지 않았습니다 — 아래 명령으로 해시를 "
-        "생성한 뒤 설정하세요:\n\n"
+        "로그인 비밀번호가 설정되지 않아 대시보드를 열지 않습니다 — 호스트에서 아래 명령으로 "
+        "비밀번호를 정한 뒤 대시보드를 다시 시작하세요:\n\n"
         "```\n"
-        "python3 -c \"import bcrypt; print(bcrypt.hashpw(b'비밀번호', bcrypt.gensalt()).decode())\"\n"
-        "export SOC_DASHBOARD_AUTH_HASH='<생성된 해시>'\n"
+        "python scripts/set_dashboard_password.py\n"
+        "docker compose up -d --force-recreate dashboard\n"
         "```"
     )
     st.stop()
@@ -72,7 +81,7 @@ if not st.session_state.get("authenticated", False):
         try:
             _ok = bcrypt.checkpw(_pw.encode("utf-8"), _AUTH_HASH.encode("utf-8"))
         except ValueError:
-            st.error("SOC_DASHBOARD_AUTH_HASH 형식이 올바르지 않습니다 (bcrypt 해시가 아님).")
+            st.error("로그인 해시 형식이 올바르지 않습니다 (bcrypt 해시가 아님).")
             _ok = False
         if _ok:
             st.session_state["authenticated"] = True
@@ -168,7 +177,7 @@ _AUD_W = "" if include_sim else (
     "   AND NOT (table_name='responses' AND row_pk::int IN "
     "(SELECT response_id FROM responses WHERE action_taken LIKE '[SIM]%'))")
 
-st.caption(f"접속 계정: `security_manager` (RLS 우회 · 읽기 전용) · "
+st.caption(f"접속 계정: `{DB_DSN['user']}` (전사 조회 · 읽기 전용) · "
            f"합성데이터 {'포함' if include_sim else '제외'} · "
            f"새로고침 {pd.Timestamp.now():%Y-%m-%d %H:%M:%S}")
 
