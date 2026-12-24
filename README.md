@@ -47,41 +47,54 @@ V001 의 핵심 6개 테이블과 관계다: `assets`(자산) · `vulnerabilitie
 
 ## 사전 요구사항
 
-- **PostgreSQL 15+** 와 **pgvector** 확장 (`CREATE EXTENSION vector;` 가능해야 함).
-  로컬 개발은 Homebrew `postgresql@15`(pin) + pgvector **소스 빌드**로 검증됨. Homebrew `pgvector`
-  포뮬러는 다른 PostgreSQL 메이저 버전을 끌어오므로 쓰지 않는다 — 설치·업그레이드 후에는
-  `bash scripts/rebuild_pgvector.sh` (절차: [`sql/RUN_ORDER.md`](sql/RUN_ORDER.md) 「PostgreSQL 업그레이드 절차」).
-- **Python 3.11** — 프로젝트 전용 가상환경 `.venv` 에서만 쓴다(로컬은 Homebrew `python@3.11`, pin).
-  정확한 버전은 `requirements.lock`(로컬 `pip freeze`)으로 고정하고 CI 도 같은 lock 으로 설치한다.
-  임베딩 스크립트는 `sentence-transformers` + PyTorch 를 쓰므로 메모리 여유 권장.
-- `psql` 이 `PATH` 에 있어야 한다 (`scripts/migrate.py` 가 psql 래퍼다).
+- **Docker Desktop**(compose v2). 운영 DB·잡·백업·대시보드가 모두 컨테이너로 돈다(1-5B, 2026-12-25 전환).
+  DB 이미지는 자체 빌드 `security-db/postgres:15.20-pgvector0.8.0-pgbackrest2.60.2`(공식 postgres 15.20 digest 고정 + pgvector 0.8.0 + pgBackRest 2.60.2).
+- **Python 3.11** — 호스트 쪽 도구(`migrate.py`, 비밀번호 설정, 테스트 실행)는 프로젝트 전용 `.venv` 에서만 쓴다(로컬은 Homebrew `python@3.11`, pin).
+  정확한 버전은 `requirements.lock` 으로 고정하고 워커 이미지·CI 도 같은 lock 으로 설치한다.
+- 호스트에 `psql`·`pg_dump` 15 가 `PATH` 에 있어야 한다(`scripts/migrate.py` 가 psql 래퍼다). 이 맥은 Homebrew `postgresql@15`.
+  Homebrew 서버(5432)는 다른 DB 때문에 계속 돌지만, 이 프로젝트의 `security_db` 는 **읽기 전용으로 잠긴 전환 전 사본**이다.
 
 ---
 
-## 5분 퀵스타트
+## 5분 퀵스타트 (`docker compose`)
+
+> 포트: 운영 DB **127.0.0.1:5434**(scram + TLS verify-full). 셸에 `PGPORT`/`PGHOST` 를 전역 export 하지 말고 명령마다 앞에 붙인다.
+> 설정 없이 스크립트를 돌리면 libpq 기본값으로 5432(Homebrew, 읽기 전용)에 붙는다 — [`sql/RUN_ORDER.md`](sql/RUN_ORDER.md) 맨 앞.
 
 ```bash
-# 1) DB 생성 + 확장
-createdb security_db
-psql -d security_db -c "CREATE EXTENSION IF NOT EXISTS vector;"
+# 0) 호스트 도구용 가상환경 (이후 명령은 venv 활성화 상태 기준)
+python3.11 -m venv .venv && source .venv/bin/activate
+pip install -r requirements-dev.txt -c requirements.lock
 
-# 2) 파이썬 가상환경 + 의존성 (lock 으로 버전 고정). 이후 명령은 전부 venv 활성화 상태 기준
-python3.11 -m venv .venv                 # Homebrew: "$(brew --prefix python@3.11)/bin/python3.11" -m venv .venv
-source .venv/bin/activate
-pip install -r requirements-dev.txt -c requirements.lock   # 운영 의존성 + pytest/playwright
+# 1) 비밀값 준비 — 전부 커밋 안 됨(.gitignore), 화면에 띄우지 않는다
+bash scripts/gen_dev_certs.sh                    # deploy/certs/ (개발용 자체 서명 TLS)
+cp .env.example .env                              # POSTGRES_PASSWORD 를 난수로 채움, PG_CONTAINER_PORT=5434
 
-# 3) 스키마 적용 — V001 부터 최신까지 한 흐름으로
-python3 scripts/migrate.py up
-python3 scripts/migrate.py status        # "미적용 0 · drift 0" 이면 정상
+# 2) DB 기동 + 스키마 (V001~최신)
+docker compose build
+docker compose up -d db && docker compose ps      # (healthy), 127.0.0.1:5434->5432
+C="PGHOST=localhost PGPORT=5434 PGUSER=postgres PGSSLMODE=verify-full PGSSLROOTCERT=deploy/certs/ca.crt"
+env $C python scripts/migrate.py up && env $C python scripts/migrate.py status   # "미적용 0 · drift 0"
 
-# 4) (선택·권장) 운영 role 비밀번호를 랜덤값으로 로테이션
-#    sql/V016 에 커밋돼 있던 예시 비밀번호를 무력화한다. 자세히는 아래 "보안 주의사항".
-python3 scripts/bootstrap_role_passwords.py
+# 3) role 비밀번호 — 마이그레이션의 공개 예시값을 반드시 교체 (사람용 6개 + 서비스 role)
+env $C python scripts/bootstrap_role_passwords.py --save-to-file secrets/roles_$(date +%Y%m%d).txt --no-print
+env $C python scripts/bootstrap_role_passwords.py --database security_db --service-roles \
+    --pgpass-file secrets/pgpass --pgpass-host localhost --pgpass-port 5434 --no-print
+python scripts/bootstrap_role_passwords.py --derive-pgpass localhost:5434 db:5432 \
+    --pgpass-file secrets/pgpass --derive-out secrets/pgpass_container            # 컨테이너용 주소
+#    대시보드 전용 한 줄 pgpass(secrets/pgpass_dashboard), pgBackRest 암호 키(secrets/pgbackrest_cipher)는
+#    RUN_ORDER 「대시보드 컨테이너」·「백업과 시점 복구」 참고
 
-# 5) SOC 대시보드 — 로그인 비밀번호를 직접 입력해 해시만 secrets/ 에 저장(셸 기록에 비밀번호가 남지 않게)
-python3 scripts/set_dashboard_password.py
-SOC_DASHBOARD_AUTH_HASH_FILE=secrets/dashboard_auth_hash streamlit run scripts/soc_dashboard.py
-#    컨테이너(1-5): docker compose up -d dashboard → http://127.0.0.1:8501 (sql/RUN_ORDER.md 「대시보드 컨테이너」)
+# 4) 잡·백업·대시보드
+docker compose up -d backup scheduler dashboard
+docker compose exec -u postgres backup pgbackrest --stanza=security_db stanza-create   # 처음 한 번
+docker compose exec -u postgres backup /deploy/scripts/run_job.sh pgbackrest_full
+docker compose exec -u app scheduler /app/scripts/run_job.sh healthcheck              # 8개 점검 OK 확인
+
+# 5) SOC 대시보드 로그인 비밀번호 (해시만 secrets/ 에 저장, 셸 기록에 안 남음)
+python scripts/set_dashboard_password.py
+echo 'DASHBOARD_AUTH_HASH_SECRET_FILE=./secrets/dashboard_auth_hash' >> .env
+docker compose up -d --force-recreate dashboard   # http://127.0.0.1:8501
 ```
 
 환경변수 전체 목록과 용도는 [`.env.example`](.env.example) 참고.
@@ -90,19 +103,15 @@ SOC_DASHBOARD_AUTH_HASH_FILE=secrets/dashboard_auth_hash streamlit run scripts/s
 
 ## 주요 스크립트 / 자동화
 
-`scripts/` 의 파이썬·쉘 스크립트 중 상시 도는 것은 launchd(macOS) job 7종이다. 파이썬 job 은
-전부 `/Users/summer/security_db_project/.venv/bin/python` 으로 실행한다(plist 에 절대경로). Linux 로 옮길
-때의 systemd/cron 대응은 [`sql/SYSTEMD_DEPLOYMENT_GUIDE.md`](sql/SYSTEMD_DEPLOYMENT_GUIDE.md) 참고.
+상시 도는 것은 compose 서비스 4개와 맥 launchd 감시 1개다(1-5B 전환 뒤. 그 전의 launchd 7종은 `~/Library/LaunchAgents/disabled_security_db/` 로 옮겨 둠).
 
-| launchd job | 주기 | 스크립트 | 하는 일 |
-|---|---|---|---|
-| `com.security-db.backup` | 매일 03:30 | `backup_scheduled.sh` | `pg_dump`(custom) + `pg_dumpall --roles-only`, 14일/7개 보존정책 |
-| `com.security-db.synth` | 25분마다 | `generate_synthetic_events.py` | 합성(`[SIM]`) 보안 이벤트 1~3건 생성 — 대시보드가 "살아있게" |
-| `com.security-db.threatlink` | 10분마다 | `event_threat_linker.py` | 신규 이벤트 임베딩 + `event_threat_matches` 자동 매칭 |
-| `com.security-db.auditverify` | 매일 04:00 | `verify_audit_chain.sh` | `fn_verify_audit_chain()` — 해시체인 깨지면 ALERT + 알림 |
-| `com.security-db.epsssync` | 매일 05:00 | `epss_sync.py` | FIRST.org EPSS 악용확률 재동기화 |
-| `com.security-db.alertpoll` | 2분마다 | `alert_poller.py` | 최근 CRITICAL 이벤트 / 감사체인 손상 폴링 → `alert_notifier` 발송 |
-| `com.security-db.healthcheck` | 30분마다 + 로그인 시 | `healthcheck.py` | 위 6종 잡·최신 백업·`vector` 동작·파이프라인 신선도·해시체인 점검 → 실패 시 하루 1번, 복구 시 1번 알림 |
+| 서비스 / job | 무엇 | 사용법 |
+|---|---|---|
+| `db` (`security-db-postgres`) | 운영 DB — PostgreSQL 15.20 + pgvector, scram + TLS, `127.0.0.1:5434`, WAL 보관(pgBackRest) | `RUN_ORDER.md` 「컨테이너 DB」 |
+| `scheduler` | supercronic 으로 잡 12개 — alertpoll(2분)·threatlink(10분)·synth(25분)·healthcheck(30분)·refresh_risk(매시)·archive_audit·purge_job_runs·backup(pg_dump → `db_backups/container/`)·auditverify·nvd_sync·epss·nvd_watch(매일 03:00~05:15). 잡마다 최소권한 서비스 role, 결과는 `job_runs` | `RUN_ORDER.md` 「스케줄러 컨테이너」 |
+| `backup` | pgBackRest — full(일 02:00)·diff(월~토 02:00)·check(매시)·PITR 드릴(일 01:20) | `RUN_ORDER.md` 「백업과 시점 복구」 |
+| `dashboard` | Streamlit SOC 대시보드, 읽기 전용 `svc_dashboard`, `127.0.0.1:8501` | `RUN_ORDER.md` 「대시보드 컨테이너」 |
+| launchd `com.security-db.dockerwatch` | Docker 바깥 감시(5분) — Docker 응답·컨테이너 상태·alertpoll 신선도·디스크. 알리기만 함 | `RUN_ORDER.md` 「바깥 감시」 |
 
 그 외 수동 실행 스크립트: `nvd_sync.py`(NVD CVE 적재), `kisa_scanner.py` + `import_kisa_results.py`
 (KISA U-01~U-72 설정 점검), `generate_embeddings.py`(threat_reports 임베딩),
@@ -112,7 +121,7 @@ SOC_DASHBOARD_AUTH_HASH_FILE=secrets/dashboard_auth_hash streamlit run scripts/s
 
 ## 테스트 실행
 
-`tests/` 는 pytest 회귀 스위트다(103개). 마이그레이션 검증절(`-- @migrate:verify`) 중 보안·무결성상
+`tests/` 는 pytest 회귀 스위트다(189개, 2026-12-25). 마이그레이션 검증절(`-- @migrate:verify`) 중 보안·무결성상
 중요한 것(V018 FK RESTRICT / V023 감사 해시체인 / V028 시간 무결성 / V029·V015 RLS /
 V033 제약 / V036 SIM 정리 / V037 비밀번호 로테이션 기록 / V038 alert_log / V039 서비스 role 최소권한)과
 `healthcheck.py` 판정 로직을 자동 pass/fail 로 확인한다.
@@ -121,7 +130,7 @@ V033 제약 / V036 SIM 정리 / V037 비밀번호 로테이션 기록 / V038 ale
 bash scripts/run_tests.sh                # 테스트 전용 컨테이너(db-test)를 띄우고 pytest 후 내린다 (Docker 필요)
 ```
 
-- **운영 클러스터(Homebrew 5432, 컨테이너 `db`)에서 pytest 를 직접 돌리지 않는다.** role 은 클러스터 전체
+- **운영 클러스터(컨테이너 `db`, Homebrew 5432)에서 pytest 를 직접 돌리지 않는다.** role 은 클러스터 전체
   객체라 스크래치 DB 마이그레이션이 운영 role 비밀번호를 공개된 값으로 바꾼다(1-1 에서 발견). `conftest.py` 가
   `SHOW cluster_name` 이 `security_db_test` 가 아니면 아무것도 바꾸지 않고 멈춘다.
 - 테스트 클러스터 안에서 세션마다 스크래치 DB `security_db_pytest` 를 새로 만들어(`migrate.py up --skip-verify`)
@@ -144,9 +153,9 @@ bash scripts/run_tests.sh                # 테스트 전용 컨테이너(db-test
 | `tests/` | pytest 회귀 스위트 (33개: 검증절 이관 + 헬스체크 판정 로직, DB 테스트는 스크래치 DB 전용) |
 | `.github/workflows/migrate-check.yml` | `requirements.lock` 설치 + 빈 DB 전체 마이그레이션 재현(`--skip-verify`) + drift 0 + pytest 자동 검증 (CI) |
 | `reports/prompts/` | 단계별 작업 지시서 보관 (0-1 장애복구 ~ 0-4 현재상태정리 …) |
-| `compose.yaml` | 컨테이너 DB(`db`, scram+TLS) — 1-1 부터 Homebrew DB 와 병행 운영. 사용법: `RUN_ORDER.md` 「컨테이너 DB (병행 운영)」 |
+| `compose.yaml` | 운영 구성 전체(`db`·`scheduler`·`backup`·`dashboard`, 테스트용 `db-test`) — 1-5B(2026-12-25)부터 운영. 사용법: `RUN_ORDER.md` 맨 앞 「운영 DB 는 컨테이너」 |
 | `deploy/` | 컨테이너 설정: `postgres/`(Dockerfile — postgres 15.20 + pgvector 0.8.0 자체 이미지, postgresql.conf·pg_hba.conf), `certs/`(개발용 TLS 인증서 — `scripts/gen_dev_certs.sh` 로 생성, 커밋 안 함) |
-| `deploy/worker/` · `scripts/run_job.sh` | 워커/스케줄러 컨테이너(supercronic, 1-3 그림자 운영) — 잡 표·Discord 설정: `RUN_ORDER.md` 「스케줄러 컨테이너」 |
+| `deploy/worker/` · `scripts/run_job.sh` | 워커/스케줄러 컨테이너(supercronic, 1-5B 부터 유일한 잡 실행기) — 잡 표·Discord 설정: `RUN_ORDER.md` 「스케줄러 컨테이너」 |
 | `deploy/backup/` · `scripts/pitr_drill.sh` | 백업 컨테이너(pgBackRest 2.60.2, WAL 보관, 주간 PITR 드릴, 1-4) — 사용법·장애 복구 절차·키 보관: `RUN_ORDER.md` 「백업과 시점 복구」 |
 | `scripts/soc_dashboard.py` · `scripts/set_dashboard_password.py` | SOC 대시보드 컨테이너 `dashboard`(1-5, 127.0.0.1:8501, 읽기 전용 `svc_dashboard` V043) — 비밀번호 설정: `RUN_ORDER.md` 「대시보드 컨테이너」 |
 | `scripts/docker_watch.py` · `scripts/com.security-db.dockerwatch.plist` | Docker 바깥 감시(맥 launchd 5분, 알림만) — `RUN_ORDER.md` 「바깥 감시」 |
@@ -160,12 +169,11 @@ bash scripts/run_tests.sh                # 테스트 전용 컨테이너(db-test
 
 ## 보안 주의사항
 
-- **로컬 인증은 `trust`(개발용)** 이다. `pg_hba.conf` 가 로컬/루프백을 비밀번호 없이 허용한다.
-  운영 반영 전에 반드시:
-  1. `scripts/bootstrap_role_passwords.py` 로 6개 운영 role 비밀번호를 랜덤값으로 교체
-     (`sql/V016` 에 커밋돼 있던 `<역할명>#Tmp-2026!chg` 예시 비밀번호는 **노출된 것으로 간주**한다.
-     `sql/V037` 이 이 사실을 각 role 코멘트에 기록한다).
-  2. [`sql/TLS_SSL_GUIDE.md`](sql/TLS_SSL_GUIDE.md) 절차대로 `pg_hba.conf` 를 `scram-sha-256` 으로 전환.
+- **운영 DB(컨테이너 `db`)는 scram-sha-256 + TLS(`verify-full`)만 받는다.** 비SSL 접속·trust 는 `pg_hba.conf` 에서 거부.
+  role 비밀번호는 `scripts/bootstrap_role_passwords.py` 로 랜덤값을 넣는다(`sql/V016` 등 마이그레이션에 적힌 예시 비밀번호는
+  **노출된 것으로 간주** — `sql/V037` 이 각 role 코멘트에 기록). 인증서는 개발용 자체 서명이다(장비를 옮기면 정식 CA 로 교체).
+- 전환 전 Homebrew 5432 는 로컬 `trust` 인증이다. 그 `security_db` 는 읽기 전용 잠금(`default_transaction_read_only`)뿐이라
+  **세션에서 풀 수 있다** — 실수 방지용이지 권한 경계가 아니다.
 - SOC 대시보드는 **fail-closed** 다. `SOC_DASHBOARD_AUTH_HASH`(bcrypt 해시) 환경변수가 없으면
   대시보드를 열지 않는다. 해시는 코드/저장소에 두지 말고 환경변수/시크릿 매니저로만 주입한다.
 - `.env`, `secrets/`, `db_backups/`, `*.dump`, `*.pem`/`*.key` 는 `.gitignore` 로 제외돼 있다.

@@ -2,9 +2,9 @@
 -- PostgreSQL database dump
 --
 
-\restrict NJwWhzFsqncxtAZXgYmiNju5Sm11m8eX6jhOLoMmHSR9hmkqzUKqNI0TYEqDBEV
+\restrict Gvzj7cFFnQJ2vB77ZoPsVtUfh6GPcxJioehlS9FhwIJo9M3bBEw0MvqCgumhL9C
 
--- Dumped from database version 15.20 (Homebrew)
+-- Dumped from database version 15.20 (Debian 15.20-1.pgdg12+1)
 -- Dumped by pg_dump version 15.20 (Homebrew)
 
 SET statement_timeout = 0;
@@ -461,7 +461,7 @@ CREATE TABLE public.asset_vulnerabilities (
     status character varying(15) DEFAULT 'OPEN'::character varying NOT NULL,
     scan_run_id integer,
     observed_detail text,
-    CONSTRAINT asset_vulnerabilities_status_check CHECK (((status)::text = ANY ((ARRAY['OPEN'::character varying, 'PATCHED'::character varying, 'ACCEPTED_RISK'::character varying])::text[])))
+    CONSTRAINT asset_vulnerabilities_status_check CHECK (((status)::text = ANY (ARRAY[('OPEN'::character varying)::text, ('PATCHED'::character varying)::text, ('ACCEPTED_RISK'::character varying)::text])))
 );
 
 
@@ -491,7 +491,7 @@ CREATE TABLE public.assets (
     department character varying(50),
     importance_level smallint DEFAULT 3 NOT NULL,
     created_at timestamp with time zone DEFAULT now() NOT NULL,
-    CONSTRAINT assets_asset_type_check CHECK (((asset_type)::text = ANY ((ARRAY['SERVER'::character varying, 'NETWORK'::character varying, 'APPLICATION'::character varying, 'DATABASE'::character varying, 'ENDPOINT'::character varying])::text[]))),
+    CONSTRAINT assets_asset_type_check CHECK (((asset_type)::text = ANY (ARRAY[('SERVER'::character varying)::text, ('NETWORK'::character varying)::text, ('APPLICATION'::character varying)::text, ('DATABASE'::character varying)::text, ('ENDPOINT'::character varying)::text]))),
     CONSTRAINT assets_importance_level_check CHECK (((importance_level >= 1) AND (importance_level <= 5)))
 );
 
@@ -657,7 +657,7 @@ CREATE TABLE public.event_threat_matches (
     similarity numeric(5,4) NOT NULL,
     matched_at timestamp with time zone DEFAULT now() NOT NULL,
     CONSTRAINT chk_etm_target CHECK (((((match_type)::text = 'THREAT_REPORT'::text) AND (matched_report_id IS NOT NULL) AND (matched_event_id IS NULL)) OR (((match_type)::text = 'PAST_EVENT'::text) AND (matched_event_id IS NOT NULL) AND (matched_report_id IS NULL) AND (matched_event_id <> event_id)))),
-    CONSTRAINT event_threat_matches_match_type_check CHECK (((match_type)::text = ANY ((ARRAY['THREAT_REPORT'::character varying, 'PAST_EVENT'::character varying])::text[]))),
+    CONSTRAINT event_threat_matches_match_type_check CHECK (((match_type)::text = ANY (ARRAY[('THREAT_REPORT'::character varying)::text, ('PAST_EVENT'::character varying)::text]))),
     CONSTRAINT event_threat_matches_similarity_check CHECK (((similarity >= (0)::numeric) AND (similarity <= (1)::numeric)))
 );
 
@@ -784,10 +784,10 @@ CREATE TABLE public.vulnerabilities (
     finding_ref character varying(40),
     remediation text,
     CONSTRAINT chk_vuln_scan_ident CHECK ((((source)::text <> 'SCAN'::text) OR ((cve_id IS NULL) AND (finding_ref IS NOT NULL)))),
-    CONSTRAINT chk_vuln_source CHECK (((source)::text = ANY ((ARRAY['NVD'::character varying, 'SCAN'::character varying, 'MANUAL'::character varying])::text[]))),
+    CONSTRAINT chk_vuln_source CHECK (((source)::text = ANY (ARRAY[('NVD'::character varying)::text, ('SCAN'::character varying)::text, ('MANUAL'::character varying)::text]))),
     CONSTRAINT chk_vulnerabilities_cve_id_format CHECK (((cve_id IS NULL) OR ((cve_id)::text ~ '^CVE-\d{4}-\d{4,}$'::text))),
     CONSTRAINT vulnerabilities_cvss_score_check CHECK (((cvss_score >= (0)::numeric) AND (cvss_score <= (10)::numeric))),
-    CONSTRAINT vulnerabilities_severity_check CHECK (((severity)::text = ANY ((ARRAY['LOW'::character varying, 'MEDIUM'::character varying, 'HIGH'::character varying, 'CRITICAL'::character varying])::text[])))
+    CONSTRAINT vulnerabilities_severity_check CHECK (((severity)::text = ANY (ARRAY[('LOW'::character varying)::text, ('MEDIUM'::character varying)::text, ('HIGH'::character varying)::text, ('CRITICAL'::character varying)::text])))
 );
 
 
@@ -905,8 +905,8 @@ CREATE TABLE public.nvd_cve_details (
     epss_updated_at timestamp with time zone,
     CONSTRAINT chk_epss_percentile CHECK (((epss_percentile IS NULL) OR ((epss_percentile >= (0)::numeric) AND (epss_percentile <= (1)::numeric)))),
     CONSTRAINT chk_epss_score CHECK (((epss_score IS NULL) OR ((epss_score >= (0)::numeric) AND (epss_score <= (1)::numeric)))),
-    CONSTRAINT chk_nvd_cve_details_nvd_severity CHECK (((nvd_severity IS NULL) OR ((nvd_severity)::text = ANY ((ARRAY['NONE'::character varying, 'LOW'::character varying, 'MEDIUM'::character varying, 'HIGH'::character varying, 'CRITICAL'::character varying])::text[])))),
-    CONSTRAINT nvd_cve_details_nvd_status_check CHECK (((nvd_status)::text = ANY ((ARRAY['SYNCED'::character varying, 'NOT_FOUND'::character varying, 'ERROR'::character varying, 'PENDING'::character varying])::text[])))
+    CONSTRAINT chk_nvd_cve_details_nvd_severity CHECK (((nvd_severity IS NULL) OR ((nvd_severity)::text = ANY (ARRAY[('NONE'::character varying)::text, ('LOW'::character varying)::text, ('MEDIUM'::character varying)::text, ('HIGH'::character varying)::text, ('CRITICAL'::character varying)::text])))),
+    CONSTRAINT nvd_cve_details_nvd_status_check CHECK (((nvd_status)::text = ANY (ARRAY[('SYNCED'::character varying)::text, ('NOT_FOUND'::character varying)::text, ('ERROR'::character varying)::text, ('PENDING'::character varying)::text])))
 );
 
 
@@ -961,8 +961,8 @@ CREATE TABLE public.nvd_watch_candidates (
     review_status character varying(20) DEFAULT 'NEW'::character varying NOT NULL,
     discovered_at timestamp with time zone DEFAULT now() NOT NULL,
     synced_at timestamp with time zone DEFAULT now() NOT NULL,
-    CONSTRAINT chk_nvd_watch_candidates_nvd_severity CHECK (((nvd_severity IS NULL) OR ((nvd_severity)::text = ANY ((ARRAY['NONE'::character varying, 'LOW'::character varying, 'MEDIUM'::character varying, 'HIGH'::character varying, 'CRITICAL'::character varying])::text[])))),
-    CONSTRAINT nvd_watch_candidates_review_status_check CHECK (((review_status)::text = ANY ((ARRAY['NEW'::character varying, 'REVIEWED'::character varying, 'IMPORTED'::character varying, 'IGNORED'::character varying])::text[])))
+    CONSTRAINT chk_nvd_watch_candidates_nvd_severity CHECK (((nvd_severity IS NULL) OR ((nvd_severity)::text = ANY (ARRAY[('NONE'::character varying)::text, ('LOW'::character varying)::text, ('MEDIUM'::character varying)::text, ('HIGH'::character varying)::text, ('CRITICAL'::character varying)::text])))),
+    CONSTRAINT nvd_watch_candidates_review_status_check CHECK (((review_status)::text = ANY (ARRAY[('NEW'::character varying)::text, ('REVIEWED'::character varying)::text, ('IMPORTED'::character varying)::text, ('IGNORED'::character varying)::text])))
 );
 
 
@@ -984,7 +984,7 @@ CREATE TABLE public.responses (
     action_taken text NOT NULL,
     action_date timestamp with time zone DEFAULT now() NOT NULL,
     status character varying(15) DEFAULT 'IN_PROGRESS'::character varying NOT NULL,
-    CONSTRAINT responses_status_check CHECK (((status)::text = ANY ((ARRAY['IN_PROGRESS'::character varying, 'COMPLETED'::character varying])::text[])))
+    CONSTRAINT responses_status_check CHECK (((status)::text = ANY (ARRAY[('IN_PROGRESS'::character varying)::text, ('COMPLETED'::character varying)::text])))
 );
 
 
@@ -1102,8 +1102,8 @@ CREATE TABLE public.security_events (
     status character varying(15) DEFAULT 'OPEN'::character varying NOT NULL,
     description text,
     embedding public.vector(768),
-    CONSTRAINT security_events_severity_check CHECK (((severity)::text = ANY ((ARRAY['LOW'::character varying, 'MEDIUM'::character varying, 'HIGH'::character varying, 'CRITICAL'::character varying])::text[]))),
-    CONSTRAINT security_events_status_check CHECK (((status)::text = ANY ((ARRAY['OPEN'::character varying, 'IN_PROGRESS'::character varying, 'RESOLVED'::character varying])::text[])))
+    CONSTRAINT security_events_severity_check CHECK (((severity)::text = ANY (ARRAY[('LOW'::character varying)::text, ('MEDIUM'::character varying)::text, ('HIGH'::character varying)::text, ('CRITICAL'::character varying)::text]))),
+    CONSTRAINT security_events_status_check CHECK (((status)::text = ANY (ARRAY[('OPEN'::character varying)::text, ('IN_PROGRESS'::character varying)::text, ('RESOLVED'::character varying)::text])))
 );
 
 
@@ -1150,7 +1150,7 @@ CREATE TABLE public.staff (
     staff_name character varying(50) NOT NULL,
     department character varying(50),
     role character varying(30),
-    CONSTRAINT staff_role_check CHECK (((role)::text = ANY ((ARRAY['ANALYST'::character varying, 'ADMIN'::character varying, 'MANAGER'::character varying])::text[])))
+    CONSTRAINT staff_role_check CHECK (((role)::text = ANY (ARRAY[('ANALYST'::character varying)::text, ('ADMIN'::character varying)::text, ('MANAGER'::character varying)::text])))
 );
 
 
@@ -1441,14 +1441,14 @@ CREATE VIEW public.vw_priority_vulnerabilities AS
             WHEN (n.epss_percentile >= 0.75) THEN 'TOP 25%'::text
             ELSE '—'::text
         END AS epss_band,
-    ((n.epss_percentile >= 0.90) AND ((v.severity)::text = ANY ((ARRAY['LOW'::character varying, 'MEDIUM'::character varying])::text[]))) AS epss_over_cvss,
+    ((n.epss_percentile >= 0.90) AND ((v.severity)::text = ANY (ARRAY[('LOW'::character varying)::text, ('MEDIUM'::character varying)::text]))) AS epss_over_cvss,
     ( SELECT count(*) AS count
            FROM public.asset_vulnerabilities av
           WHERE ((av.vuln_id = v.vuln_id) AND ((av.status)::text = 'OPEN'::text))) AS open_on_assets
    FROM (public.vulnerabilities v
      JOIN public.nvd_cve_details n ON (((n.cve_id)::text = (v.cve_id)::text)))
   WHERE ((v.cve_id IS NOT NULL) AND (n.epss_score IS NOT NULL))
-  ORDER BY ((n.epss_percentile >= 0.90) AND ((v.severity)::text = ANY ((ARRAY['LOW'::character varying, 'MEDIUM'::character varying])::text[]))) DESC, (round((v.cvss_score * n.epss_score), 3)) DESC, v.cvss_score DESC;
+  ORDER BY ((n.epss_percentile >= 0.90) AND ((v.severity)::text = ANY (ARRAY[('LOW'::character varying)::text, ('MEDIUM'::character varying)::text]))) DESC, (round((v.cvss_score * n.epss_score), 3)) DESC, v.cvss_score DESC;
 
 
 --
@@ -2068,7 +2068,7 @@ CREATE POLICY p_assets_svc_kisa_insert ON public.assets FOR INSERT TO svc_kisa_i
 -- Name: assets p_assets_svc_readers; Type: POLICY; Schema: public; Owner: -
 --
 
-CREATE POLICY p_assets_svc_readers ON public.assets FOR SELECT TO svc_alertpoll, svc_kisa_import USING (true);
+CREATE POLICY p_assets_svc_readers ON public.assets FOR SELECT TO svc_kisa_import, svc_alertpoll USING (true);
 
 
 --
@@ -2103,7 +2103,7 @@ CREATE POLICY p_events_svc_ingest ON public.security_events FOR INSERT TO svc_ev
 -- Name: security_events p_events_svc_readers; Type: POLICY; Schema: public; Owner: -
 --
 
-CREATE POLICY p_events_svc_readers ON public.security_events FOR SELECT TO svc_alertpoll, svc_healthcheck USING (true);
+CREATE POLICY p_events_svc_readers ON public.security_events FOR SELECT TO svc_healthcheck, svc_alertpoll USING (true);
 
 
 --
@@ -4308,5 +4308,5 @@ GRANT SELECT ON TABLE public.vw_priority_vulnerabilities TO svc_dashboard;
 -- PostgreSQL database dump complete
 --
 
-\unrestrict NJwWhzFsqncxtAZXgYmiNju5Sm11m8eX6jhOLoMmHSR9hmkqzUKqNI0TYEqDBEV
+\unrestrict Gvzj7cFFnQJ2vB77ZoPsVtUfh6GPcxJioehlS9FhwIJo9M3bBEw0MvqCgumhL9C
 

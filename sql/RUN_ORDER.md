@@ -8,6 +8,36 @@
 > 단계별로 커밋 히스토리를 재구성함(각 커밋 날짜를 실제 작업 시점에 맞춤). **이제부터 매 작업
 > 라운드가 끝날 때마다 `git add -A && git commit`(origin 연결 시 `git push`)까지 하는 것을 기본으로 한다.**
 
+## ⚠️ 운영 DB 는 컨테이너 `db`(127.0.0.1:5434)다 — 1-5B 전환, 2026-12-25 00:07
+
+| 포트 | 무엇 | 지금 역할 |
+|---|---|---|
+| **5434** | `compose.yaml` 의 `db` (`security-db-postgres`, scram + TLS verify-full) | **운영** — `scheduler`·`backup`·`dashboard` 컨테이너가 여기에 붙는다 |
+| 5432 | Homebrew `postgresql@15` | `security_db` 는 **읽기 전용으로 잠김**(되돌리기용 보관). 같은 서버의 `secdb_course` 등 다른 DB 는 그대로 돈다 |
+| 5435 | `db-test` | pytest 전용(`scripts/run_tests.sh`) |
+| 5433 | 다른 프로젝트 `aegis-postgres` | 접속 금지 |
+
+- **설정 없이 스크립트를 직접 실행하면 libpq 기본값으로 아직 5432(Homebrew)에 붙는다.** 쓰기는 `cannot execute … in a read-only transaction` 으로
+  거부되고, 읽기는 2026-12-25 00:06 에 멈춘 옛 데이터를 보여 준다. 운영 작업은 항상 아래처럼 5434 를 명령 앞에 붙인다(셸에 전역 export 하지 않는다).
+```
+# 사람이 psql 로 (관리자 비밀번호는 프롬프트 또는 .env 의 POSTGRES_PASSWORD — 화면에 띄우지 말 것)
+PGHOST=localhost PGPORT=5434 PGUSER=postgres PGSSLMODE=verify-full PGSSLROOTCERT=deploy/certs/ca.crt psql -d security_db
+# 서비스 role 로 스크립트 (비밀번호는 secrets/pgpass)
+PGHOST=localhost PGPORT=5434 PGSSLMODE=verify-full PGSSLROOTCERT=deploy/certs/ca.crt PGPASSFILE=secrets/pgpass \
+  HEALTHCHECK_DB_USER=svc_healthcheck python scripts/healthcheck.py --dry-run
+# 잡은 스케줄러 컨테이너 안에서 (결과는 job_runs)
+docker compose exec -u app scheduler /app/scripts/run_job.sh <잡>
+```
+- **새 마이그레이션(V045~)은 컨테이너에만 적용한다.** Homebrew `security_db` 에는 적용하지 않는다(잠겨 있고, 되돌리기용 시점 사본이다).
+```
+PGHOST=localhost PGPORT=5434 PGUSER=postgres PGSSLMODE=verify-full PGSSLROOTCERT=deploy/certs/ca.crt python scripts/migrate.py up
+```
+- `sql/schema_dump.sql` 도 컨테이너 기준으로 만든다: 같은 접속 앞부분 + `pg_dump --schema-only --no-owner -d security_db -f sql/schema_dump.sql`.
+- 아래 「자동 스케줄 (launchd)」·「컨테이너 DB (병행 운영)」의 5432 예시는 **전환 전 기록**이다. launchd 7종은 내려서
+  `~/Library/LaunchAgents/disabled_security_db/` 로 옮겼다(되돌릴 때만 쓴다 — 「되돌리기 절차」).
+- Homebrew `security_db` 잠금(`ALTER DATABASE security_db SET default_transaction_read_only = on`)은 **실수 방지용**이다.
+  세션에서 `SET default_transaction_read_only = off` 하면 풀리므로 권한 경계가 아니다(5432 는 trust 인증).
+
 ## 관련 문서
 
 | 문서 | 내용 |
@@ -429,6 +459,10 @@ python3 scripts/event_threat_linker.py                            # 임베딩/�
 
 ## 자동 스케줄 (launchd) — 등록 완료 (threatlink 는 2026-09-08 추가)
 
+> ⛔ **1-5B(2026-12-25)부터 쓰지 않는다.** 7종은 내려서 `~/Library/LaunchAgents/disabled_security_db/` 로 옮겼다 — 잡은 `scheduler` 컨테이너가 돌린다.
+> 아래 "등록" 을 그대로 하면 읽기 전용 Homebrew 5432 에 붙어 전부 실패한다. 되돌릴 때는 「되돌리기 절차 (1-5B)」를 따른다.
+> 아래 "해제" 의 `rm` 은 쓰지 말 것(plist 는 지우지 않고 옮겨 둔다). launchd 에 남는 것은 바깥 감시 `com.security-db.dockerwatch` 하나다.
+
 프로젝트를 `~/security_db_project` 로 옮긴 뒤 아래 **여섯 개** LaunchAgent 가 정상 등록·실행됨
 (`launchctl start` → 전부 **exit 0** 확인).
 
@@ -523,6 +557,8 @@ brew list --pinned                         # postgresql@15 확인
 
 ## 컨테이너 DB (병행 운영) — 1-1·1-2, 2026-12-22
 
+> 🔁 **1-5B(2026-12-25)부터 5434 가 운영, 5432 의 `security_db` 는 읽기 전용** — 아래 포트 표는 전환 전 기록. 지금 표는 문서 맨 앞.
+>
 > ⚠️ **지금은 PostgreSQL 이 이 맥에 여러 개 떠 있다.** 포트를 반드시 확인하고 쓴다.
 >
 > | 포트 | 무엇 | 역할 |
@@ -659,6 +695,8 @@ docker compose restart db                       # 시작 명령이 deploy/certs 
 
 ## 스케줄러 컨테이너 (그림자 운영) — 1-3, 2026-12-23
 
+> ✅ **1-5B(2026-12-25)부터 유일한 잡 실행기다.** launchd 7종은 내렸고, 아래 "그림자 운영" 설명은 전환 전 기록이다(외부 API 이중 호출도 끝).
+>
 > ⚠️ **그림자 운영 중**: 같은 잡이 두 곳에서 돈다 — launchd 7종 → Homebrew 5432(운영), `scheduler` 컨테이너 → 컨테이너 `db`(5434).
 > 두 DB 는 서로 독립이라 행 수가 조금씩 달라진다(합성 이벤트 무작위 등). 실제 전환(최종 덤프 → launchd 종료)은 1-5 에서 한 번에.
 > **외부 API 를 두 곳에서 하루 두 번씩 부른다** — NVD(nvd_sync 04:30 + nvd_watch 05:15, 키 없으면 요청당 6초)·FIRST EPSS(05:00).
@@ -809,7 +847,7 @@ docker compose exec -u postgres backup /deploy/scripts/run_job.sh pgbackrest_ful
 
 ## 대시보드 컨테이너 · 바깥 감시 · Docker 밖 백업 사본 — 1-5A, 2026-12-23
 
-> 전환(1-5B) 전 준비. 운영 DB 는 아직 Homebrew 5432 다. 아래 컨테이너들은 컨테이너 `db`(5434)를 본다.
+> 전환(1-5B) 전 준비로 만들었다(당시 운영은 Homebrew 5432). 1-5B(2026-12-25)부터 컨테이너 `db`(5434)가 운영이다.
 
 ### 대시보드 컨테이너 `dashboard`
 - 워커 이미지(`security-db/worker:<단계>`, streamlit 포함)를 재사용하고 명령만 `streamlit run`. 비root(app, uid 10001), 루트 파일시스템 읽기 전용,
@@ -868,6 +906,51 @@ python scripts/docker_watch.py --dry-run          # (plist 의 PGHOST/PGPORT 등
   테이블·컬럼·함수 권한, 스키마 권한, RLS 정책 본문, 소유자. 정렬은 `COLLATE "C"`(macOS 와 glibc 의 정렬이 달라 해시가 달라지는 것 방지).
 - 1-5A 결과와 발견한 문제(`job_runs` 권한)는 PROJECT_LOG 1-5A, V044 로 해결한 뒤의 재확인(108항목, 문제 0)은 PROJECT_LOG 1-5B 준비 항목.
 - 1-5B 준비부터 지문에 테이블·뷰·시퀀스별 권한 전체(`relacl.*`, 소유자는 OWNER 로)와 `acl.default`(pg_default_acl)도 들어간다.
+
+## 최종 전환 (1-5B) — 2026-12-25 00:06~00:08
+
+Homebrew 5432 `security_db` → 컨테이너 `db`(5434) `security_db`. 결과·수치는 PROJECT_LOG 1-5B 항목.
+
+| 단계 | 한 일 |
+|---|---|
+| B-1 멈추기 (00:06:39) | launchd 7종 `launchctl bootout` → plist 를 `~/Library/LaunchAgents/disabled_security_db/` 로 이동(삭제 아님, dockerwatch 는 남김). `docker compose stop dashboard scheduler backup`(exit 0). 두 `security_db` 접속 0 확인 |
+| B-2 옮기기 | Homebrew 스냅샷(REPEATABLE READ + `pg_export_snapshot`)으로 지문 + 최종 덤프 → `db_backups/cutover_20261225/`(700, 파일 400, `SHA256SUMS`). 컨테이너에 새 DB `security_db_new` 로 복원(`--no-owner --exit-on-error`). 지문 비교(`scripts/cutover_fingerprint.sql`). `job_runs` 를 그림자 DB 에서 이동. 이름 바꾸기: `security_db` → **`security_db_shadow_20261225`**, `security_db_new` → `security_db` |
+| B-3 다시 켜기 (00:07:59) | backup → scheduler → dashboard. pgBackRest full(`20261225-000759F`) → 최신 시점 드릴(새 DB 행 수 확인). nvd_sync → epss → nvd_watch, backup(pg_dump), healthcheck 8개 OK, dockerwatch 4개 OK |
+| B-4 잠그기 | `ALTER DATABASE security_db SET default_transaction_read_only = on`(5432). UPDATE·CREATE TABLE·nextval 거부 확인. 서버·다른 DB 는 그대로 |
+
+### 되돌리기 절차 (컨테이너 → launchd + Homebrew)
+> ⚠️ **전환 뒤 컨테이너 `security_db` 에 쌓인 데이터(새 이벤트·매칭·감사로그·알림 기록·job_runs 등)는 되돌리면 빠진다.** Homebrew 는
+> 2026-12-25 00:06 의 상태 그대로다. 필요하면 1) 에서 뜬 덤프로 나중에 골라 옮긴다(자동 병합 절차는 없다).
+```
+# 0) 무엇이 문제인지 먼저 기록(PROJECT_LOG). 되돌리기는 마지막 수단.
+# 1) 컨테이너 쓰기 멈춤 + 그 시점 덤프 보관
+docker compose stop dashboard scheduler          # backup·db 는 계속 (WAL 보관 유지)
+PGHOST=localhost PGPORT=5434 PGUSER=postgres PGSSLMODE=verify-full PGSSLROOTCERT=deploy/certs/ca.crt \
+  pg_dump -Fc -d security_db -f db_backups/rollback_<날짜>/security_db_container.dump      # 폴더 700, umask 077
+# 2) Homebrew 잠금 해제 (대상 포트 확인 후)
+echo "대상 5432"; PGPORT=5432 psql -X -d postgres -c "ALTER DATABASE security_db RESET default_transaction_read_only"
+# 3) launchd 7종 복귀
+mv ~/Library/LaunchAgents/disabled_security_db/com.security-db.*.plist ~/Library/LaunchAgents/
+for j in backup synth threatlink auditverify epsssync alertpoll healthcheck; do
+  launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.security-db.$j.plist; done
+launchctl list | grep security-db                 # 7종 + dockerwatch, 가운데 숫자 0
+# 4) 확인: Homebrew 로 healthcheck (launchd 모드) — 전부 OK
+PGPORT=5432 .venv/bin/python scripts/healthcheck.py --dry-run
+# 5) 바깥 감시: dashboard·scheduler 를 멈춘 채 두면 dockerwatch 가 containers FAIL 을 알린다 →
+#    plist 의 DOCKER_WATCH_CONTAINERS 를 security-db-postgres,security-db-backup 으로 줄이거나 원인을 고친 뒤 다시 켠다.
+```
+- 다시 컨테이너로 갈 때는 이 절차(B-1~B-4)를 처음부터 다시 한다. Homebrew 가 원본이 되므로 최종 덤프·복원·지문 비교를 생략하지 않는다.
+
+### 7일 뒤(2027-01-01 이후) 문제가 없으면 정리할 후보 — 목록만, 지우지 않았다
+| 대상 | 어디 | 크기·비고 |
+|---|---|---|
+| `security_db_shadow_20261225` | 컨테이너 db(5434) | 73 MB. 그림자 운영 DB(전환 직전 상태 + job_runs 원본) |
+| `disabled_security_db/` 의 plist 7개 | `~/Library/LaunchAgents/` | 되돌리기용 |
+| Homebrew `security_db`(읽기 전용) | 5432 | 되돌리기 원본. 7일보다 오래 두는 것을 권장 — `db_backups/cutover_20261225/` 덤프로도 대신할 수 있다 |
+| 옛 볼륨 `security-db_backups` | Docker | 1-4 까지의 컨테이너 pg_dump(지금은 `db_backups/container/` 바인드 마운트) |
+| 옛 이미지 `security-db/worker:1-4` | Docker | 2.72 GB. 지금은 `1-5` 사용 |
+| `db_backups/` 의 Homebrew 시절 덤프·roles | 맥 | 보존정책 밖(launchd backup 이 멈춰 더 늘지 않음). `cutover_20261225/` 는 영구 보관 |
+- 남길 것: `postgres:15.20-bookworm`(DB 이미지 재빌드 기반), `pgvector/pgvector:pg17`(다른 프로젝트), 다른 프로젝트의 DB·role·컨테이너.
 
 ## 운영 검증 (2026-09-07 수행)
 

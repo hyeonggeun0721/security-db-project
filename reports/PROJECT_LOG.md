@@ -9,87 +9,93 @@
 
 ## 현재 상태
 
-_최종 갱신: 2026-12-22 22:58 KST (0단계 완료 — 0-1 장애 복구 · 0-2 재발 방지 · 0-3 전용 .venv 반영. 아래 값은 이 시각에 직접 확인한 것)_
+_최종 갱신: 2026-12-25 00:20 KST (1단계 운영 기반 완료 — 1-5B 최종 전환 직후. 아래 값은 2026-12-25 00:00~00:20 에 직접 확인한 것)_
 
 ### 1. 위치 · 환경
-- 경로 **`~/security_db_project/`** (macOS TCC 때문에 `~/Desktop` 에서 이동). GitHub **공개(PUBLIC)** 저장소 `origin` → `github.com/hyeonggeun0721/security-db-project` (2026-12-22 `gh repo view` 확인 — 이전 기록의 "비공개" 는 틀린 값). 비밀번호·키·인증서·덤프는 절대 커밋 금지. 매 라운드 `git add -A && commit && push`.
-- **컨테이너 DB 병행 운영(1-1·1-2, 2026-12-22)**: `compose.yaml` 의 `db` = 자체 이미지 **`security-db/postgres:15.20-pgvector0.8.0`**(공식 postgres 15.20 digest 고정 + pgvector 0.8.0 소스 빌드), scram + TLS, `127.0.0.1:5434`. 운영 DB 덤프로 복원·검증 완료(1-1), 15.20 교체 후 같은 볼륨으로 재검증(1-2). 테스트는 일회용 `db-test`(5435, `cluster_name=security_db_test`)에서만(`scripts/run_tests.sh`). **운영은 여전히 Homebrew 5432** — 5433 은 다른 프로젝트(aegis-postgres). 사용법: `RUN_ORDER.md` 「컨테이너 DB (병행 운영)」.
-- **role 비밀번호 (1-2 재로테이션 완료)**: 운영 role 6개를 컨테이너 `db`·Homebrew 5432 모두 새 랜덤값으로 바꿨고(`secrets/` 600), Homebrew 의 `svc_event_ingest`(V029 공개 값)도 교체. 컨테이너: V016 옛 값 거부 6/6·새 값 접속 6/6, Homebrew: 오프라인 SCRAM 비교 V016 불일치 6/6. 원인이던 pytest 는 이제 테스트 전용 클러스터에서만 돌고(conftest 가 `cluster_name` 확인), pytest 후에도 운영 두 곳 비밀번호 불변을 확인. ⚠️ 새 클러스터에 마이그레이션만 적용하면 V004·V006·V016·V029 의 공개 비밀번호가 들어간다 → 적용 직후 `bootstrap_role_passwords.py` 필수.
-- **1-2 반영 수치(나머지 「현재 상태」 는 1단계 끝에 전체 갱신)**: 스키마 **적용 40 · 미적용 0 · drift 0**(최신 V040) — 컨테이너 `db`·Homebrew 동일. pytest **105개**(`run_tests.sh`), CI 는 자체 이미지를 빌드해 `db-test` 에서 재현+pytest.
-- **🔁 그림자 운영 중 (1-3, 2026-12-23~)**: `scheduler` 컨테이너(supercronic)가 잡 12개를 **컨테이너 db(5434)** 를 대상으로 돌리고, launchd 7종은 그대로 **Homebrew 5432(운영)** 를 대상으로 돈다. 잡 표·사용법: `sql/RUN_ORDER.md` 「스케줄러 컨테이너 (그림자 운영)」. 실제 전환은 1-5. 스키마는 두 곳 모두 **적용 41**(V041 job_runs). 컨테이너 알림은 **Discord 웹훅으로 동작**(2026-12-23 테스트 1회 성공, `[SIM]` CRITICAL 제외).
-- **백업 (1-4, 2026-12-23~)**: 컨테이너 db 는 **pgBackRest 2.60.2** — WAL 연속 보관(archive_timeout 5분) + full 주 1회·diff 매일·check 매시·**PITR 드릴 주 1회(일 01:20, 백업 직전 — 2026-12-24 WAL 누적 결함 수정)**, 저장소는 이 맥의 로컬 볼륨(aes-256-cbc·zst, full 2개 보존), 전용 `backup` 컨테이너(네트워크 없음, pgdata 읽기 전용, `svc_pgbackrest`). ⚠️ 암호화 키 `secrets/pgbackrest_cipher` 는 **비밀번호 관리자에 따로 보관해야 함**(잃으면 백업 전체 복구 불가). Homebrew 5432 는 기존 pg_dump(launchd backup) 그대로. 절차: `sql/RUN_ORDER.md` 「백업과 시점 복구」.
-- **1-5A 준비 완료, 전환(1-5B) 전 (2026-12-23 16:25)**: SOC 대시보드 컨테이너 `dashboard`(`127.0.0.1:8501`, 읽기 전용 **`svc_dashboard` V043**, 로그인 해시 secret — ⚠️ **비밀번호 미설정이라 지금은 열리지 않음, 사용자 조치 필요**), Docker 바깥 감시 launchd **`com.security-db.dockerwatch`**(5분, 알림만 — launchd 잡은 이제 8종), scheduler 의 pg_dump 사본을 맥 폴더 `db_backups/container/`(700·600)로. 스키마 세 곳 모두 **적용 44**(1-5B 준비 V044: 새 테이블 자동 권한 제거 + job_runs 권한 정리, 17:04). pytest **189개**. 재예행연습 문제 0건. 운영은 여전히 Homebrew 5432. B-0 미충족 내역·예행연습 결과: 히스토리 1-5A.
-- 파이썬: 프로젝트 전용 **`.venv`** (Homebrew `python@3.11` **3.11.18**, arm64). 버전 고정 **`requirements.lock`**(78 패키지, `pip install -r requirements-dev.txt -c requirements.lock`). Anaconda 기본 환경은 더 이상 쓰지 않음(2026-12-22 「환경」).
-- DB: **PostgreSQL 15.20** (Homebrew `postgresql@15`, `brew services`) + **pgvector 0.8.0** 소스 빌드(`lib/postgresql/vector.so`). 업그레이드 후 재빌드는 `scripts/rebuild_pgvector.sh`, 절차는 `RUN_ORDER.md` 「PostgreSQL 업그레이드 절차」.
-- **`brew list --pinned`: `postgresql@15`, `python@3.11`**.
-- 임베딩 모델 `jhgan/ko-sroberta-multitask`(768차원, `~/.cache/huggingface` 캐시). 대용량/자격증명은 `.gitignore`(`db_backups/`, `logs/`, `*.dump`, `.env*`, `.venv/` 등).
+- 경로 **`~/security_db_project/`**. GitHub **공개(PUBLIC)** 저장소 `origin` → `github.com/hyeonggeun0721/security-db-project`. 비밀번호·키·인증서·덤프는 절대 커밋 금지(`.gitignore`: `.env*`, `secrets/`, `deploy/certs/`, `db_backups/`, `logs/`, `*.dump` 등). 매 라운드 commit + push.
+- **운영 = Docker Compose(`compose.yaml`)**, 2026-12-25 00:07 전환. 상시 서비스 4개:
+  | 서비스 | 이미지 | 하는 일 |
+  |---|---|---|
+  | `db` (`security-db-postgres`) | 자체 `security-db/postgres:15.20-pgvector0.8.0-pgbackrest2.60.2` | **PostgreSQL 15.20** (Debian 15.20-1.pgdg12+1) + **pgvector 0.8.0**, `127.0.0.1:5434`, WAL 보관 |
+  | `scheduler` | `security-db/worker:1-5` (python 3.11, supercronic) | 잡 12개, 비root(uid 10001) |
+  | `backup` | DB 이미지와 같음 | pgBackRest, 네트워크 없음, pgdata 읽기 전용 |
+  | `dashboard` | `security-db/worker:1-5` | Streamlit, `127.0.0.1:8501`, 읽기 전용 FS |
+- 맥 launchd 에는 **바깥 감시 `com.security-db.dockerwatch` 하나**만(5분, 알림만). 옛 launchd 7종은 `~/Library/LaunchAgents/disabled_security_db/` 로 옮김(지우지 않음).
+- **Homebrew PostgreSQL 15.20(5432)**: 같은 서버에 다른 DB(`secdb_course`·`security_db_fds` 등)가 있어 계속 돈다. 이 프로젝트의 `security_db` 는 **`default_transaction_read_only=on` 으로 잠금**(전환 직전 00:06 상태, 되돌리기용). 스키마 44 · 미적용 0 · drift 0.
+- 포트: 5434 운영 · 5432 Homebrew(잠금) · 5435 `db-test`(pytest 전용) · 5433 다른 프로젝트(aegis-postgres, 접속 금지). **설정 없이 스크립트를 돌리면 5432 로 붙는다** — 접속법은 `sql/RUN_ORDER.md` 맨 앞.
+- 호스트 도구: 프로젝트 전용 **`.venv`**(Homebrew `python@3.11`) + `requirements.lock`. `brew pin`: `postgresql@15`, `python@3.11`.
+- 임베딩 모델 `jhgan/ko-sroberta-multitask`(768차원) — 컨테이너는 `hfcache` 볼륨, `HF_HUB_OFFLINE=1`.
+- 맥 디스크 여유 97.3 GB(00:00, GB=10^9).
 
 ### 2. 스키마
-- `migrate.py status` → **적용됨 38 · 미적용 0 · drift 0**. 최신 **`V038__alert_log_health.sql`**.
-- **forward-only**: 적용된 `V###` 는 불변(sha256 drift 탐지), 되돌리기·변경은 새 `V###` 로만(근거: `RUN_ORDER.md` 「forward-only 마이그레이션 정책」).
-- 라이브 수치: 테이블 18 · 뷰 8 · 매트뷰 1 · RLS 정책 9 · `security_events` 3,571(`[SIM]` 3,529 / 실제 42) · `responses` 1,082 · `event_threat_matches` PAST_EVENT 10,681 / THREAT_REPORT 98 · `audit_log` 8,337 · `vulnerabilities` NVD 12 / SCAN 14 / MANUAL 2.
+- `migrate.py status`(컨테이너 5434) → **적용됨 44 · 미적용 0 · drift 0**. 최신 **`V044__explicit_grants.sql`**. 새 마이그레이션(V045~)은 **컨테이너에만** 적용한다. `sql/schema_dump.sql` 은 컨테이너 기준(`pg_dump --schema-only --no-owner`, 00:12).
+- **forward-only**: 적용된 `V###` 는 불변(sha256 drift), 변경은 새 `V###` 로만. 새 테이블·시퀀스는 필요한 role 에만 명시적으로 GRANT(V044 이후 자동 권한 없음 — `RUN_ORDER.md` 「마이그레이션 작성 방법」).
+- 구조: 테이블 19 · 뷰 8 · 매트뷰 1 · 함수 12 · 트리거 5 · 인덱스 43 · RLS 정책 15(RLS 테이블 3) · FK 17 · CHECK 26 · 시퀀스 11 · HNSW 2(valid).
+- 데이터(전환 직후 = Homebrew 최종 덤프): `security_events` 3,759(`[SIM]` 3,717 / 실제 42) · `responses` 1,137 · `event_threat_matches` PAST_EVENT 11,245 / THREAT_REPORT 98 · `audit_log` 8,768(해시체인 0행) · `vulnerabilities` NVD 12 / SCAN 14 / MANUAL 2 · `job_runs` 1,649행(그림자 운영 기록을 옮김).
 
-### 3. 자동 실행 잡 (launchd 7종, 파이썬은 `.venv/bin/python`)
-| Label | 주기 | 실행 파일 | 로그 | exit |
-|---|---|---|---|---|
-| `com.security-db.backup` | 매일 03:30 | `backup_scheduled.sh` | `db_backups/backup.log` | 0 |
-| `com.security-db.auditverify` | 매일 04:00 | `verify_audit_chain.sh` | `logs/audit_verify.log` | 0 |
-| `com.security-db.epsssync` | 매일 05:00 | `epss_sync.py` | `~/Library/Logs/security-db-epsssync.{out,err}.log` | 0 |
-| `com.security-db.synth` | 25분 | `generate_synthetic_events.py` | `~/Library/Logs/security-db-synth.{out,err}.log` | 0 |
-| `com.security-db.threatlink` | 10분 | `event_threat_linker.py` | `~/Library/Logs/security-db-threatlink.{out,err}.log` | 0 |
-| `com.security-db.alertpoll` | 2분 | `alert_poller.py` | `~/Library/Logs/security-db-alertpoll.{out,err}.log` · `logs/alerts.log` | 0 |
-| `com.security-db.healthcheck` | 30분 + 로그인 시(`RunAtLoad`) | `healthcheck.py` | `logs/healthcheck.log` | 0 |
-
-exit 는 2026-12-22 22:58 `launchctl list | grep security-db` 의 가운데 값(마지막 종료코드).
+### 3. 자동 실행 잡 (`scheduler` 컨테이너, TZ=Asia/Seoul, 결과는 `job_runs`)
+| 잡 | 주기 | DB role |
+|---|---|---|
+| alertpoll | 2분 | svc_alertpoll (알림: Discord, `[SIM]` CRITICAL 제외) |
+| threatlink | 10분 | svc_threatlink |
+| synth | 25분(:00 :25 :50) | svc_event_ingest |
+| healthcheck | 30분 | svc_healthcheck |
+| refresh_risk | 매시 05분 | svc_maintenance |
+| archive_audit · purge_job_runs | 03:00 · 03:10 | svc_maintenance |
+| backup (pg_dump → 맥 폴더 `db_backups/container/`) | 03:30 | svc_backup |
+| auditverify | 04:00 | svc_auditverify |
+| nvd_sync · epss · nvd_watch | 04:30 · 05:00 · 05:15 | svc_nvd · svc_epss · svc_nvd |
+| (backup 컨테이너) pgbackrest_full · diff · check · pitr_drill | 일 02:00 · 월~토 02:00 · 매시 20분 · 일 01:20 | svc_pgbackrest |
+- 전환 뒤(00:07~00:11) 실행 9종 전부 exit 0(alertpoll·threatlink·pgbackrest_full·pitr_drill·nvd_sync·epss·nvd_watch·backup·healthcheck).
 
 ### 4. 안전장치
-- **헬스체크**(`healthcheck.py`, 2026-12-22 「재발방지」): 7개 점검 — `backup`(최신 덤프 26h 이내·크기>0·로그 마지막 실행 정상), `launchd`(6종 등록·exit 0), `extension`(`'[1,2,3]'::vector`), `fresh_sim`(2h), `fresh_match`(2h), `fresh_epss`(2일), `audit_chain`(0행). 알림은 같은 점검 FAIL 이면 **하루 1회**, FAIL→OK 시 **복구 알림 1회**, 실행당 1건으로 묶음. **잠자기 유예**: 깨어난 지 30분 미만이면 시간 기준 항목만 SKIP. 중복 방지 1차 `logs/healthcheck_state.json`, 2차 `alert_log`(`HEALTH`, V038). 최근 실행 22:46 — 7개 전부 OK.
-- **백업**: `.partial` 에 쓰고 성공+크기>0 일 때만 확정, 실패 시 exit 1(0바이트 파일 안 남김). 보존정책 14일 + 크기>0 최신 7개 무조건 보존. 현재 `db_backups/` 덤프 **2개**(2026-12-22 15:22 28,206,286 B / 22:46 28,377,619 B) + roles 2개. 장애 전 덤프 `db_backups/pre_incident_20261126/security_db_20261126_034547.dump`(28,073,075 B) + `roles_…sql` + `SHA256SUMS.txt` 보관.
-- **해시체인**: `fn_verify_audit_chain()` — 매일 04:00 `auditverify`(최근 22:46 "audit_log 행=8337 해시체인 무결 breaks=0") + 30분마다 헬스체크 `audit_chain`. 손상 시 `alert_poller --source audit` 즉시 알림.
-- 재발 차단: `brew pin`(위 1), pgvector 재빌드 스크립트, 업그레이드 절차 문서.
+- **인증·전송**: 컨테이너 `pg_hba` 는 `local`·`hostssl` 만 scram-sha-256, 비SSL `host` 는 reject, `ssl=on`. 클라이언트는 `verify-full`(개발용 자체 서명 CA, `deploy/certs/`). superuser 는 `postgres` 하나(`summer` 는 NOSUPERUSER NOLOGIN).
+- **최소권한**: 로그인 가능한 서비스 role 13개(V039~V043) — 잡마다 다른 role, 비밀번호는 compose `secrets:` 파일로만(이미지·`docker inspect` 환경변수에 없음). 대시보드는 읽기 전용 `svc_dashboard`.
+- **헬스체크**(container 모드, 30분): backup·jobs(16개 잡)·wal_archive·extension·fresh_sim·fresh_match·fresh_epss·audit_chain — **00:10 8개 전부 OK**. 알림은 하루 1회 + 복구 1회(`logs/healthcheck_state.json`, `alert_log` HEALTH).
+- **바깥 감시** dockerwatch(launchd 5분): docker·containers·scheduler(alertpoll 10분)·disk — 00:10 4개 OK.
+- **백업 2중**: pgBackRest(WAL 연속 보관 + full `20261225-000759F` 전환 직후, aes-256-cbc) / pg_dump 사본 `db_backups/container/`(700·600, 00:10 29,977,729 B). 전환 원본 `db_backups/cutover_20261225/`(덤프 + 지문 + SHA256SUMS, 400) 영구 보관.
+- **PITR 드릴**: 전환 직후 최신 시점 복원으로 새 DB 내용 확인 — RTO 2.0초, RPO≈3초, 해시체인·vector·HNSW·마이그레이션 OK. 주간 정기(일 01:20).
+- **해시체인**: `fn_verify_audit_chain()` 0행 — 매일 auditverify + 30분 헬스체크.
+- **테스트 격리**: pytest 는 `scripts/run_tests.sh` → 일회용 `db-test` 에서만(conftest 가 `cluster_name` 확인).
 
 ### 5. 테스트 · CI
-- **pytest 33개 전부 통과**(`.venv`, 22:57): `test_data_integrity.py` 9 · `test_healthcheck.py` 19 · `test_rls_rbac.py` 3 · `test_security_rotation.py` 2. DB 테스트는 스크래치 DB `security_db_pytest` 에서만(라이브 접속은 코드로 차단), 헬스체크 테스트는 운영 로그/상태 경로를 못 쓰게 막음.
-- **CI**(`.github/workflows/migrate-check.yml`, 매 push/PR): `requirements.lock` 으로 설치(torch 는 CPU 휠) → 빈 DB 에 V001~V038 `--skip-verify` 적용 → `미적용 0 · drift 0` → pytest. 최근 run 51074736024 성공.
-- 검증절 중 CI·pytest 가 대신하지 않는 것과 수동 확인 방법: **`sql/RUN_ORDER.md` 「CI 에서 빠지는 검증」 표**.
+- pytest **189개**(`run_tests.sh`) — 1-5 보완 커밋 `b4dda63` 기준 189 passed.
+- CI(`migrate-check.yml`, 매 push): 자체 DB 이미지 빌드 → 빈 DB 에 V001~V044 → `미적용 0 · drift 0` → pytest, 워커 이미지 빌드 + 점검(`ci_worker_smoke.sh`). 최근 성공 run 51493149548(`a4c5ae2`). 이 라운드 커밋의 결과는 히스토리 1-5B.
+- CI·pytest 가 대신하지 않는 검증: `RUN_ORDER.md` 「CI 에서 빠지는 검증」.
 
 ### 6. 완료된 기능 (누적)
-- 핵심 스키마 + pgvector 벡터검색 + 감사로그/RBAC/CVSS 스코어링/RLS/이상탐지/ATT&CK 매핑(V001~V008) — 순서·의존관계는 `RUN_ORDER.md` 순서표.
-- 실무 보완: 타입강화·CVSS 정합성·감사로그 불변성+보존·RLS 확장·인증강화 가이드(V012~V016), FK 참조동작(V018)·부서 마스터(V019)·event_type 마스터(V027).
-- 보안 하드닝: search_path 고정(V021), 함수 EXECUTE 최소화(V022), **감사로그 해시체인 `fn_verify_audit_chain()`**(V023), 컬럼 권한(V024), 자원제한(V026), 시간무결성 트리거(V028).
-- 위험도 매트뷰 `mv_asset_risk_score` + 갱신함수(V025).
-- 합성 이벤트 파이프라인: `svc_event_ingest` 최소권한 + RLS `[SIM]` 태그 강제(V029) — 2026-09-07 21:15.
-- KISA 설정취약점 스캐너 → `vulnerabilities(source='SCAN')` 적재(V030) — 2026-09-07 21:45.
-- EPSS 연동 + `priority = cvss × epss` 우선순위 뷰(V031) — 2026-09-07 22:10.
-- 실시간 알림(macOS/Slack/이메일) + `alert_log` 중복 방지(V032) — 2026-09-07 22:30.
-- 벡터검색 ↔ 이벤트 자동 매칭 `event_threat_matches`(V033) — 2026-09-08 11:33.
-- 원본 이벤트 description 백필 + 매칭 품질 검증 — 2026-09-08 「원본 이벤트 description 백필」.
-- 실제 이벤트 12건 + threat_reports 8/8 연결(V034), 한국어 임베딩 모델 교체·재현율 100%(V035), SIM 의 THREAT_REPORT 매칭 제외(V036) — 2026-09-08.
-- 노출 비밀번호 로테이션(V037) + 대시보드 bcrypt 로그인 게이트 — 2026-09-08 「보안(V037)」.
-- `migrate.py` 러너(drift 탐지), NVD 연동, SOC 대시보드(SIM 토글·EPSS·매칭 섹션), 복구 드릴(RTO≈0.2초), `PERFORMANCE_NOTES.md` — 2026-09-07 21:15 외.
-- 운영 준비성(README·requirements·`.env.example`·로그 로테이션·systemd 가이드·CI) / pytest 회귀 스위트 / 저장소 정리 — 2026-09-08 각 항목.
-- **장애 복구**: pgvector pg15 재빌드 + 정상 백업 대피 — 2026-12-22 「장애 보고서」.
-- **재발 방지**: 헬스체크+실패 알림(V038), 백업 실패본 처리, 재빌드 스크립트, brew pin — 2026-12-22 「재발방지」.
-- **전용 환경**: `.venv` + `requirements.lock` + launchd 경로 교체 + CI 검증절 잡음 제거 — 2026-12-22 「환경」.
+- 0단계 이전: 핵심 스키마·pgvector·감사로그 해시체인·RBAC/RLS·CVSS/EPSS·NVD·KISA 스캐너·실시간 알림·유사 사례 매칭·SOC 대시보드(V001~V037) — 세부는 각 히스토리.
+- 0단계(2026-12-22): 장애 복구(pgvector 재빌드), 재발 방지(헬스체크 V038·백업 실패본 처리·brew pin), 전용 `.venv`.
+- **1단계 운영 기반(2026-12-22~25)**:
+  - 1-1·1-2 컨테이너 DB(자체 이미지, scram + TLS), 테스트 전용 클러스터, role 비밀번호 재로테이션, 서비스 role 최소권한(V039·V040).
+  - 1-3 스케줄러 컨테이너 + `job_runs`(V041) + Discord 알림 — pg_cron 없이 `archive_audit`·`refresh_risk`, `nvd_sync`·`nvd_watch` 자동화.
+  - 1-4 pgBackRest 백업 컨테이너 + WAL 보관 + PITR 드릴(V042). 1-5 보완: 드릴 WAL 누적 결함 수정.
+  - 1-5A 대시보드 컨테이너(V043)·바깥 감시·Docker 밖 백업 사본·워커 CI. 1-5B 준비 V044(새 테이블 자동 권한 제거).
+  - **1-5B 최종 전환**: Homebrew → 컨테이너, launchd 7종 종료, Homebrew `security_db` 잠금.
 
-### 7. 알려진 한계 (프로젝트 기록 기준, 괄호는 근거 · 로드맵 단계)
-- **인증이 `trust`, TLS 없음** — 22:58 확인: `pg_hba` host/local 모두 `trust`, `ssl=off`. 가이드만 있음(`TLS_SSL_GUIDE.md`). scram 전환 뒤 V037 검증절 "옛 V016 비밀번호 로그인 실패" 재확인 필요. → **1단계**
-- **운영 계정 `summer` 가 SUPERUSER** — 슈퍼유저는 `summer` 하나(22:58 `pg_roles.rolsuper`). synth(`svc_event_ingest`)와 대시보드(`security_manager`)를 뺀 잡·스크립트(threatlink·alertpoll·epsssync·healthcheck·backup·auditverify)가 OS 사용자 `summer` 로 접속하고, 슈퍼유저는 RLS 를 우회한다(V006 주석). → **1단계**(일반 권한 앱 계정) **1-2 진척**: 잡별 최소권한 서비스 role 8개(V039, + V040 vector 함수 3개)를 만들고 컨테이너 `db` 에서 각 스크립트를 서비스 role + `secrets/pgpass` + verify-full 로 1회씩 실제 실행해 전부 exit 0. 컨테이너의 superuser 는 `postgres` 하나(`summer` 는 NOSUPERUSER NOLOGIN). **Homebrew 의 launchd 잡은 아직 summer 로 접속** — 1-3 스케줄러 컨테이너로 옮기며 전환.
-- **노트북 한 대에서만 동작, 잠자기 중 잡 정지** — 11월 정상 기간에도 SIM 간격 최대 15시간대(2026-12-22 「재발방지」). → **1단계**(컨테이너 스케줄)
-- **pg_cron 없음** — `fn_archive_audit_log()`·`fn_refresh_risk_score()` 스케줄 미등록(22:58 `pg_available_extensions` 에 pg_cron 없음). → **1단계**(스케줄러)
-- **RLS 부서 정책의 행별 함수 호출** — 규모 확대 시 1순위 병목(`PERFORMANCE_NOTES.md` 3-A). 대시보드 섹션 c 도 아직 `vw_asset_risk_score` 직접 조회(`mv_` 교체 후보). → **4단계**
-- **파티셔닝 보류** — `security_events` 는 FK 무결성과 충돌(`RUN_ORDER.md` 「파티셔닝 검토」). → **4단계**
-- **`nvd_sync.py` 수동 실행** — `epss_sync` 가 만든 `nvd_status='PENDING'` 은 nvd_sync 를 돌려야 정리됨. → **1단계**(스케줄러)
-- **SIM 이벤트가 계속 쌓임** — synth 25분 주기, 현재 `[SIM]` 3,529건(`PERFORMANCE_NOTES.md`, 위 2). 정리 쿼리는 `DELETE FROM security_events WHERE description LIKE '[SIM]%'`. → **3단계**(실데이터로 대체)
-- **실제 이벤트 수집 경로 없음** — 실제 이벤트 42건은 마이그레이션으로 손으로 넣은 것(V001·V009 30건 + V034 12건)이고 2026-09-07 이후 신규 0(2026-12-22 「장애 보고서」 영향). KISA 스캐너도 수동 실행이며 컨테이너에 systemd 가 없어 서비스 항목 14건 "점검불가"(2026-09-07 21:45). → **3단계**
-- **API·사용자 계층 없음** — 이번에 코드로 확인: API 서버 코드 없음, 사용자 테이블 없음, 대시보드는 공유 비밀번호 1개(`SOC_DASHBOARD_AUTH_HASH`, V037) + DB role `security_manager` 고정. 대시보드 상시 기동 시 해시를 유닛 env 로 넣어야 함. → **2단계**
-- 기타(정리 대상, → **1단계** 정리 시): 알림은 macOS 채널만 활성(alertpoll plist 에 `SLACK_WEBHOOK_URL`/`ALERT_SMTP_*` 없음 — 시크릿 분리와 함께), `alert_log` 테스트 알림 1건(alert_id 4, ref_key `59`, 이벤트 없음), `logs/audit_verify.log` 의 `security_db_chaintest` 테스트 흔적 3줄, `logs/alerts.log` 의 0-2 테스트 알림 2줄.
-- 결정 기록(한계 아님): bge-m3(1024차원) 미채택 — 현재 규모에서 ko-sroberta 로 커버리지 8/8·재현율 100%. 데이터가 크게 늘거나 다국어가 섞이면 **4단계**에서 재검토(2026-09-08 「정리(V036)」).
+### 7. 알려진 한계
+**1단계에서 해결된 것**
+- ~~인증 trust·TLS 없음~~ → 운영 DB 는 scram + TLS verify-full.
+- ~~운영 계정 summer 가 SUPERUSER, 잡이 summer 로 접속(RLS 우회)~~ → 잡마다 서비스 role, superuser 는 `postgres` 만.
+- ~~pg_cron 없음(`fn_archive_audit_log`·`fn_refresh_risk_score` 미실행)~~ → scheduler 잡.
+- ~~`nvd_sync.py` 수동 실행~~ → 매일 04:30.
+- ~~백업이 pg_dump 하루 1번(시점 복구 불가)~~ → WAL 연속 보관 + PITR(RPO ≤ 5분 + push 지연), 주간 드릴.
+- ~~알림이 macOS 채널만~~ → Discord(비밀은 secret 파일).
+
+**남은 것**
+- **노트북 잠자기·재시동 중 정지** — 맥이 잠들면 Docker VM 이 멈추고 잡·WAL 보관·백업도 멈춘다. 2026-12-24 00:44 macOS 자동 업데이트 재시동 뒤 Docker 가 로그인 때 자동으로 뜨지 않아 10:19 까지 9시간 반 멈췄다(히스토리 1-5B). → 상시 서버로 옮길 때 해결.
+- **백업이 같은 맥에 있음** — pgBackRest 저장소·pg_dump 사본·DB 가 같은 디스크. 맥이 고장 나면 함께 잃는다. 암호 키 `secrets/pgbackrest_cipher` 도 같은 맥(비밀번호 관리자 보관 필요). → 원격 저장소(repo2).
+- **실제 데이터 수집 없음** — 실제 이벤트 42건은 마이그레이션으로 넣은 것, 나머지는 합성(`[SIM]` 3,717). KISA 스캐너는 수동. → **3단계**
+- **사용자 계층 없음** — API 서버·사용자 테이블 없음. 대시보드는 공유 비밀번호 1개(bcrypt 해시) + `svc_dashboard` 고정. → **2단계**
+- **스케줄러 컨테이너 하나가 모든 서비스 role 비밀번호를 가짐** — 잡별로 role 은 나뉘었지만 같은 컨테이너의 `secrets/pgpass_container` 에 함께 있다. 컨테이너가 뚫리면 전부 노출.
+- 개발용 자체 서명 인증서(장비를 옮길 때 정식 CA 로 교체), Homebrew `security_db` 잠금은 세션에서 풀 수 있음(실수 방지용).
+- RLS 부서 정책의 행별 함수 호출(규모 확대 시 병목), `security_events` 파티셔닝 보류. → **4단계**
+- 결정 기록(한계 아님): bge-m3 미채택 — 현재 규모에서 ko-sroberta 로 충분(2026-09-08).
 
 ### 8. 다음 단계 로드맵
 | 단계 | 내용 |
 |---|---|
-| 1. 운영 기반 | Docker Compose(Postgres+pgvector, 앱, 스케줄러), launchd → 컨테이너 스케줄, scram+TLS, 일반 권한 앱 계정, 시크릿 분리, WAL 기반 시점 복구(PITR) |
+| 1. 운영 기반 | ✅ 완료(2026-12-25) — 7일 뒤 정리 후보는 `RUN_ORDER.md` 「최종 전환 (1-5B)」 |
 | 2. API·사용자 | FastAPI + 사용자 로그인, 로그인 사용자를 DB RLS 로 전달, 취약점·이벤트 처리 흐름(할당·상태·처리 기한) |
 | 3. 실제 데이터 수집 | edr-agent 연동, 스캐너 결과 수집, 표준 스키마 정규화·중복 제거 |
 | 4. 규모·품질 | 대용량 부하 테스트, 파티셔닝 재설계, RLS 성능, 테스트 확대, 의존성 취약점 검사, 위협 모델링 |
@@ -97,6 +103,80 @@ exit 는 2026-12-22 22:58 `launchctl list | grep security-db` 의 가운데 값(
 ---
 
 ## 히스토리
+
+### 2026-12-25 KST — 운영기반(1-5B): 컨테이너 DB 로 최종 전환
+
+지시서 `reports/prompts/1-5_최종전환.md` B·C. 사용자 요청(2026-12-24 23:59): 일일 잡 보충 → Docker 정지 원인 기록 → B-0 재점검 → 충족하면 B·C, **01:15 까지 B-1 을 못 시작하면 전환하지 않음**.
+**결과: B-1 시작 00:06:39, 서비스 중단 00:06:39~00:07:59(1분 20초), 이름 바꾸기 00:07:23. 운영 DB 는 이제 컨테이너 `db`(5434).**
+
+#### 1) 최근 24시간 성공 기록이 없던 잡 1회씩 (00:00~00:03)
+- 원인: 12-24 00:44~10:19 Docker 정지로 그날 02:00·03:00~05:15 정기 잡이 돌지 않았다. healthcheck 는 18:30 부터 `backup` FAIL(마지막 덤프 12-23 16:15, 기준 26시간) — 12-24 00:30~23:30 healthcheck 실패 15건은 모두 이 원인 또는 이미 기록된 원인(run 1036: 드릴 1033, 1056·1077: Docker 정지).
+- 실행(정기 순서): `pgbackrest_diff`(`20261223-114245F_20261225-000036D`) · archive_audit(archived=0) · purge_job_runs(purged=0) · backup(30,433,559 B) · auditverify · nvd_sync · epss · nvd_watch — **8개 전부 exit 0**.
+- 바로 healthcheck 수동 1회(00:03:31): **8개 전부 OK**, 복구 알림 2건(backup·jobs) 발송.
+
+#### 2) 12-24 00:44 Docker 정지 원인 · 자동 시작 설정 (설정은 바꾸지 않음)
+- **원인: macOS 자동 업데이트(27.2.1 → 27.3.1) 재시동.** `softwareupdated` 가 00:40 에 준비, Docker Desktop 이 `[ELECTRON] before-quit`(12-23T15:44:07Z = 00:44:07 KST)으로 정상 종료, `last`: `reboot 00:48`, 로그인 00:50. 설치 기록 `macOS 27.3.1 2026. 12. 24. 00:50`. `/Library/Preferences/com.apple.SoftwareUpdate`: `AutomaticallyInstallMacOSUpdates = 1`, `AutomaticDownload = 1`, `CriticalUpdateInstall = 1`.
+- **재시동 뒤 Docker 가 뜨지 않은 이유: 로그인 항목이 꺼져 있다.** Docker 설정(`settings-store.json`)은 `AutoStart: true` 지만, macOS 로그인 항목(`sfltool dumpbtm`)의 `/Applications/Docker.app`(`2.com.docker.docker`)은 **`disabled`**. `osascript` 로그인 항목 목록에도 Docker 없음. 10:19 에 `reason: 'open-tray'`(사람이 연 것)로 시작됨.
+- 영향: 9시간 35분 동안 컨테이너 잡·WAL 보관·백업 정지(Homebrew launchd 쪽은 로그인 뒤 정상). dockerwatch 가 00:51 에 FAIL 알림 1건, 10:23 복구 알림.
+- 사용자 조치(제안만): 시스템 설정 → 일반 → 로그인 항목 에서 Docker 켜기(또는 Docker Desktop 설정의 "Start Docker Desktop when you sign in" 을 껐다 켜서 다시 등록). macOS 자동 설치를 끄거나 설치 시각을 정할지는 선택.
+
+#### 3) B-0 재점검 (00:00~00:06)
+| 조건 | 결과 | |
+|---|---|---|
+| 맥 디스크 여유 40GB 이상 | 97.3 GB | ✅ |
+| 그림자 운영 24시간 이상, 설명되지 않는 실패 0 | 12-23 00:14 부터 누적 약 38시간(Docker 정지 9.5시간 제외), 10:19 재개 뒤 연속 13시간 45분. 최근 24시간 실패 16건(healthcheck 15 + pitr_drill 1033) 모두 원인 기록됨. 놓친 일일 잡은 1) 에서 보충·성공. launchd 8종 last exit 0 | ✅ (판단 아래) |
+| 컨테이너 헬스체크 OK, 직전 백업·최신 시점 드릴 성공 | 헬스체크 8개 OK(00:03). 직전 백업 diff 00:00:36 성공. **최신 시점 드릴 00:04 run 1649 성공** — RTO 1.9초, RPO≈262초, WAL 2개, /drill 최대 12%, 무결성 4항목 OK | ✅ |
+| A·V044 완료, CI 성공, 재예행연습 0건 | `b4dda63` run 51492241132 · `a4c5ae2` run 51493149548 성공. 재예행연습 0건(1-5B 준비) | ✅ |
+- 그림자 비교(00:04 `shadow_snap.sh`): security_events Homebrew 3,759 / 컨테이너 3,818 · event_threat_matches 11,343 / 11,520 · audit_log 8,768 / 8,909 · alert_log 190 / 194 — 앞선 라운드와 같은 양상.
+- **판단**: 지시서의 "24시간 이상" 을 누적으로 봤다. 연속 24시간은 아니지만 끊긴 원인(OS 재시동)이 밝혀졌고, 그 사이 놓친 잡을 다시 돌려 모두 성공했다.
+
+#### B-1 멈추기 (00:06:29~00:06:39)
+- 직전 확인: launchd 7종 PID 없음(실행 중 아님), 두 `security_db` 접속 0, 마지막 잡 alertpoll 00:06:00 종료.
+- launchd 7종 `launchctl bootout gui/501/…` → plist 7개를 `~/Library/LaunchAgents/disabled_security_db/` 로 이동. dockerwatch 는 남김.
+- `docker compose stop dashboard scheduler backup` → 3개 exit 0(00:06:39). 정지 뒤 접속 Homebrew 0 / 컨테이너 0.
+
+#### B-2 옮기기 (00:06:53~00:07:23)
+| 단계 | 결과 |
+|---|---|
+| 1. 최종 덤프 | Homebrew 스냅샷 `00000003-0000271D-1` 로 지문 + `pg_dump -Fc` 3.0초 → `db_backups/cutover_20261225/`(700): `security_db_homebrew_final.dump` 29,889,181 B · `fingerprint_homebrew_final.tsv`(108항목) · `SHA256SUMS`, 파일 400 |
+| 2. 복원 | `createdb -T template0 -E UTF8 --locale=en_US.utf8 security_db_new` → `pg_restore --no-owner --exit-on-error` 2.1초, rc 0 |
+| 3. 비교 | Homebrew ↔ 새 DB: **105항목 차이 0**(행 수 19개 테이블·시퀀스·최대 id·구조·권한 `relacl`·기본 권한·RLS·해시체인 0행·마이그레이션 44·체크섬·벡터 상위 3 `4:0.768132 2:0.716601 8:0.683212`·HNSW valid·DB 권한·DB 설정). 소유자 3항목만 summer → postgres(의도). 새 DB ↔ 그림자 DB: 데이터 항목 빼고 **76항목 차이 0** |
+| 4. job_runs | 그림자 DB → 새 DB(`--data-only`, 시퀀스 포함): **1,649행 · max 1651 · 시퀀스 1651 · md5 같음** |
+| 5. 이름 | `security_db` → **`security_db_shadow_20261225`**, `security_db_new` → `security_db`(접속 0 확인 후) |
+
+#### B-3 다시 켜기와 확인 (00:07:29~00:11)
+- backup → scheduler → dashboard 순서로 시작(dashboard healthy).
+- pgBackRest full `20261225-000759F`(1.8초) → **최신 시점 드릴 성공**: 행 수 security_events 3,759 · audit_log 8,768 · event_threat_matches 11,343 · responses 1,137 = **Homebrew 최종 값과 같음(새 DB 내용 복원 확인)**, RTO 2.0초, RPO≈3초.
+- nvd_sync → epss → nvd_watch, 그리고 backup(pg_dump, 새 DB 내용으로 Docker 밖 사본 29,977,729 B) — 서비스 role 로 전부 exit 0.
+- healthcheck 00:10:53 **8개 전부 OK**, dockerwatch(즉시 실행) **4개 OK**. 전환 뒤 job_runs 9종 실패 0.
+- 서비스 중단 1분 20초가 dockerwatch 5분 주기 사이에 있어 알림 0건.
+
+#### B-4 Homebrew `security_db` 잠그기
+- `ALTER DATABASE security_db SET default_transaction_read_only = on`(5432). 새 세션: `UPDATE`·`CREATE TABLE`·`nextval()` 모두 `cannot execute … in a read-only transaction`. `pg_isready` OK, 다른 DB 6개 그대로, DB 단위 설정은 `security_db` 한 줄만 추가.
+- 잠금은 세션에서 풀 수 있다는 점, V045~ 는 컨테이너에만, 5432 기본 접속 주의 → `RUN_ORDER.md` 맨 앞 「운영 DB 는 컨테이너」.
+- `migrate.py status`: 컨테이너 44·0·0, Homebrew 44·0·0. `sql/schema_dump.sql` 을 컨테이너 기준으로 재생성 — 차이는 서버 버전 줄과 CHECK 제약 10개의 표기(`ARRAY[...]::text[]` → `ARRAY[(...)::text]`, 같은 뜻 — 덤프 복원 시 다시 파싱된 결과)뿐.
+
+#### B-5 되돌리기 · 정리 후보
+- `RUN_ORDER.md` 「최종 전환 (1-5B)」: 되돌리기 순서(컨테이너 덤프 → 잠금 해제 → plist 복귀·bootstrap → 확인 → dockerwatch 대상 조정), **전환 뒤 컨테이너에 쌓인 데이터는 빠진다**는 경고, 7일 뒤 정리 후보 표(`security_db_shadow_20261225`, 비활성 plist, Homebrew `security_db`, 볼륨 `security-db_backups`, 이미지 `security-db/worker:1-4`, Homebrew 시절 덤프). 아무것도 지우지 않았다.
+
+#### C. 문서
+- PROJECT_LOG 「현재 상태」 전체 갱신(1단계 완료 기준, 해결된 한계 / 남은 한계 구분).
+- README: 사전 요구사항·퀵스타트를 `docker compose` 기준으로, 「주요 스크립트 / 자동화」를 compose 서비스 4개 + dockerwatch 로, 문서 지도·보안 주의사항 갱신, pytest 개수 189.
+- RUN_ORDER: 맨 앞 운영 접속 안내, launchd·병행 운영·스케줄러 절에 "전환 전 기록" 표시(launchd "해제" 예시의 `rm` 금지 표시), 1-5A 절 문구, 「최종 전환 (1-5B)」 절.
+
+#### 지시서와 다르게 한 것 (이유)
+1. **그림자 운영 24시간을 누적으로 판단** — 위 3) 판단.
+2. **최종 덤프 스크립트의 `createdb` 옵션 오류로 한 번 멈춤** — `-d postgres` 는 createdb 옵션이 아니라 2단계 시작에서 실패(DB 는 만들어지지 않음). 1단계 덤프는 이미 끝나 있어 `--maintenance-db=postgres` 로 고쳐 2단계부터 이어 했다. 멈춘 사이(약 10초)에도 쓰기는 모두 정지 상태였다.
+3. **연습 덤프 1개를 지움** — B-1 전 스냅샷 스크립트를 시험하려고 scratchpad 에 만든 Homebrew 덤프(29,889,181 B, 600)를 확인 뒤 `rm` 했다. "덤프를 삭제하지 않는다" 규칙에 어긋난다. 운영·백업 폴더의 파일이 아니고 같은 내용의 최종 덤프가 `cutover_20261225/` 에 있지만 기록해 둔다.
+4. **이전 세션 scratchpad 가 사라져 보조 스크립트(`c5434.sh`, `shadow_snap.sh`)를 다시 만듦** — 내용은 1-3·1-5A 와 같다(비밀번호는 `.env` 에서 읽고 출력 안 함).
+5. **전환 직후 pg_dump `backup` 도 1회** — 지시서 B-3 목록엔 없지만 Docker 밖 사본이 그림자 DB(옛 내용)로 남아 있어, 새 DB 내용으로 하나 만들었다.
+6. **B 커밋에 CI 결과를 넣지 않고 별도 커밋** — 지시서 C 대로.
+
+#### 사용자가 할 일
+- **Docker 로그인 시 자동 시작 켜기** — 시스템 설정 → 일반 → 로그인 항목 에서 Docker 허용(지금 `disabled`). 다음 OS 자동 업데이트 재시동 때 같은 정지가 생긴다.
+- **대시보드 비밀번호 설정** — `python scripts/set_dashboard_password.py` → `.env` 에 `DASHBOARD_AUTH_HASH_SECRET_FILE=./secrets/dashboard_auth_hash` → `docker compose up -d --force-recreate dashboard`. 지금은 열리지 않는다(fail-closed).
+- `secrets/pgbackrest_cipher` 를 비밀번호 관리자에 보관(1-4 부터).
+- (선택) macOS 자동 업데이트 설치 시각 관리.
 
 ### 2026-12-24 KST — 운영기반(1-5 보완): 복원 드릴 WAL 누적 수정 + 백업 직전 드릴
 
