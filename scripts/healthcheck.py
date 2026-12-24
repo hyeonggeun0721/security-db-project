@@ -89,7 +89,7 @@ JOB_PERIODS = {
     "pgbackrest_full": dt.timedelta(days=7),
     "pgbackrest_diff": dt.timedelta(days=1),     # 월~토. 일요일은 full 이라 토→월 48시간 = 주기×2 안
     "pgbackrest_check": dt.timedelta(hours=1),
-    "pitr_drill": dt.timedelta(days=7),
+    "pitr_drill": dt.timedelta(days=7),          # 일 01:20 — 02:00 전체 백업 직전(하루치 WAL 을 재생하는 가장 불리한 상태)
 }
 # 주간 잡은 새로 만든 뒤 첫 실행 전일 수 있다 — 기록이 없다는 이유만으로 실패로 보지 않는다
 FIRST_RUN_PENDING_OK = {"pgbackrest_full", "pitr_drill"}

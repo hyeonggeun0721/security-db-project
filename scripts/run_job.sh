@@ -41,7 +41,7 @@ case "$JOB" in
     pgbackrest_full)  ROLE=svc_pgbackrest; LIMIT=7200; CMD=(pgbackrest --stanza=security_db --type=full backup) ;;
     pgbackrest_diff)  ROLE=svc_pgbackrest; LIMIT=3600; CMD=(pgbackrest --stanza=security_db --type=diff backup) ;;
     pgbackrest_check) ROLE=svc_pgbackrest; LIMIT=600;  CMD=(pgbackrest --stanza=security_db check) ;;
-    # 인자 없으면 최신 시점 드릴. 수동 PITR: run_job.sh pitr_drill time '<시각>'
+    # 인자 없으면 최신 시점 드릴. 수동 PITR: run_job.sh pitr_drill time '<시각>' [--set <백업 라벨>]
     pitr_drill)       ROLE=svc_pgbackrest; LIMIT=3600; CMD=(/bin/bash "$S/pitr_drill.sh" "${@:2}") ;;
     *)
         echo "run_job.sh: 알 수 없는 잡 '$JOB' — deploy/worker/crontab 의 잡 이름만 허용" >&2

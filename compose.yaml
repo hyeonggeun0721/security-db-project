@@ -149,7 +149,7 @@ services:
     tmpfs:
       - /run/pgbackrest:mode=0755
       - /run/app:mode=0700
-      - /drill:size=1g,mode=0700        # PITR 드릴 복원 공간(pgdata 172 MB 기준 여유). pgdata 볼륨과 별개
+      - /drill:size=1g,mode=0700        # PITR 드릴 복원 공간(DB + 재생 중 WAL 약 130 MiB). pgdata 볼륨과 별개
     volumes:
       - pgdata:/var/lib/postgresql/data:ro
       - pgsocket:/var/run/postgresql

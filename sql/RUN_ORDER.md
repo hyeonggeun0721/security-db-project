@@ -739,7 +739,7 @@ docker compose run --rm --no-deps --entrypoint sh -v "$HOME/.cache/huggingface/h
 - **백업 컨테이너 `backup`**: db 와 같은 이미지(pgBackRest 2.60.2), postgres(비root), **네트워크 없음**(`network_mode: none`), pgdata **읽기 전용**,
   DB 는 공유 유닉스 소켓(`pgsocket` 볼륨)으로만 `svc_pgbackrest`(V042: 백업 시작·종료·WAL 전환·설정 조회만, 테이블 권한 없음)로 접속.
   저장소 `pgbackrest_repo` 볼륨, 암호화 `aes-256-cbc`, 압축 zst, 보존 full 2개. 드릴 공간 `/drill`(tmpfs 1 GiB). 일정은 supercronic(`deploy/backup/crontab`).
-- **잡**(모두 `job_runs` 기록, healthcheck `jobs` 가 감시): `pgbackrest_full` 일 02:00 · `pgbackrest_diff` 월~토 02:00 · `pgbackrest_check` 매시 20분 · `pitr_drill` 일 02:40.
+- **잡**(모두 `job_runs` 기록, healthcheck `jobs` 가 감시): `pgbackrest_full` 일 02:00 · `pgbackrest_diff` 월~토 02:00 · `pgbackrest_check` 매시 20분 · `pitr_drill` 일 **01:20**(02:00 전체 백업 직전 — 이유는 아래 「드릴」).
 - **감시**: healthcheck(container) `wal_archive` — `pg_stat_archiver` 의 가장 최근 시도가 실패면 FAIL, 현재 WAL 이 2개 넘게 앞서고 마지막 보관이 15분 넘으면 FAIL. 쓰기가 없어 WAL 이 안 생기는 건 OK.
 
 ### 상태 확인 / 수동 백업
@@ -756,7 +756,17 @@ docker compose exec -u postgres backup /deploy/scripts/run_job.sh pgbackrest_dif
 docker compose exec -u postgres backup /deploy/scripts/run_job.sh pitr_drill                       # 최신 시점: 행 수·해시체인·vector·HNSW·마이그레이션 + RTO/RPO
 docker compose exec -u postgres -e DRILL_QUERY="SELECT ..." backup \
     /deploy/scripts/run_job.sh pitr_drill time '2026-12-23 11:43:10+09'                            # 그 시각으로 복원해 DRILL_QUERY 실행
+# 복원할 백업 지정(선택, 두 모드 모두): 끝에 --set <라벨>. 라벨은 pgbackrest info 의 값, 형식이 다르거나 저장소에 없으면 복원 전에 실패
+docker compose exec -u postgres backup /deploy/scripts/run_job.sh pitr_drill latest --set 20261223-114245F
 ```
+- **정기 드릴은 백업 직전(일 01:20)**: 전날 02:00 백업 이후 하루치 WAL 을 재생하는 가장 불리한 상태를 매주 시험한다. 백업 직후(이전 02:40)에는 재생할 WAL 이 거의 없어 아래 결함이 드러나지 않았다.
+  소요는 WAL 170개에 10초 안팎이라 02:00 전에 끝난다. 같은 분의 `pgbackrest_check` 와 동시에 돌려도 충돌이 없었다(2026-12-24).
+- **WAL 누적 결함(2026-12-24 run 1033, 수정됨)**: 복원된 WAL 은 `pg_wal` 에 남아 있다가 restartpoint 때 지워진다. 기본 `max_wal_size`(1 GB)에서는 지워지기 전에 `/drill`(1 GiB)이 가득 차,
+  백업에서 WAL 58개를 넘게 재생하면 실패했다. 임시 서버에 `max_wal_size=128MB`, `checkpoint_completion_target=0` 을 줘 약 4~6개마다 지우게 했다.
+  WAL 168개를 재생해도 `/drill` 최대 약 250 MiB(25%), `pg_wal` 최대 약 130 MiB 이고 WAL 수에 비례해 늘지 않는다. `/drill` 은 1 GiB 그대로다.
+- 결과에 `재생 WAL N개, restartpoint N회, /drill 최대 …, pg_wal 최대 …` 한 줄이 남는다. `/drill` 이 80% 를 넘으면 ⚠ 를 찍는다. 이 경고가 보이면 운영에서 체크포인트 사이에 대량 쓰기가 있었는지 본다
+  (restartpoint 는 WAL 안의 체크포인트 기록에서만 만들 수 있다).
+- 복구 중 임시 서버가 죽으면 기다리지 않고 바로 실패로 끝내고 서버 로그 마지막 부분을 남긴다(전에는 10분을 다 기다렸다).
 - 복원은 `/drill`(tmpfs)에만. 대상이 pgdata 거나 그 안이면, `/drill` 이 tmpfs 가 아니면 아무것도 안 하고 exit 1.
 - 임시 서버는 `archive_mode=off`(같은 저장소에 WAL·타임라인을 올리지 않음), `cluster_name=pitr_drill`, TCP 없음(전용 소켓 + trust), 상한은 복원본 pg_control 이상.
   끝나면 항상 정지·삭제. 실패는 exit 1 → `job_runs` 에 실패로 남는다(잘못된 키·없는 시점으로 확인).
@@ -765,7 +775,7 @@ docker compose exec -u postgres -e DRILL_QUERY="SELECT ..." backup \
 > ⚠️ 이 절차의 **복원 단계**는 드릴(tmpfs)로 검증했지만, **볼륨 전환까지 한 번에 해 본 적은 없다**. 처음 할 때는 아래 순서를 그대로 따르고 각 단계 결과를 확인한다.
 > **복구 대상은 절대 기존 `pgdata` 볼륨이 아니다**(기존 볼륨은 원인 조사·되돌리기용으로 남긴다).
 ```
-# 0) 쓰기를 멈춘다
+# 0) 쓰기를 멈춘다. 공간: Docker 디스크에 DB 크기 + 약 1 GB(아래 설명) 이상 남았는지 확인 — docker system df, 맥 디스크 여유
 docker compose stop scheduler
 # 1) 새 볼륨에 복원 (최신 시점. 특정 시각이면 --type=time --target='…' --target-action=promote 추가)
 docker volume create security-db_pgdata_restore
@@ -780,6 +790,9 @@ docker compose stop db && docker compose up -d db
 # 4) 복구 후 첫 full 백업(새 타임라인 기준) → scheduler 재개
 docker compose exec -u postgres backup /deploy/scripts/run_job.sh pgbackrest_full && docker compose start scheduler
 ```
+
+- **재생할 WAL 전체만큼의 공간은 필요 없다.** 운영 설정(`max_wal_size` 1 GB)으로 WAL 169개(2.6 GB)를 재생했을 때 `pg_wal` 은 최대 1,008 MiB, DB 를 합쳐 1,119 MiB 였다(2026-12-24, 일회용 컨테이너에서 측정).
+  그래서 새 볼륨에는 **DB 크기 + 약 1 GB** 를 최소로, 체크포인트 사이 대량 쓰기에 대비해 2 GB 이상을 여유로 잡는다. 공간이 모자라면 2) 에서 `-c max_wal_size=128MB -c checkpoint_completion_target=0` 을 더하면 된다(드릴과 같은 설정).
 
 ### 암호화 키 보관 (사용자가 할 일)
 - 키 파일: `secrets/pgbackrest_cipher`(600, gitignore). db·backup 컨테이너는 시작할 때 tmpfs 의 `/run/pgbackrest/conf.d/cipher.conf`(600)로만 받는다 —

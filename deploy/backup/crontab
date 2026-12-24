@@ -6,5 +6,7 @@
 0     2    *   *   0    /deploy/scripts/run_job.sh pgbackrest_full
 0     2    *   *   1-6  /deploy/scripts/run_job.sh pgbackrest_diff
 20    *    *   *   *    /deploy/scripts/run_job.sh pgbackrest_check
-# 최신 시점 복원 드릴(주간) — 임시 공간(/drill tmpfs)에만, archive_mode=off 로 띄워 확인 후 정리
-40    2    *   *   0    /deploy/scripts/run_job.sh pitr_drill
+# 최신 시점 복원 드릴(주간) — 임시 공간(/drill tmpfs)에만, archive_mode=off 로 띄워 확인 후 정리.
+# 02:00 전체 백업 **직전**에 돈다: 전날 02:00 백업 이후 하루치 WAL 을 재생하는, 가장 불리한 상태를 매주 시험하려고
+# (백업 직후 02:40 에 돌리던 때는 재생할 WAL 이 거의 없어 WAL 누적 결함이 드러나지 않았다 — 2026-12-24). 같은 분의 pgbackrest_check 와는 잠금이 겹치지 않는다.
+20    1    *   *   0    /deploy/scripts/run_job.sh pitr_drill

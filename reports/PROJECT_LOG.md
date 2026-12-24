@@ -17,7 +17,7 @@ _최종 갱신: 2026-12-22 22:58 KST (0단계 완료 — 0-1 장애 복구 · 0-
 - **role 비밀번호 (1-2 재로테이션 완료)**: 운영 role 6개를 컨테이너 `db`·Homebrew 5432 모두 새 랜덤값으로 바꿨고(`secrets/` 600), Homebrew 의 `svc_event_ingest`(V029 공개 값)도 교체. 컨테이너: V016 옛 값 거부 6/6·새 값 접속 6/6, Homebrew: 오프라인 SCRAM 비교 V016 불일치 6/6. 원인이던 pytest 는 이제 테스트 전용 클러스터에서만 돌고(conftest 가 `cluster_name` 확인), pytest 후에도 운영 두 곳 비밀번호 불변을 확인. ⚠️ 새 클러스터에 마이그레이션만 적용하면 V004·V006·V016·V029 의 공개 비밀번호가 들어간다 → 적용 직후 `bootstrap_role_passwords.py` 필수.
 - **1-2 반영 수치(나머지 「현재 상태」 는 1단계 끝에 전체 갱신)**: 스키마 **적용 40 · 미적용 0 · drift 0**(최신 V040) — 컨테이너 `db`·Homebrew 동일. pytest **105개**(`run_tests.sh`), CI 는 자체 이미지를 빌드해 `db-test` 에서 재현+pytest.
 - **🔁 그림자 운영 중 (1-3, 2026-12-23~)**: `scheduler` 컨테이너(supercronic)가 잡 12개를 **컨테이너 db(5434)** 를 대상으로 돌리고, launchd 7종은 그대로 **Homebrew 5432(운영)** 를 대상으로 돈다. 잡 표·사용법: `sql/RUN_ORDER.md` 「스케줄러 컨테이너 (그림자 운영)」. 실제 전환은 1-5. 스키마는 두 곳 모두 **적용 41**(V041 job_runs). 컨테이너 알림은 **Discord 웹훅으로 동작**(2026-12-23 테스트 1회 성공, `[SIM]` CRITICAL 제외).
-- **백업 (1-4, 2026-12-23~)**: 컨테이너 db 는 **pgBackRest 2.60.2** — WAL 연속 보관(archive_timeout 5분) + full 주 1회·diff 매일·check 매시·**PITR 드릴 주 1회**, 저장소는 이 맥의 로컬 볼륨(aes-256-cbc·zst, full 2개 보존), 전용 `backup` 컨테이너(네트워크 없음, pgdata 읽기 전용, `svc_pgbackrest`). ⚠️ 암호화 키 `secrets/pgbackrest_cipher` 는 **비밀번호 관리자에 따로 보관해야 함**(잃으면 백업 전체 복구 불가). Homebrew 5432 는 기존 pg_dump(launchd backup) 그대로. 절차: `sql/RUN_ORDER.md` 「백업과 시점 복구」.
+- **백업 (1-4, 2026-12-23~)**: 컨테이너 db 는 **pgBackRest 2.60.2** — WAL 연속 보관(archive_timeout 5분) + full 주 1회·diff 매일·check 매시·**PITR 드릴 주 1회(일 01:20, 백업 직전 — 2026-12-24 WAL 누적 결함 수정)**, 저장소는 이 맥의 로컬 볼륨(aes-256-cbc·zst, full 2개 보존), 전용 `backup` 컨테이너(네트워크 없음, pgdata 읽기 전용, `svc_pgbackrest`). ⚠️ 암호화 키 `secrets/pgbackrest_cipher` 는 **비밀번호 관리자에 따로 보관해야 함**(잃으면 백업 전체 복구 불가). Homebrew 5432 는 기존 pg_dump(launchd backup) 그대로. 절차: `sql/RUN_ORDER.md` 「백업과 시점 복구」.
 - **1-5A 준비 완료, 전환(1-5B) 전 (2026-12-23 16:25)**: SOC 대시보드 컨테이너 `dashboard`(`127.0.0.1:8501`, 읽기 전용 **`svc_dashboard` V043**, 로그인 해시 secret — ⚠️ **비밀번호 미설정이라 지금은 열리지 않음, 사용자 조치 필요**), Docker 바깥 감시 launchd **`com.security-db.dockerwatch`**(5분, 알림만 — launchd 잡은 이제 8종), scheduler 의 pg_dump 사본을 맥 폴더 `db_backups/container/`(700·600)로. 스키마 세 곳 모두 **적용 44**(1-5B 준비 V044: 새 테이블 자동 권한 제거 + job_runs 권한 정리, 17:04). pytest **189개**. 재예행연습 문제 0건. 운영은 여전히 Homebrew 5432. B-0 미충족 내역·예행연습 결과: 히스토리 1-5A.
 - 파이썬: 프로젝트 전용 **`.venv`** (Homebrew `python@3.11` **3.11.18**, arm64). 버전 고정 **`requirements.lock`**(78 패키지, `pip install -r requirements-dev.txt -c requirements.lock`). Anaconda 기본 환경은 더 이상 쓰지 않음(2026-12-22 「환경」).
 - DB: **PostgreSQL 15.20** (Homebrew `postgresql@15`, `brew services`) + **pgvector 0.8.0** 소스 빌드(`lib/postgresql/vector.so`). 업그레이드 후 재빌드는 `scripts/rebuild_pgvector.sh`, 절차는 `RUN_ORDER.md` 「PostgreSQL 업그레이드 절차」.
@@ -97,6 +97,63 @@ exit 는 2026-12-22 22:58 `launchctl list | grep security-db` 의 가운데 값(
 ---
 
 ## 히스토리
+
+### 2026-12-24 KST — 운영기반(1-5 보완): 복원 드릴 WAL 누적 수정 + 백업 직전 드릴
+
+지시서 `reports/prompts/1-5_보완_복원드릴.md`. 바로 아래 항목(run 1033)의 결함을 고쳤다. **전환(B)은 시작하지 않았다.**
+사용자 결정(2026-12-24): 결함을 고치고, 정기 드릴을 백업 직후가 아니라 **백업 직전**으로 옮긴다.
+
+#### 한 일
+- `scripts/pitr_drill.sh`
+  - 임시 서버에 `max_wal_size=128MB`, `checkpoint_completion_target=0` — 재생 중 restartpoint 가 자주, 바로 끝나 지난 WAL 이 지워진다. `/drill` tmpfs 는 1 GiB 그대로.
+  - 복구 대기 중 임시 서버가 죽으면 바로 실패(전에는 10분 대기). 실패 때 사용량 한 줄 + 서버 로그 마지막 부분(pgBackRest·재생 반복 줄 제외)을 남긴다.
+  - 결과에 `재생 WAL N개, restartpoint N회, /drill 최대, pg_wal 최대` 한 줄. `/drill` 80% 초과 시 ⚠.
+  - `--set <백업 라벨>` 선택 옵션(라벨 형식만 허용, 저장소에 없으면 복원 전에 실패). 없으면 전과 같다.
+  - 정리할 때 작업 디렉터리가 `/drill/data` 인 프로세스가 모두 끝난 것을 확인하고 지운다(postmaster 만 죽은 경우 대비).
+- `deploy/backup/crontab`: `pitr_drill` 일 02:40 → **일 01:20**. `docker compose restart backup` 으로 반영. healthcheck.py·run_job.sh·compose.yaml 은 주석만 수정.
+- `sql/RUN_ORDER.md` 「백업과 시점 복구」: 원인·수정·새 시각·`--set`·실제 복구 때 필요한 공간.
+
+#### 설정을 고른 근거 (12-23 11:42 full 부터 최신까지, 임시 사본으로 측정, 사용량은 0.2초 간격 표본)
+| 임시 서버 설정 | 재생 WAL | restartpoint | /drill 최대 | pg_wal 최대 | 결과 |
+|---|---|---|---|---|---|
+| 기본(수정 전) | 58 | 0 | 1,024 MiB (100%) | 932 MiB | 실패 — run 1033 재현 |
+| max_wal_size=128MB | 168 | 35 | 301 MiB | 211 MiB | 성공 |
+| + min_wal_size=32MB, wal_recycle=off | 168 | 35 | 291 MiB | 200 MiB | 성공 |
+| **max_wal_size=128MB + checkpoint_completion_target=0 (채택)** | 168 | 27 | 245 MiB | 123~128 MiB | 성공(2회) |
+| 네 가지 모두 | 168 | 27 | 222~244 MiB | 112~118 MiB | 성공(2회) |
+- `min_wal_size`·`wal_recycle` 은 표본 오차 수준의 차이라 넣지 않았다.
+- **하루치(약 290개)도 1 GiB 안에 든다고 판단**: 채택 설정에서 재생 43개 → 204 MiB, 110개 → 237, 127개 → 228, 168개 → 245. WAL 이 4배가 돼도 41 MiB 늘었고 DB 크기 증가가 섞여 있다. 290개를 실제로 재생해 본 것은 아니다.
+- 남는 조건: restartpoint 는 WAL 안의 체크포인트 기록에서만 생긴다. 운영에서 체크포인트 사이에 대량 쓰기(운영 `max_wal_size` 1 GB)가 있으면 그만큼 쌓일 수 있고, 이때는 80% 경고나 실패로 드러난다.
+
+#### 시험
+| 시험 | 결과 |
+|---|---|
+| 최신 시점, 12-23 11:42 full(`20261223-114245F`)부터 | 성공. WAL 169개, /drill 최대 237 MiB(23%), RTO 8.7초, 무결성 4항목 OK. **동시에 `pgbackrest check` 실행 → 둘 다 성공** |
+| 최신 시점, 기본(최근 diff) — `run_job.sh` | 성공. WAL 167개, 최대 256 MiB(25%), RTO 7.6초. **job_runs run 1050 exit 0** |
+| 시각 지정 `2026-12-23 21:30:00+09`(백업에서 9시간 48분 뒤) | 성공. WAL 127개, 최대 228 MiB(22%). 운영과 대조: security_events 는 복원본의 최대 id 4275 까지 3,705건으로 일치, 21:30 이후 job_runs 0건. 운영의 21:30:00 행 2개(run 905·906)는 21:30:00.46 이후 커밋이라 빠진 것이 맞음 |
+| 재생 중 드릴 서버 강제 종료(2회) | 1~2초 안에 exit 1, `/drill` 0%·남은 프로세스 없음. `/drill/data/postmaster.pid` 이면서 작업 디렉터리가 `/drill/data` 인 프로세스만 종료했고, 운영 db 는 계속 healthy |
+| 잘못된 라벨(형식 오류 3종, 저장소에 없는 라벨, 값 없음, 모르는 옵션) | 전부 복원 전에 exit 1, `/drill` 비어 있음 |
+- 의도적 실패는 `run_job.sh` 를 거치지 않고 `pitr_drill.sh` 를 직접 실행해 **job_runs·알림에 남지 않았다.**
+- pytest(`scripts/run_tests.sh`): **189 passed**.
+- 헬스체크·알림: 10:30(run 1056) FAIL → 11:00(run 1077) FAIL → **11:30(run 1099) 전부 OK**. 10:30 부터 `pitr_drill` 은 실패 목록에서 빠졌고, 남은 FAIL(`refresh_risk`·`healthcheck` 의 실행 공백, `fresh_match`)은
+  Docker 가 00:44~10:19 에 멈춘 탓이라 잡을 따로 돌리지 않고 정기 실행으로 풀리기를 기다렸다. 00:30 에 드릴 실패로 나간 `[jobs]` FAIL 알림의 **복구 알림이 11:30 에 Discord 로 발송**됐다.
+- 01:20 시작이면 10초 안팎에 끝나 02:00 전체 백업과 겹치지 않는다.
+
+#### 실제 복구(새 볼륨) 때 필요한 공간
+- 재생할 WAL 전체만큼은 필요 없다. 운영과 같은 `max_wal_size` 1 GB 로 WAL 169개(2.6 GB)를 재생하니 pg_wal 최대 1,008 MiB, 합계 1,119 MiB. → **DB 크기 + 약 1 GB 이상**, 여유로 2 GB 이상(RUN_ORDER 에 기재).
+
+#### 지시서와 다르게 한 것 (이유)
+1. **복구 공간 측정에 일회용 컨테이너를 썼다** — `/drill` 은 1 GiB 라 잴 수 없어, compose 설정을 바꾸지 않고 `docker compose run --rm` 에 4 GiB tmpfs 를 따로 붙였다. 정기 드릴의 tmpfs 는 키우지 않았다. 볼륨은 만들거나 지우지 않았다.
+2. **12-24 02:00 정기 diff 는 돌지 않았다** — Docker 가 00:44~10:19 에 멈춰 있었다. 그래서 WAL 이 쌓인 조건이 그대로 남아 있었고, 가장 최근 백업은 여전히 12-23 11:42 diff 다.
+3. healthcheck 는 판정 기준이 주기(7일)라 코드 변경 없이 주석만 고쳤다. 워커 이미지는 다시 빌드하지 않았다(실행 내용이 같다).
+
+#### B-0 현재 상태 (참고 — 전환 전에 지시서대로 다시 점검한다)
+| 조건 | 2026-12-24 11:30 | |
+|---|---|---|
+| 맥 디스크 여유 40GB 이상 | 96.0 GB | ✅ |
+| 그림자 운영 24시간 이상, 설명되지 않는 실패 0 | 누적 24시간은 지났다. 12-23 11:43 이후 실패 9건은 모두 원인이 있다(489·492·493·494·496·1033, 1033 때문에 FAIL 한 healthcheck 1036, Docker 중단 때문에 FAIL 한 healthcheck 1056·1077). **다만 00:44~10:19 에 Docker 가 멈춰 그 사이 정기 잡(02:00 diff, 03:30 backup 등)이 돌지 않았다** | 재점검 필요 |
+| 컨테이너 헬스체크 OK, 직전 백업·최신 시점 드릴 성공 | 최신 시점 드릴 성공(run 1050). 직전 백업은 12-23 11:42 성공. 헬스체크: 11:30 에 8개 항목 모두 OK(run 1099) | ✅ |
+| A 전체·V044 완료, CI 성공, 재예행연습 0건 | 완료(ff8f0be). 이번 커밋의 CI 는 별도 커밋으로 기록 | ✅ |
 
 ### 2026-12-24 KST — 1-5B B-0 재점검: 최신 시점 드릴 실패로 전환 시작 안 함
 
