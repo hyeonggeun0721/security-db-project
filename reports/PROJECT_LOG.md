@@ -59,8 +59,8 @@ _최종 갱신: 2026-12-25 00:20 KST (1단계 운영 기반 완료 — 1-5B 최�
 - **테스트 격리**: pytest 는 `scripts/run_tests.sh` → 일회용 `db-test` 에서만(conftest 가 `cluster_name` 확인).
 
 ### 5. 테스트 · CI
-- pytest **189개**(`run_tests.sh`) — 1-5 보완 커밋 `b4dda63` 기준 189 passed.
-- CI(`migrate-check.yml`, 매 push): 자체 DB 이미지 빌드 → 빈 DB 에 V001~V044 → `미적용 0 · drift 0` → pytest, 워커 이미지 빌드 + 점검(`ci_worker_smoke.sh`). 최근 성공 run 51493149548(`a4c5ae2`). 이 라운드 커밋의 결과는 히스토리 1-5B.
+- pytest **189개**(`run_tests.sh`) — CI run 51612719116(`6ba5dce`) 189 passed.
+- CI(`migrate-check.yml`, 매 push): 자체 DB 이미지 빌드 → 빈 DB 에 V001~V044 → `미적용 0 · drift 0` → pytest, 워커 이미지 빌드 + 점검(`ci_worker_smoke.sh`). 최근 성공 run 51612719116(`6ba5dce`, 1-5B 전환 커밋).
 - CI·pytest 가 대신하지 않는 검증: `RUN_ORDER.md` 「CI 에서 빠지는 검증」.
 
 ### 6. 완료된 기능 (누적)
@@ -171,6 +171,9 @@ _최종 갱신: 2026-12-25 00:20 KST (1단계 운영 기반 완료 — 1-5B 최�
 4. **이전 세션 scratchpad 가 사라져 보조 스크립트(`c5434.sh`, `shadow_snap.sh`)를 다시 만듦** — 내용은 1-3·1-5A 와 같다(비밀번호는 `.env` 에서 읽고 출력 안 함).
 5. **전환 직후 pg_dump `backup` 도 1회** — 지시서 B-3 목록엔 없지만 Docker 밖 사본이 그림자 DB(옛 내용)로 남아 있어, 새 DB 내용으로 하나 만들었다.
 6. **B 커밋에 CI 결과를 넣지 않고 별도 커밋** — 지시서 C 대로.
+
+#### CI 결과
+- run **51612719116 성공**(커밋 `6ba5dce`, 4분 37초): crontab 2개 valid, 빈 DB 재현 **적용됨 44 · 미적용 0 · drift 0**, pytest **189 passed**.
 
 #### 사용자가 할 일
 - **Docker 로그인 시 자동 시작 켜기** — 시스템 설정 → 일반 → 로그인 항목 에서 Docker 허용(지금 `disabled`). 다음 OS 자동 업데이트 재시동 때 같은 정지가 생긴다.
