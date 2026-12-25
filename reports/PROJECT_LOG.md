@@ -64,8 +64,8 @@ _최종 갱신: 2026-12-25 23:45 KST (1-6 놓친 잡 자동 실행 반영. 따�
 - **테스트 격리**: pytest 는 `scripts/run_tests.sh` → 일회용 `db-test` 에서만(conftest 가 `cluster_name` 확인).
 
 ### 5. 테스트 · CI
-- pytest **215개**(`run_tests.sh`) — 1-6 에서 26개 추가(밀린 잡 판정·실행·잠금, 헬스체크 재개 유예).
-- CI(`migrate-check.yml`, 매 push): 자체 DB 이미지 빌드 → 빈 DB 에 V001~V044 → `미적용 0 · drift 0` → pytest, 워커 이미지 빌드 + 점검(`ci_worker_smoke.sh`). 최근 성공 run 51612719116(`6ba5dce`, 1-5B 전환 커밋).
+- pytest **215개**(`run_tests.sh`) — 1-6 에서 26개 추가(밀린 잡 판정·실행·잠금, 헬스체크 재개 유예). CI run 51801467528(`dd9663b`) 215 passed.
+- CI(`migrate-check.yml`, 매 push): 자체 DB 이미지 빌드 → 빈 DB 에 V001~V044 → `미적용 0 · drift 0` → pytest, 워커 이미지 빌드 + 점검(`ci_worker_smoke.sh`). 최근 성공 run 51801467528(`dd9663b`, 1-6 커밋).
 - CI·pytest 가 대신하지 않는 검증: `RUN_ORDER.md` 「CI 에서 빠지는 검증」.
 
 ### 6. 완료된 기능 (누적)
@@ -157,6 +157,7 @@ _최종 갱신: 2026-12-25 23:45 KST (1-6 놓친 잡 자동 실행 반영. 따�
 - **헬스체크**: 23:30 정기 실행 — 7개 OK + `fresh_match` SKIP("깨어난 지 43분 — 밀린 잡 대기", 재개 시각은 job_runs 공백으로 계산), 복구 알림 2건(jobs·fresh_sim).
   23:42 `--dry-run`(threatlink 23:40 뒤) — **8개 전부 OK**.
 - **dockerwatch**: 23:07~23:37 매회 4개 OK.
+- **CI**: `dd9663b` run 51801467528 성공(5분 28초) — 적용 44 · 미적용 0 · drift 0, pytest 215 passed(잠금 시험 포함, 워커 이미지 1-6).
 
 #### 확인만 (바꾸지 않음)
 - **Docker 로그인 항목**: `osascript`(System Events) 로그인 항목 목록에 **Docker 가 있다**(SKCertService, RunCat, Docker, Spectacle, 카카오톡) — 12-25 00:00 확인 때는 없었다. Docker `AutoStart: true`.
