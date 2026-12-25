@@ -180,21 +180,21 @@ awk '/^-- @migrate:verify/{f=1} f' sql/V014__audit_log_hardening.sql | psql -X -
 | 역할 | 볼 수 있는 것 (svc_api 경유) | 2단계 인증 | 자산 IP |
 |---|---|---|---|
 | ADMIN · ANALYST | 전체 | 필수 — `mfa_verified_at` 없는 세션은 "아무도 아님" | 보임 |
-| MANAGER | 전체 | 선택(필수 여부 확장은 2-2) | 보임 |
-| DEPT_USER | 자기 부서(`department`, 필수) 자산과 그 이벤트·조치·자산 취약점 | 선택 | **안 보임**(NULL) |
+| MANAGER | 전체 | 선택 — **켰으면 그때부터 필수**(V050) | 보임 |
+| DEPT_USER | 자기 부서(`department`, 필수) 자산과 그 이벤트·조치·자산 취약점, `app_users` 는 자기 행만(V049) | 선택 — 켰으면 필수 | **안 보임**(NULL) |
 
 **DB 접속 role** (둘 다 지금은 비밀번호 없음 = 접속 불가, 2-2 에서 secret 파일로)
 | role | 할 수 있는 것 | 못 하는 것 |
 |---|---|---|
 | `svc_api` | 업무 4테이블 조회(아래 정책), `departments`, `app_users`(해시 제외), `fn_app_*`·`fn_api_asset_ip` | 해시·`app_sessions`·`audit_log` 조회, IP·embedding 컬럼, 소유자 권한 뷰·매트뷰, 다른 role 로 `SET ROLE`(소속 없음), 쓰기(2-3·2-4) |
-| `svc_auth` | `app_users` 조회(해시 포함), `app_sessions` 조회·생성·수정 | 업무 테이블 전부, 세션 삭제 |
+| `svc_auth` | `app_users` 조회(해시 포함), 로그인 함수 `fn_auth_*`(V050) | 업무 테이블 전부, `app_sessions`·2단계·잠금·인증 기록 테이블 직접 접근(V050 에서 회수 — 함수로만) |
 
 **세션 토큰 → 사용자**
 1. 로그인 시 API(svc_auth)가 난수 토큰을 만들어 브라우저 쿠키로 주고, DB 에는 `sha256(토큰)` 32바이트만 `app_sessions.token_hash` 에 넣는다.
 2. 요청마다 API(svc_api)가 트랜잭션 안에서 `SELECT set_config('app.session', $1, true)` — **토큰 원문만**. 사용자 번호·역할을 넘기지 않는다.
 3. `fn_app_session_user()`(SECURITY DEFINER) 가 해시를 계산해 찾는다. 토큰 없음·틀림·만료·폐기·비활성·필수 2단계 인증 미완료 → 0행 → 모든 업무 조회 0건.
 4. `true`(트랜잭션 로컬) 라 커밋·롤백과 함께 사라진다 — 풀 연결을 다음 사용자가 이어 써도 앞 사람 신원이 남지 않는다(pytest).
-- 무효화: `UPDATE app_sessions SET revoked_at = now()` 즉시 반영(다음 트랜잭션부터).
+- 무효화: `revoked_at` 즉시 반영(다음 트랜잭션부터). V050 부터 로그아웃·잠금·관리 함수가 이 값을 쓴다.
 
 **svc_api 조회 정책** (쓰기 정책 없음 — 2-3·2-4)
 | 테이블 | 정책 |
@@ -223,9 +223,60 @@ awk '/^-- @migrate:verify/{f=1} f' sql/V014__audit_log_hardening.sql | psql -X -
 | 감사 로그 | 토큰은 기록 안 함(사용자 번호만), 해시는 제외 | — |
 | `pg_stat_statements`·`auto_explain` | 설치 안 됨 | 설치하면 다시 검토 |
 
-**알려진 문제 (보고만, 고치지 않음)**
-- `fn_current_dept()` 는 `app.department` 설정값을 role 의 부서보다 먼저 쓴다 → `dept_*` role 로 접속한 사람이 `SET app.department='인프라팀'` 하면 다른 부서가 보인다
-  (db-test: dept_dev 14 → 16건). 사용처는 dept_* 정책(p_assets_dept_scope·fn_current_dept)과 V006·V015 예시뿐, 코드에서 이 설정을 넣는 곳은 없다. 고치는 법은 PROJECT_LOG 2-1.
+**알려진 문제** — `fn_current_dept()` 의 `app.department` 우회는 **V048 에서 막음**(아래).
+
+### 로그인 DB (2-2A) — V048~V051, 2026-12-26
+
+**부서 DB role (V048)**: `fn_current_dept()`·`p_assets_dept_scope` 는 `rls_role_department` 매핑만 본다(`app.department` 무시).
+`dept_infra`·`dept_dev`·`dept_sales` 는 `NOLOGIN` — role 과 권한은 남아 `SET ROLE` 점검은 된다. 부서 담당자는 API(DEPT_USER)로 들어온다.
+
+**세션 규칙** (DB 가 강제 — `fn_app_session_user()` 가 아래를 모두 통과해야 업무 조회가 된다)
+| 조건 | 값 |
+|---|---|
+| 미사용 | `last_used_at` 이 30분 넘게 지나면 끝. 갱신은 `fn_auth_touch(토큰)` — 1분 넘었을 때만 UPDATE |
+| 최대 | 처음 로그인부터 8시간(CHECK `app_sessions_max_8h`). 2단계 완료·비밀번호 변경으로 새로 발급해도 끝 시각은 이어 감 |
+| 2단계 | ADMIN·ANALYST, 또는 2단계를 켠 사용자(`app_user_mfa.enabled_at`)는 `mfa_verified_at` 이 있어야 함 |
+| 임시 비밀번호 | `must_change_password`(관리자가 만들거나 초기화한 계정) 인 동안은 비밀번호 변경만 |
+| 토큰 | 43자(256비트 base64url) 이상만 받는다. DB 에는 sha256 만 |
+
+**로그인 흐름 (svc_auth, 모두 SECURITY DEFINER 함수 · 토큰은 함수 인자 = 바인드 파라미터)**
+1. `fn_auth_lookup(아이디)` → 해시·활성·잠금. 없는 아이디면 0행 — API 는 가짜 해시로 같은 시간 검증.
+2. 틀림 → `fn_auth_login_failed(user_id | NULL, HMAC, 주소)`. 맞음 → `fn_auth_login_succeeded(user_id, 새 토큰, 주소, UA)` → 세션(2단계 전).
+3. `fn_auth_session_state(토큰)` 로 2단계 필요·등록 여부·임시 비밀번호 확인.
+4. 2단계: 등록 `fn_auth_mfa_begin(토큰, 암호문)` → `fn_auth_mfa_complete(토큰, 시간단계, 새 토큰, 복구코드[≥8])`.
+   확인 `fn_auth_mfa_complete(토큰, 시간단계, 새 토큰, NULL)` · 틀림 `fn_auth_mfa_failed` · 복구 코드 `fn_auth_recovery_complete`.
+   성공하면 옛 세션 폐기 + 새 토큰(세션 고정 방지).
+5. 이후 `fn_auth_touch`, `fn_auth_logout`, `fn_auth_change_password(토큰, 새 해시, 새 토큰)`(그 사용자 세션 전부 폐기 후 새로 1개),
+   `fn_auth_my_sessions` / `fn_auth_revoke_my_session`.
+
+**2단계 인증 저장**
+- TOTP 비밀키: API 가 `secrets/` 의 키로 암호화한 **암호문만** `app_user_mfa.secret_ciphertext`. TOTP 계산은 API, DB 는 평문을 모른다.
+- 재사용 차단: API 가 맞춘 시간 단계를 넘기면 `last_used_step` 보다 **클 때만** 받는다 — 같은 코드·이전 코드 거부(실패 1회로 셈).
+- 복구 코드: `sha256` 만(`app_user_recovery_codes`), 한 번 쓰면 `used_at`.
+
+**잠금**: 계정별 15분 안의 실패 5회(비밀번호·2단계·복구 코드 실패 합산) → 15분 잠금 + 그 사용자 세션 전부 폐기. 잠긴 동안의 시도는 기록만(잠금 연장 없음).
+저절로 풀리고 관리자가 `fn_admin_unlock` 으로 먼저 풀 수 있다. **접속 주소별은 기록만**(`fn_auth_addr_failures(주소)`) —
+API 컨테이너에서는 모든 요청이 Docker 게이트웨이 주소 하나로 보여 주소 잠금 = 전원 잠금(사용자 결정 2026-12-26).
+
+**인증 기록 `auth_events`** (추가만 — UPDATE·DELETE·TRUNCATE 는 소유자도 트리거가 거부)
+- 종류: LOGIN_OK·LOGIN_FAIL·LOCKED·LOGOUT·SESSION_REVOKE·MFA_ENROLL_BEGIN·MFA_ENROLL·MFA_OK·MFA_FAIL·RECOVERY_USED·PASSWORD_CHANGE·
+  USER_CREATE·USER_UPDATE·USER_DEACTIVATE·USER_ACTIVATE·PASSWORD_RESET·MFA_RESET·UNLOCK.
+- **없는 아이디는 원문을 저장하지 않는다** — API 가 `secrets/` 의 키로 만든 HMAC-SHA256(소문자 아이디) 32바이트만 `login_hmac`.
+- 보존 1년: `fn_purge_auth_events()`(svc_maintenance) 가 1년 지난 기록과 만료·폐기 30일 지난 세션을 지운다. **잡 연결은 2-2B**(그 전엔 쌓이기만, 첫 대상 2027-12).
+
+**사용자 관리 (V051, svc_api 가 부름 — 함수가 유효한 ADMIN 세션인지 확인)**
+| 함수 | 하는 일 | 세션 폐기 |
+|---|---|---|
+| `fn_admin_create_user` | 생성(임시 비밀번호 → `must_change_password`) | — |
+| `fn_admin_update_user` | 이름·역할·부서 | 역할·부서가 바뀌면 |
+| `fn_admin_set_active` | 비활성화·다시 활성화 | 비활성화 |
+| `fn_admin_reset_password` | 임시 비밀번호 + 잠금 해제 | 예 |
+| `fn_admin_reset_mfa` | 2단계 비밀키·복구 코드 삭제 | 예 |
+| `fn_admin_unlock` | 잠금 해제 | — |
+| `fn_admin_user_status` | 잠금·2단계·남은 복구 코드·세션 수 | — |
+- 마지막 활성 ADMIN 은 강등·비활성화 불가. 관리 함수는 advisory lock(45170051)으로 한 번에 하나씩 — 두 관리자가 동시에 서로를 내리는 경우도 막는다.
+- 기록: `auth_events.actor_user_id` + 감사 로그 `app_user_id`(관리자). 비밀번호 해시는 API 가 argon2id 로 만들어 넘긴다(svc_api 는 읽을 수 없음).
+- 관리자가 전부 잠기거나 2단계 기기를 잃었을 때의 복구 스크립트는 2-2B.
 
 ## 순서·의존성 표
 

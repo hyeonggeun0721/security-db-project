@@ -9,7 +9,7 @@
 
 ## 현재 상태
 
-_최종 갱신: 2026-12-26 00:40 KST (2-1 사용자·권한 DB 반영. 따로 적지 않은 값은 2026-12-25 확인)_
+_최종 갱신: 2026-12-26 01:10 KST (2-2A 로그인 DB 반영. 따로 적지 않은 값은 2026-12-25 확인)_
 
 ### 1. 위치 · 환경
 - 경로 **`~/security_db_project/`**. GitHub **공개(PUBLIC)** 저장소 `origin` → `github.com/hyeonggeun0721/security-db-project`. 비밀번호·키·인증서·덤프는 절대 커밋 금지(`.gitignore`: `.env*`, `secrets/`, `deploy/certs/`, `db_backups/`, `logs/`, `*.dump` 등). 매 라운드 commit + push.
@@ -28,7 +28,7 @@ _최종 갱신: 2026-12-26 00:40 KST (2-1 사용자·권한 DB 반영. 따로 �
 - 맥 디스크 여유 97.3 GB(00:00, GB=10^9).
 
 ### 2. 스키마
-- `migrate.py status`(컨테이너 5434) → **적용됨 47 · 미적용 0 · drift 0**. 최신 **`V047__audit_log_v2.sql`**(2-1: V045 사용자·세션, V046 세션→사용자·svc_api RLS, V047 감사 로그 보강). 새 마이그레이션은 **컨테이너에만** 적용한다. `sql/schema_dump.sql` 은 컨테이너 기준(`pg_dump --schema-only --no-owner`, 12-26 00:18).
+- `migrate.py status`(컨테이너 5434) → **적용됨 51 · 미적용 0 · drift 0**. 최신 **`V051__admin_user_management.sql`**(2-1: V045~V047 사용자·세션·RLS·감사 보강 / 2-2A: V048 부서 role 차단, V049 app_users 조회 제한, V050 세션 만료·2단계·잠금·인증 기록, V051 사용자 관리). 새 마이그레이션은 **컨테이너에만** 적용한다. `sql/schema_dump.sql` 은 컨테이너 기준(`pg_dump --schema-only --no-owner`, 12-26 01:00).
 - **forward-only**: 적용된 `V###` 는 불변(sha256 drift), 변경은 새 `V###` 로만. 새 테이블·시퀀스는 필요한 role 에만 명시적으로 GRANT(V044 이후 자동 권한 없음 — `RUN_ORDER.md` 「마이그레이션 작성 방법」).
 - 구조(1-5B 기준): 테이블 19 · 뷰 8 · 매트뷰 1 · 함수 12 · 트리거 5 · 인덱스 43 · RLS 정책 15(RLS 테이블 3) · FK 17 · CHECK 26 · 시퀀스 11 · HNSW 2(valid).
   2-1 추가: 테이블 `app_users`·`app_sessions`, RLS 테이블 4(asset_vulnerabilities 추가), svc_api 정책 4 · asset_vulnerabilities 기존 role 정책 5, 함수 `fn_app_session_user` 등 9, 감사 체인 잠금·archive 보호 트리거. 구조는 `RUN_ORDER.md` 「사용자·권한 구조」.
@@ -58,7 +58,9 @@ _최종 갱신: 2026-12-26 00:40 KST (2-1 사용자·권한 DB 반영. 따로 �
 - **최소권한**: 로그인 가능한 서비스 role 13개(V039~V043) — 잡마다 다른 role, 비밀번호는 compose `secrets:` 파일로만(이미지·`docker inspect` 환경변수에 없음). 대시보드는 읽기 전용 `svc_dashboard`.
   2단계용 `svc_api`(업무 조회, 앱 사용자 기준 RLS)·`svc_auth`(로그인·세션)는 V045 에서 만들었고 **비밀번호 없음 = 아직 접속 불가**(2-2 에서 설정).
 - **앱 사용자 확인**: 토큰 원문은 저장하지 않고 sha256 만. API 는 `set_config('app.session', 토큰, true)` 만 넘기고 DB 가 사용자를 찾는다 — 무효면 업무 데이터 0건. DEPT_USER 는 자기 부서만, 자산 IP 는 안 보임.
-- **헬스체크**(container 모드, 30분): backup·jobs(16개 잡)·wal_archive·extension·fresh_sim·fresh_match·fresh_epss·audit_chain — **12-26 00:30 8개 전부 OK**(2-1 적용 뒤). 알림은 하루 1회 + 복구 1회(`logs/healthcheck_state.json`, `alert_log` HEALTH).
+  2-2A 부터 DB 가 미사용 30분·최대 8시간·2단계(ADMIN·ANALYST 필수, 켠 사람 필수)·임시 비밀번호를 강제. 계정별 5회 실패 → 15분 잠금(주소별은 기록만). 인증 기록 `auth_events` 추가만·1년 보존, 없는 아이디는 HMAC 만.
+  로그인·관리 기능은 전부 SECURITY DEFINER 함수(svc_auth / svc_api), 관리 함수는 유효한 ADMIN 세션을 DB 가 확인, 마지막 관리자 보호. 부서 DB role 3개는 NOLOGIN, `app.department` 우회 제거.
+- **헬스체크**(container 모드, 30분): backup·jobs(16개 잡)·wal_archive·extension·fresh_sim·fresh_match·fresh_epss·audit_chain — **12-26 01:00 8개 전부 OK**(2-2A 적용 뒤). 알림은 하루 1회 + 복구 1회(`logs/healthcheck_state.json`, `alert_log` HEALTH).
   깨어난 직후 60분은 오래된 항목만 SKIP(재개 시각 = `job_runs` 15분 이상 공백 뒤 첫 실행). 실패·기록 없음은 유예 없이 FAIL.
 - **바깥 감시** dockerwatch(launchd 5분): docker·containers·scheduler(alertpoll 10분)·disk — 12-25 23:07~23:37 4개 OK.
 - **백업 2중**: pgBackRest(WAL 연속 보관 + full `20261225-000759F` 전환 직후, aes-256-cbc) / pg_dump 사본 `db_backups/container/`(700·600, 00:10 29,977,729 B). 전환 원본 `db_backups/cutover_20261225/`(덤프 + 지문 + SHA256SUMS, 400) 영구 보관.
@@ -67,8 +69,8 @@ _최종 갱신: 2026-12-26 00:40 KST (2-1 사용자·권한 DB 반영. 따로 �
 - **테스트 격리**: pytest 는 `scripts/run_tests.sh` → 일회용 `db-test` 에서만(conftest 가 `cluster_name` 확인).
 
 ### 5. 테스트 · CI
-- pytest **303개**(`run_tests.sh`) — 2-1 에서 `tests/test_app_auth.py` 88개 추가(역할별 행 수·무효 세션·우회·감사 체인·동시 쓰기). CI run 51807732856(`e4734b1`) 303 passed.
-- CI(`migrate-check.yml`, 매 push): 자체 DB 이미지 빌드 → 빈 DB 에 V001~V047 → `미적용 0 · drift 0` → pytest, 워커 이미지 빌드 + 점검(`ci_worker_smoke.sh`). 최근 성공 run 51807732856(`e4734b1`, 2-1 커밋).
+- pytest **424개**(`run_tests.sh`) — 2-1 `tests/test_app_auth.py` 88개(역할별 행 수·무효 세션·우회·감사 체인·동시 쓰기), 2-2A `tests/test_auth_db.py` 121개(부서 role·세션 만료·잠금·2단계·복구 코드·인증 기록·사용자 관리).
+- CI(`migrate-check.yml`, 매 push): 자체 DB 이미지 빌드 → 빈 DB 에 V001~V051 → `미적용 0 · drift 0` → pytest, 워커 이미지 빌드 + 점검(`ci_worker_smoke.sh`). 최근 성공 run 51807732856(`e4734b1`, 2-1 커밋).
 - CI·pytest 가 대신하지 않는 검증: `RUN_ORDER.md` 「CI 에서 빠지는 검증」.
 
 ### 6. 완료된 기능 (누적)
@@ -83,6 +85,7 @@ _최종 갱신: 2026-12-26 00:40 KST (2-1 사용자·권한 DB 반영. 따로 �
   - **1-6 놓친 잡 자동 실행**: 깨어난 뒤 밀린 일일·주간 잡 1회 실행, 잡별 잠금, 헬스체크 재개 유예.
 - **2단계 API·사용자(진행 중)**:
   - **2-1 사용자·권한 DB**(2026-12-26): 사용자·세션 테이블, 세션 토큰 → 사용자 → svc_api RLS, asset_vulnerabilities RLS, 감사 로그 앱 사용자·동시성·보관 체인·직접 쓰기 제거.
+  - **2-2A 로그인 DB**(2026-12-26): 부서 role 우회 제거·NOLOGIN, app_users 조회 제한, 세션 만료(30분·8시간), 2단계(암호문·재사용 차단·복구 코드 해시), 계정 잠금, 인증 기록, 사용자 관리 함수.
 
 ### 7. 알려진 한계
 **1단계에서 해결된 것**
@@ -99,8 +102,8 @@ _최종 갱신: 2026-12-26 00:40 KST (2-1 사용자·권한 DB 반영. 따로 �
   - Docker 로그인 항목: 12-25 23:20 무렵 `osascript` 목록에 Docker 있음(12-25 00:00 에는 없었음). `sfltool` 로 활성 여부는 다시 확인 못 함 — 다음 재시동 뒤 확인.
 - **백업이 같은 맥에 있음** — pgBackRest 저장소·pg_dump 사본·DB 가 같은 디스크. 맥이 고장 나면 함께 잃는다. 암호 키 `secrets/pgbackrest_cipher` 도 같은 맥(비밀번호 관리자 보관 필요). → 원격 저장소(repo2).
 - **실제 데이터 수집 없음** — 실제 이벤트 42건은 마이그레이션으로 넣은 것, 나머지는 합성(`[SIM]` 3,717). KISA 스캐너는 수동. → **3단계**
-- **API·로그인 없음** — 사용자·세션 테이블과 DB 권한(2-1)은 있지만 API 서버·로그인·2단계 인증은 아직(2-2~). 대시보드는 공유 비밀번호 1개(bcrypt 해시) + `svc_dashboard` 고정.
-- **`dept_*` role 의 `app.department` 우회** — 직접 접속한 부서 계정이 설정값으로 다른 부서를 볼 수 있다(2-1 에서 확인, 미수정). 고치는 법은 히스토리 2-1.
+- **API 서버 없음** — 로그인·2단계·사용자 관리의 DB 쪽(2-1·2-2A)은 있지만 API 서버·화면·첫 관리자 스크립트는 2-2B. `svc_api`·`svc_auth` 는 아직 비밀번호 없음(접속 불가). 대시보드는 공유 비밀번호 1개(bcrypt 해시) + `svc_dashboard` 고정.
+- **인증 기록 정리 잡 미연결** — `fn_purge_auth_events()` 는 있지만 스케줄러 연결은 2-2B(첫 삭제 대상 2027-12 이라 지금은 영향 없음).
 - **토큰이 `pg_stat_activity` 에 보일 수 있음** — svc_api 의 다른 연결이 실행 중인 SQL 원문을 본다. 2-2 에서 토큰을 서버 측 바인드 파라미터로만 보내야 한다.
 - **감사 v1 해시가 세션 TimeZone 에 의존** — 옛 행(8,791)은 서버 기본 TimeZone(Asia/Seoul) 세션에서만 검증이 맞는다. 새 행(v2)은 무관.
 - **스케줄러 컨테이너 하나가 모든 서비스 role 비밀번호를 가짐** — 잡별로 role 은 나뉘었지만 같은 컨테이너의 `secrets/pgpass_container` 에 함께 있다. 컨테이너가 뚫리면 전부 노출.
@@ -112,13 +115,82 @@ _최종 갱신: 2026-12-26 00:40 KST (2-1 사용자·권한 DB 반영. 따로 �
 | 단계 | 내용 |
 |---|---|
 | 1. 운영 기반 | ✅ 완료(2026-12-25) — 7일 뒤 정리 후보는 `RUN_ORDER.md` 「최종 전환 (1-5B)」 |
-| 2. API·사용자 | 진행 중 — 2-1 사용자·권한 DB ✅(2026-12-26). 다음 2-2 API 서버·로그인·2단계 인증·세션. 계획 `reports/prompts/2-0_2단계_계획.md` |
+| 2. API·사용자 | 진행 중 — 2-1 사용자·권한 DB ✅ · 2-2A 로그인 DB ✅(2026-12-26). 다음 2-2B API 서버 컨테이너·로그인 화면·첫 관리자. 계획 `reports/prompts/2-0_2단계_계획.md`, `2-2_API서버_로그인.md` |
 | 3. 실제 데이터 수집 | edr-agent 연동, 스캐너 결과 수집, 표준 스키마 정규화·중복 제거 |
 | 4. 규모·품질 | 대용량 부하 테스트, 파티셔닝 재설계, RLS 성능, 테스트 확대, 의존성 취약점 검사, 위협 모델링 |
 
 ---
 
 ## 히스토리
+
+### 2026-12-26 KST — 2단계(2-2A): 로그인·2단계 인증 DB + 부서 role 차단 (V048~V051)
+
+지시서 `reports/prompts/2-2_API서버_로그인.md` 의 A. **사용자 요청(작업 중)으로 A 까지만 하고 멈춤 — B(API 서버)는 다음 날.**
+**결과: db-test 에서 pytest 424개 통과 + 운영 덤프 복원본 예행연습 → 운영 백업 → 운영(5434) 적용 00:57:53~54. 적용 51 · 미적용 0 · drift 0.**
+
+#### 사용자 결정 (이번 라운드)
+- 접속 주소별 실패: **기록만, 잠금은 계정별만**. API 컨테이너에서는 모든 요청이 Docker 게이트웨이 주소 하나로 보여(127.0.0.1 포트 연결) 주소 잠금이 곧 전원 잠금이 되기 때문. 외부 공개·프록시를 둘 때 다시 정한다.
+
+#### 만든 것
+- **V048 부서 role**: `fn_current_dept()` 가 `rls_role_department` 매핑만 보고, `p_assets_dept_scope` 도 같은 기준으로 다시 만듦(`(SELECT fn_current_dept())`, 쿼리당 1번). `dept_infra`·`dept_dev`·`dept_sales` → NOLOGIN(role·권한·V037 로테이션 코멘트는 그대로).
+- **V049 app_users 조회 제한**: RLS — svc_api 는 유효 세션 없으면 0건, ADMIN·ANALYST·MANAGER 전체, DEPT_USER 는 **자기 행만**(지시서의 "필요한 최소" — 2-3 에서 배정 담당자 이름이 필요하면 이름만 주는 함수로). svc_auth 는 로그인 전이라 전체.
+- **V050 세션·2단계·잠금·인증 기록**
+  - `fn_app_session_user()` 에 미사용 30분(`last_used_at`), 임시 비밀번호(`must_change_password`), "2단계를 켠 사람은 필수" 추가. 최대 8시간은 CHECK. 갱신 `fn_auth_touch` 는 1분 넘었을 때만 UPDATE.
+  - 2단계: `app_user_mfa`(암호문·`last_used_step`), `app_user_recovery_codes`(sha256). 재사용은 시간 단계가 마지막보다 커야만 받음.
+  - 잠금 `app_login_state`(감사 대상 아님 — 실패마다 감사 행이 생기지 않게 app_users 와 분리). 실패 5회/15분 → 15분 잠금 + 세션 전부 폐기.
+  - `auth_events` 추가만(소유자도 UPDATE·DELETE·TRUNCATE 거부, 정리 함수 안에서만 DELETE). 없는 아이디는 `login_hmac` 32바이트만.
+  - 로그인 흐름 함수 15개(svc_auth 만 EXECUTE), 내부 도우미는 EXECUTE 없음. **svc_auth 의 `app_sessions` 직접 권한(V045 의 조회·생성·수정) 회수** — 함수로만.
+- **V051 사용자 관리**: `fn_admin_create_user`·`update_user`·`set_active`·`reset_password`·`reset_mfa`·`unlock`·`user_status`(svc_api 만 EXECUTE). 각 함수가 `fn_app_session_user()` 로 **유효한 ADMIN 세션**인지 확인.
+  마지막 활성 ADMIN 강등·비활성화 거부, 관리 함수는 advisory lock(45170051)으로 직렬화(동시에 서로 내리기 방지). 역할·부서 변경·비활성화·비밀번호 초기화·2단계 초기화 → 그 사용자 세션 전부 폐기.
+
+#### 지시서에 없어서 정한 것 (B 에서 바꿀 수 있음)
+| 항목 | 정한 것 | 이유 |
+|---|---|---|
+| TOTP 비밀키 | API 가 `secrets/` 키로 암호화한 값만 DB 에(키·평문은 DB 에 없음) | DB 덤프·백업만으로는 비밀키를 못 얻게 |
+| 없는 아이디 | HMAC-SHA256(서버 키, 소문자 아이디) | 원문 금지 + 같은 문자열 반복 시도는 묶어 볼 수 있게 |
+| 인증 기록 보존 | 1년(audit_log 와 같음), `fn_purge_auth_events()` — 만료·폐기 30일 지난 세션도 정리 | 잡 연결은 스케줄러 이미지를 다시 만드는 2-2B 에서 |
+| 실패 합산 | 비밀번호·2단계 코드·복구 코드·재사용 코드 실패를 한 계정 횟수로 | 6자리 코드 무차별 대입 방지 |
+| 관리자가 만든 계정 | `must_change_password` — 첫 로그인 때 비밀번호 변경만 가능 | 관리자가 아는 비밀번호로 업무를 하지 않게 |
+| 복구 코드 | 등록 때 8개 이상 필수 | 기기 분실 대비 |
+| 2단계 켠 뒤 비밀키 교체 | 사용자가 직접 못 함 — 관리자 `fn_admin_reset_mfa` 후 다시 등록 | 세션을 훔친 사람이 2단계를 바꿔치기 못 하게 |
+
+#### 예행연습 (db-test, 운영 덤프 복원본)
+- 운영 `pg_dump`(00:55, 30,117,976 B) → db-test 에 V001~V047 로 role 을 만든 seed 후 복원 → 47개 상태 확인.
+- **적용 전 우회 재현**: dept_dev 739건 → `app.department='인프라팀'` 1,248건. **적용 뒤** 739 → 739, 보이는 자산 부서 개발팀 하나.
+- `migrate up` 4건 0.45초, 검증절 모두 기대값. 체인 0행(감사 8,797). dept_dev·dept_infra 이벤트 건수 12~13ms(2-1 때 16~21ms). 상태 51 · 0 · 0. db-test 는 정지·삭제.
+
+#### 시험 (pytest 424개 = 기존 303 + 새 `tests/test_auth_db.py` 121)
+| 묶음 | 확인한 것 |
+|---|---|
+| 부서 role | 셋 다 NOLOGIN, `app.department` 를 다른 부서·없는 부서·빈 값으로 바꿔도 범위 그대로, 기존 `SET ROLE` 시험(`test_rls_rbac`) 통과 |
+| app_users | 세션 없음·틀린 토큰 0건, DEPT_USER 자기 행만, MANAGER·svc_auth 전체 |
+| 세션 | 미사용 29분 살아 있음 / 31분 끝, 7시간 59분 살아 있음 / 8시간 1분 끝, 9시간 세션 INSERT 거부, touch 1분 규칙, 짧은 토큰 거부, 로그아웃 즉시 끝·재사용 불가, 토큰 원문이 세션·인증 기록 어디에도 없음 |
+| 잠금 | 5회째 잠금(정확히 15분) + 기존 세션 끊김 + 로그인 거부, 잠긴 동안 실패해도 연장 없음, 15분 지나면 풀림·횟수 0, 15분 창 밖 실패는 새로 셈, 같은 주소 12회 실패해도 다른 계정 로그인 가능, 비활성 계정 거부 |
+| 2단계 | ADMIN·ANALYST 는 완료 전 업무 0, 완료하면 새 토큰·옛 토큰 끊김(세션 고정), MANAGER 는 켜기 전 바로 업무·켠 뒤 필수, DEPT_USER 선택, 같은 코드·이전 코드 거부, 코드 실패 5회 잠금, 복구 코드 해시만·한 번만·틀린 코드 실패, 복구 코드 8개 미만 거부, 켠 뒤 덮어쓰기 거부, 2단계 전 비밀번호 변경 거부 |
+| 비밀번호·내 세션 | 임시 비밀번호인 동안 업무 0 → 변경하면 새 토큰만 살고 다른 세션 전부 끊김, 내 세션 목록은 내 것만, 남의 세션 번호로 끊기 거부 |
+| 권한 | svc_auth·svc_api·security_admin·security_analyst 모두 새 테이블 5개 직접 조회·쓰기 거부(28), svc_api 는 로그인 함수 거부, svc_auth 는 내부 도우미·정리 함수 거부 |
+| 인증 기록 | 소유자도 UPDATE·DELETE·TRUNCATE 거부, 정리 함수는 1년 넘은 것만 지움·30일 지난 세션 정리, 정리 뒤에도 보호 유지 |
+| 사용자 관리 | 관리 함수 7개 × (세션 없음·MANAGER·ANALYST·DEPT_USER·2단계 안 한 ADMIN·미사용 31분 ADMIN) 전부 거부(42), svc_auth·security_admin·dept_dev 는 EXECUTE 없음, 생성은 임시 비밀번호·인증 기록 행위자·감사 로그 관리자 번호(해시 없음), 부서 없는 DEPT_USER 거부, 이름만 바꾸면 세션 유지 / 부서·역할 바꾸면 폐기, 마지막 관리자 강등·비활성화 거부(다른 관리자가 있으면 됨), 잠금 해제·2단계 초기화·비밀번호 초기화·비활성화 각각 세션 폐기와 기록 |
+- 2-1 시험 2개 수정: `app_sessions` 문자열 컬럼 없음 → 새 `user_agent`(200자, 표시용) 제외 / svc_auth 직접 INSERT·UPDATE → 함수 경유 + 직접 조회·INSERT 거부 확인.
+
+#### 운영 적용 (00:57)
+- 적용 전: pgBackRest diff `20261225-000759F_20261226-005742D` · pg_dump `security_db_20261226_005724.dump`(30,117,990 B), 둘 다 exit 0.
+- `migrate.py up`(5434, postgres): V048 0.03s · V049 0.03s · V050 0.06s · V051 0.03s. 검증절: 부서 role f f f · 우회 739/739 개발팀 · 세션 없는 app_users 0 · 로그인 함수 svc_auth 만 · 새 테이블 직접 권한 0행 · 관리 함수 svc_api 만.
+  운영에 남은 사용자·세션·인증 기록·2단계·잠금 행 **0**(검증절은 ROLLBACK).
+- 적용 뒤(00:57~01:02): auditverify·refresh_risk(손으로 1회)·pitr_drill·alertpoll 3·synth·threatlink·healthcheck 01:00 — **전부 exit 0**.
+  **최신 시점 드릴**(pg_switch_wal 뒤 00:58): **마이그레이션 51개**, 체인 0, RTO 2.0초, RPO≈23초. healthcheck 01:00 **8개 OK**·알림 0, dockerwatch 00:58 4개 OK, 대시보드 healthy·로그 오류 0. 체인 0행.
+
+#### 지시서·관례와 다르게 된 것
+- **백업을 잘못된 사용자로 먼저 실행**: `backup` 컨테이너 잡 경로를 틀린 뒤 root 로 `pgbackrest_diff` 를 돌려 **exit 31 기록 1건**(pgBackRest 가 root 거부, 백업은 안 만들어짐) — 바로 `-u postgres` 로 다시 돌려 성공.
+  scheduler `backup` 도 `-u app` 없이(root) 돌렸다 — 성공했고, 덤프 파일 주인은 원래도 모두 uid 0(맥 바인드 마운트)이라 차이 없음. 정상 경로는 `RUN_ORDER.md` 의 `exec -u app scheduler` / `exec -u postgres backup`.
+- 적용 뒤 healthcheck·dockerwatch 를 처음엔 접속 설정 없이 손으로 돌려 FAIL 이 나왔다(서비스 role·launchd 환경변수 없음) — 같은 설정으로 다시 돌려 OK. 실제 장애 아님, 알림도 안 감(dry-run).
+- 인증 기록 정리 잡은 아직 crontab 에 없다(스케줄러 이미지 재빌드와 healthcheck `JOB_PERIODS` 시험이 함께 바뀌어 B 에서).
+
+#### 남은 위험 (B 에서 지킬 것)
+- 토큰은 반드시 **함수 인자로, 서버 측 바인드**(psycopg 3)로 — `pg_stat_activity` 노출(2-1)은 그대로.
+- 없는 아이디와 있는 아이디의 **시간 차이**는 DB 가 막을 수 없다 — API 가 가짜 해시로 argon2 검증을 똑같이 해야 한다.
+- 비밀번호 변경 감사 행의 `app_user_id` 는 비어 있다(svc_auth 는 `app.session` 을 쓰지 않음) — 누가 바꿨는지는 `auth_events`(PASSWORD_CHANGE, actor) 에 있다.
+- 관리자 전원 잠김·2단계 기기 분실 복구 스크립트는 아직 없다(B). 지금은 ADMIN 이 0명이라 영향 없음.
 
 ### 2026-12-26 KST — 2단계(2-1): 사용자·세션·RLS 연계 + 감사 로그 보강 (V045~V047)
 

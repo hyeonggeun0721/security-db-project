@@ -130,7 +130,8 @@ def test_v045_login_name_unique_case_insensitive_and_one_account_per_staff(su):
 def test_v045_sessions_store_only_sha256(su):
     cur = su.cursor()
     cur.execute("SELECT string_agg(attname || ':' || format_type(atttypid, atttypmod), ',' ORDER BY attnum) "
-                "FROM pg_attribute WHERE attrelid = 'app_sessions'::regclass AND attnum > 0 AND NOT attisdropped")
+                "FROM pg_attribute WHERE attrelid = 'app_sessions'::regclass AND attnum > 0 AND NOT attisdropped "
+                "AND attname <> 'user_agent'")                            # V050: 브라우저 표시용(200자 제한, 함수만 씀)
     cols = cur.fetchone()[0]
     assert "text" not in cols and "character" not in cols                # 토큰 원문을 담을 문자열 컬럼이 없다
     uid, _ = make_user(cur, "MANAGER")
@@ -322,11 +323,15 @@ def test_v046_svc_auth_reaches_only_login_tables(su):
     cur.execute("SET LOCAL ROLE svc_auth")
     cur.execute("SELECT password_hash FROM app_users WHERE user_id = %s", (uid,))
     assert cur.fetchone()[0] == PHC
-    cur.execute("INSERT INTO app_sessions (token_hash, user_id, expires_at) VALUES (%s, %s, now() + interval '1h') "
-                "RETURNING session_id", (hashlib.sha256(b"auth-test").digest(), uid))
-    sid = cur.fetchone()[0]
-    cur.execute("UPDATE app_sessions SET revoked_at = now() WHERE session_id = %s", (sid,))
+    # V050 부터 세션은 함수로만 만든다/폐기한다 (직접 INSERT·UPDATE 권한 회수)
+    tok = secrets.token_urlsafe(32)
+    cur.execute("SELECT fn_auth_login_succeeded(%s, %s, NULL, NULL)", (uid, tok))
+    assert cur.fetchone()[0] is not None
+    cur.execute("SELECT fn_auth_logout(%s, NULL)", (tok,))
+    assert cur.fetchone()[0] is True
     for stmt in ("SELECT count(*) FROM security_events", "SELECT count(*) FROM assets",
+                 "SELECT count(*) FROM app_sessions",
+                 "INSERT INTO app_sessions (token_hash, user_id, expires_at) VALUES ('\\x00', 1, now())",
                  "DELETE FROM app_sessions", "UPDATE app_users SET role = 'ADMIN'"):
         cur.execute("SAVEPOINT s")
         with pytest.raises(psycopg2.errors.InsufficientPrivilege):

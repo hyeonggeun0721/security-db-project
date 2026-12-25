@@ -2,7 +2,7 @@
 -- PostgreSQL database dump
 --
 
-\restrict 5BjhMCAIvGYNosmnZurXfephgjfXjwpngvpeoK3joslui0bLSZBMSfc3fDh3yhR
+\restrict MArOq8HC62VyB74qdJK3ux0iGcuBOzIEcamMU2b1jrfqWwXPtaEpZvnMIeJ5ihg
 
 -- Dumped from database version 15.20 (Debian 15.20-1.pgdg12+1)
 -- Dumped by pg_dump version 15.20 (Homebrew)
@@ -30,6 +30,214 @@ CREATE EXTENSION IF NOT EXISTS vector WITH SCHEMA public;
 --
 
 COMMENT ON EXTENSION vector IS 'vector data type and ivfflat and hnsw access methods';
+
+
+--
+-- Name: fn_admin_create_user(text, text, text, text, text, integer); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.fn_admin_create_user(p_login text, p_display text, p_password_hash text, p_role text, p_department text, p_staff_id integer) RETURNS bigint
+    LANGUAGE plpgsql SECURITY DEFINER
+    SET search_path TO 'pg_catalog', 'public', 'pg_temp'
+    AS $$
+DECLARE
+    v_admin bigint := fn_admin_require();
+    v_id bigint;
+BEGIN
+    INSERT INTO app_users (login_name, display_name, password_hash, role, department, staff_id, must_change_password)
+    VALUES (p_login, p_display, p_password_hash, p_role, p_department, p_staff_id, true)
+    RETURNING user_id INTO v_id;
+    PERFORM fn_auth_event('USER_CREATE', v_id, v_admin, NULL, NULL,
+                          jsonb_build_object('role', p_role, 'department', p_department));
+    RETURN v_id;
+END $$;
+
+
+--
+-- Name: fn_admin_is_last_admin(bigint); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.fn_admin_is_last_admin(p_user_id bigint) RETURNS boolean
+    LANGUAGE sql STABLE
+    SET search_path TO 'pg_catalog', 'public', 'pg_temp'
+    AS $$
+    SELECT EXISTS (SELECT 1 FROM app_users WHERE user_id = p_user_id AND role = 'ADMIN' AND is_active)
+       AND NOT EXISTS (SELECT 1 FROM app_users WHERE role = 'ADMIN' AND is_active AND user_id <> p_user_id)
+$$;
+
+
+--
+-- Name: fn_admin_require(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.fn_admin_require() RETURNS bigint
+    LANGUAGE plpgsql
+    SET search_path TO 'pg_catalog', 'public', 'pg_temp'
+    AS $$
+DECLARE v_admin bigint;
+BEGIN
+    SELECT u.user_id INTO v_admin FROM fn_app_session_user() u WHERE u.role = 'ADMIN';
+    IF v_admin IS NULL THEN
+        RAISE EXCEPTION '관리자만 할 수 있습니다' USING ERRCODE = 'insufficient_privilege';
+    END IF;
+    PERFORM pg_advisory_xact_lock(45170051);
+    RETURN v_admin;
+END $$;
+
+
+--
+-- Name: fn_admin_reset_mfa(bigint); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.fn_admin_reset_mfa(p_user_id bigint) RETURNS void
+    LANGUAGE plpgsql SECURITY DEFINER
+    SET search_path TO 'pg_catalog', 'public', 'pg_temp'
+    AS $$
+DECLARE v_admin bigint := fn_admin_require();
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM app_users WHERE user_id = p_user_id) THEN
+        RAISE EXCEPTION '사용자가 없습니다' USING ERRCODE = 'no_data_found';
+    END IF;
+    DELETE FROM app_user_recovery_codes WHERE user_id = p_user_id;
+    DELETE FROM app_user_mfa WHERE user_id = p_user_id;
+    PERFORM fn_admin_revoke_sessions(p_user_id);
+    PERFORM fn_auth_event('MFA_RESET', p_user_id, v_admin, NULL, NULL, NULL);
+END $$;
+
+
+--
+-- Name: fn_admin_reset_password(bigint, text); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.fn_admin_reset_password(p_user_id bigint, p_password_hash text) RETURNS void
+    LANGUAGE plpgsql SECURITY DEFINER
+    SET search_path TO 'pg_catalog', 'public', 'pg_temp'
+    AS $$
+DECLARE v_admin bigint := fn_admin_require();
+BEGIN
+    UPDATE app_users SET password_hash = p_password_hash, must_change_password = true WHERE user_id = p_user_id;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION '사용자가 없습니다' USING ERRCODE = 'no_data_found';
+    END IF;
+    UPDATE app_login_state SET failed_count = 0, window_started_at = NULL, locked_until = NULL WHERE user_id = p_user_id;
+    PERFORM fn_admin_revoke_sessions(p_user_id);
+    PERFORM fn_auth_event('PASSWORD_RESET', p_user_id, v_admin, NULL, NULL, NULL);
+END $$;
+
+
+--
+-- Name: fn_admin_revoke_sessions(bigint); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.fn_admin_revoke_sessions(p_user_id bigint) RETURNS integer
+    LANGUAGE plpgsql
+    SET search_path TO 'pg_catalog', 'public', 'pg_temp'
+    AS $$
+DECLARE n integer;
+BEGIN
+    UPDATE app_sessions SET revoked_at = now() WHERE user_id = p_user_id AND revoked_at IS NULL;
+    GET DIAGNOSTICS n = ROW_COUNT;
+    RETURN n;
+END $$;
+
+
+--
+-- Name: fn_admin_set_active(bigint, boolean); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.fn_admin_set_active(p_user_id bigint, p_active boolean) RETURNS void
+    LANGUAGE plpgsql SECURITY DEFINER
+    SET search_path TO 'pg_catalog', 'public', 'pg_temp'
+    AS $$
+DECLARE v_admin bigint := fn_admin_require();
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM app_users WHERE user_id = p_user_id) THEN
+        RAISE EXCEPTION '사용자가 없습니다' USING ERRCODE = 'no_data_found';
+    END IF;
+    IF NOT p_active AND fn_admin_is_last_admin(p_user_id) THEN
+        RAISE EXCEPTION '마지막 관리자는 비활성화할 수 없습니다' USING ERRCODE = 'check_violation';
+    END IF;
+    UPDATE app_users SET is_active = p_active WHERE user_id = p_user_id AND is_active IS DISTINCT FROM p_active;
+    IF NOT p_active THEN
+        PERFORM fn_admin_revoke_sessions(p_user_id);
+    END IF;
+    PERFORM fn_auth_event(CASE WHEN p_active THEN 'USER_ACTIVATE' ELSE 'USER_DEACTIVATE' END, p_user_id, v_admin, NULL, NULL, NULL);
+END $$;
+
+
+--
+-- Name: fn_admin_unlock(bigint); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.fn_admin_unlock(p_user_id bigint) RETURNS void
+    LANGUAGE plpgsql SECURITY DEFINER
+    SET search_path TO 'pg_catalog', 'public', 'pg_temp'
+    AS $$
+DECLARE v_admin bigint := fn_admin_require();
+BEGIN
+    UPDATE app_login_state SET failed_count = 0, window_started_at = NULL, locked_until = NULL WHERE user_id = p_user_id;
+    PERFORM fn_auth_event('UNLOCK', p_user_id, v_admin, NULL, NULL, NULL);
+END $$;
+
+
+--
+-- Name: fn_admin_update_user(bigint, text, text, text, boolean); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.fn_admin_update_user(p_user_id bigint, p_display text, p_role text, p_department text, p_clear_department boolean DEFAULT false) RETURNS void
+    LANGUAGE plpgsql SECURITY DEFINER
+    SET search_path TO 'pg_catalog', 'public', 'pg_temp'
+    AS $$
+DECLARE
+    v_admin bigint := fn_admin_require();
+    o app_users;
+    v_role text;
+    v_dept text;
+BEGIN
+    SELECT * INTO o FROM app_users WHERE user_id = p_user_id FOR UPDATE;
+    IF o.user_id IS NULL THEN
+        RAISE EXCEPTION '사용자가 없습니다' USING ERRCODE = 'no_data_found';
+    END IF;
+    v_role := coalesce(p_role, o.role);
+    v_dept := CASE WHEN p_clear_department THEN NULL ELSE coalesce(p_department, o.department::text) END;
+    IF o.role = 'ADMIN' AND v_role <> 'ADMIN' AND fn_admin_is_last_admin(p_user_id) THEN
+        RAISE EXCEPTION '마지막 관리자는 강등할 수 없습니다' USING ERRCODE = 'check_violation';
+    END IF;
+    UPDATE app_users SET display_name = coalesce(p_display, o.display_name), role = v_role, department = v_dept
+    WHERE user_id = p_user_id;
+    IF v_role IS DISTINCT FROM o.role OR v_dept IS DISTINCT FROM o.department::text THEN
+        PERFORM fn_admin_revoke_sessions(p_user_id);
+    END IF;
+    PERFORM fn_auth_event('USER_UPDATE', p_user_id, v_admin, NULL, NULL,
+        jsonb_strip_nulls(jsonb_build_object(
+            'role',       CASE WHEN v_role IS DISTINCT FROM o.role THEN jsonb_build_array(o.role, v_role) END,
+            'department', CASE WHEN v_dept IS DISTINCT FROM o.department::text THEN jsonb_build_array(o.department, v_dept) END,
+            'display_name_changed', CASE WHEN p_display IS DISTINCT FROM NULL AND p_display <> o.display_name THEN true END)));
+END $$;
+
+
+--
+-- Name: fn_admin_user_status(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.fn_admin_user_status() RETURNS TABLE(user_id bigint, locked_until timestamp with time zone, mfa_enabled boolean, recovery_codes_left bigint, active_sessions bigint)
+    LANGUAGE plpgsql STABLE SECURITY DEFINER
+    SET search_path TO 'pg_catalog', 'public', 'pg_temp'
+    AS $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM fn_app_session_user() u WHERE u.role = 'ADMIN') THEN
+        RAISE EXCEPTION '관리자만 할 수 있습니다' USING ERRCODE = 'insufficient_privilege';
+    END IF;
+    RETURN QUERY
+    SELECT u.user_id,
+           CASE WHEN l.locked_until > now() THEN l.locked_until END,
+           EXISTS (SELECT 1 FROM app_user_mfa m WHERE m.user_id = u.user_id AND m.enabled_at IS NOT NULL),
+           (SELECT count(*) FROM app_user_recovery_codes c WHERE c.user_id = u.user_id AND c.used_at IS NULL),
+           (SELECT count(*) FROM app_sessions s WHERE s.user_id = u.user_id AND s.revoked_at IS NULL
+                AND s.expires_at > now() AND s.last_used_at > now() - interval '30 minutes')
+    FROM app_users u LEFT JOIN app_login_state l ON l.user_id = u.user_id
+    ORDER BY u.user_id;
+END $$;
 
 
 --
@@ -88,8 +296,12 @@ CREATE FUNCTION public.fn_app_session_user() RETURNS TABLE(user_id bigint, role 
     WHERE s.token_hash = sha256(convert_to(NULLIF(current_setting('app.session', true), ''), 'UTF8'))
       AND s.revoked_at IS NULL
       AND s.expires_at > now()
+      AND s.last_used_at > now() - interval '30 minutes'          -- 미사용 30분 (V050)
       AND u.is_active
-      AND (u.role NOT IN ('ADMIN', 'ANALYST') OR s.mfa_verified_at IS NOT NULL)
+      AND NOT u.must_change_password                              -- 임시 비밀번호인 동안은 업무 불가 (V050)
+      AND (s.mfa_verified_at IS NOT NULL
+           OR NOT (u.role IN ('ADMIN', 'ANALYST')
+                   OR EXISTS (SELECT 1 FROM app_user_mfa m WHERE m.user_id = u.user_id AND m.enabled_at IS NOT NULL)))
 $$;
 
 
@@ -381,6 +593,505 @@ COMMENT ON FUNCTION public.fn_audit_row_change() IS 'security_events/responses �
 
 
 --
+-- Name: fn_auth_addr_failures(inet, interval); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.fn_auth_addr_failures(p_addr inet, p_window interval DEFAULT '00:15:00'::interval) RETURNS bigint
+    LANGUAGE sql STABLE SECURITY DEFINER
+    SET search_path TO 'pg_catalog', 'public', 'pg_temp'
+    AS $$
+    SELECT count(*) FROM auth_events
+    WHERE client_addr = p_addr AND event_type IN ('LOGIN_FAIL', 'MFA_FAIL') AND occurred_at > now() - p_window
+$$;
+
+
+--
+-- Name: fn_auth_change_password(text, text, text, inet); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.fn_auth_change_password(p_token text, p_new_hash text, p_new_token text, p_addr inet) RETURNS bigint
+    LANGUAGE plpgsql SECURITY DEFINER
+    SET search_path TO 'pg_catalog', 'public', 'pg_temp'
+    AS $$
+DECLARE
+    s app_sessions;
+    v_new bigint;
+BEGIN
+    s := fn_auth_live_session(p_token);
+    IF s.session_id IS NULL OR (s.mfa_verified_at IS NULL AND fn_auth_mfa_required(s.user_id)) THEN
+        RAISE EXCEPTION '세션이 없습니다' USING ERRCODE = 'insufficient_privilege';
+    END IF;
+    UPDATE app_users SET password_hash = p_new_hash, must_change_password = false WHERE user_id = s.user_id;
+    UPDATE app_sessions SET revoked_at = now() WHERE user_id = s.user_id AND revoked_at IS NULL;
+    v_new := fn_auth_issue_session(s.user_id, p_new_token, s.expires_at, s.mfa_verified_at, p_addr, s.user_agent);
+    PERFORM fn_auth_event('PASSWORD_CHANGE', s.user_id, s.user_id, p_addr, v_new, NULL);
+    RETURN v_new;
+END $$;
+
+
+--
+-- Name: fn_auth_event(text, bigint, bigint, inet, bigint, jsonb, bytea); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.fn_auth_event(p_type text, p_user bigint, p_actor bigint, p_addr inet, p_session bigint, p_detail jsonb, p_login_hmac bytea DEFAULT NULL::bytea) RETURNS void
+    LANGUAGE sql
+    SET search_path TO 'pg_catalog', 'public', 'pg_temp'
+    AS $$
+    INSERT INTO auth_events (event_type, user_id, actor_user_id, client_addr, session_id, detail, login_hmac)
+    VALUES (p_type, p_user, p_actor, p_addr, p_session, p_detail, p_login_hmac)
+$$;
+
+
+--
+-- Name: fn_auth_events_block_mutation(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.fn_auth_events_block_mutation() RETURNS trigger
+    LANGUAGE plpgsql
+    SET search_path TO 'pg_catalog', 'public', 'pg_temp'
+    AS $$
+BEGIN
+    IF TG_OP = 'DELETE' AND current_setting('auth_events.maintenance', true) = 'on' THEN
+        RETURN OLD;                                -- 정리 함수 안에서만
+    END IF;
+    RAISE EXCEPTION 'auth_events 는 추가만 가능합니다: % 불가 (정리 함수만 예외)', TG_OP
+        USING ERRCODE = 'insufficient_privilege';
+END $$;
+
+
+--
+-- Name: fn_auth_issue_session(bigint, text, timestamp with time zone, timestamp with time zone, inet, text); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.fn_auth_issue_session(p_user_id bigint, p_token text, p_expires timestamp with time zone, p_mfa_verified timestamp with time zone, p_addr inet, p_ua text) RETURNS bigint
+    LANGUAGE plpgsql
+    SET search_path TO 'pg_catalog', 'public', 'pg_temp'
+    AS $$
+DECLARE v_id bigint;
+BEGIN
+    IF p_token IS NULL OR length(p_token) < 43 THEN          -- 256비트 난수(base64url 43자) 이상만
+        RAISE EXCEPTION '세션 토큰이 너무 짧습니다' USING ERRCODE = 'invalid_parameter_value';
+    END IF;
+    INSERT INTO app_sessions (token_hash, user_id, created_at, last_used_at, expires_at, mfa_verified_at, client_addr, user_agent)
+    VALUES (fn_auth_token_hash(p_token), p_user_id, now(), now(), p_expires,
+            CASE WHEN p_mfa_verified IS NULL THEN NULL ELSE now() END, p_addr, left(p_ua, 200))
+    RETURNING session_id INTO v_id;
+    RETURN v_id;
+END $$;
+
+
+SET default_tablespace = '';
+
+SET default_table_access_method = heap;
+
+--
+-- Name: app_sessions; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.app_sessions (
+    session_id bigint NOT NULL,
+    token_hash bytea NOT NULL,
+    user_id bigint NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    last_used_at timestamp with time zone DEFAULT now() NOT NULL,
+    expires_at timestamp with time zone NOT NULL,
+    revoked_at timestamp with time zone,
+    mfa_verified_at timestamp with time zone,
+    client_addr inet,
+    user_agent text,
+    CONSTRAINT app_sessions_expires_after_created CHECK ((expires_at > created_at)),
+    CONSTRAINT app_sessions_max_8h CHECK ((expires_at <= (created_at + '08:00:00'::interval))),
+    CONSTRAINT app_sessions_mfa_after_created CHECK (((mfa_verified_at IS NULL) OR (mfa_verified_at >= created_at))),
+    CONSTRAINT app_sessions_revoked_after_created CHECK (((revoked_at IS NULL) OR (revoked_at >= created_at))),
+    CONSTRAINT app_sessions_token_hash_sha256 CHECK ((octet_length(token_hash) = 32)),
+    CONSTRAINT app_sessions_user_agent_len CHECK (((user_agent IS NULL) OR (length(user_agent) <= 200)))
+);
+
+
+--
+-- Name: TABLE app_sessions; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.app_sessions IS 'V045 로그인 세션. 토큰 원문은 저장하지 않고 sha256(토큰) 32바이트만. 무효화 = revoked_at';
+
+
+--
+-- Name: fn_auth_live_session(text); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.fn_auth_live_session(p_token text) RETURNS public.app_sessions
+    LANGUAGE sql STABLE
+    SET search_path TO 'pg_catalog', 'public', 'pg_temp'
+    AS $$
+    SELECT s.*
+    FROM app_sessions s JOIN app_users u ON u.user_id = s.user_id
+    WHERE s.token_hash = fn_auth_token_hash(p_token)
+      AND s.revoked_at IS NULL
+      AND s.expires_at > now()
+      AND s.last_used_at > now() - interval '30 minutes'
+      AND u.is_active
+$$;
+
+
+--
+-- Name: fn_auth_login_failed(bigint, bytea, inet); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.fn_auth_login_failed(p_user_id bigint, p_login_hmac bytea, p_addr inet) RETURNS timestamp with time zone
+    LANGUAGE plpgsql SECURITY DEFINER
+    SET search_path TO 'pg_catalog', 'public', 'pg_temp'
+    AS $$
+BEGIN
+    IF p_user_id IS NULL OR NOT EXISTS (SELECT 1 FROM app_users WHERE user_id = p_user_id) THEN
+        PERFORM fn_auth_event('LOGIN_FAIL', NULL, NULL, p_addr, NULL, jsonb_build_object('unknown_login', true), p_login_hmac);
+        RETURN NULL;
+    END IF;
+    RETURN fn_auth_register_failure(p_user_id, 'LOGIN_FAIL', p_addr, NULL);
+END $$;
+
+
+--
+-- Name: fn_auth_login_succeeded(bigint, text, inet, text); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.fn_auth_login_succeeded(p_user_id bigint, p_token text, p_addr inet, p_ua text) RETURNS bigint
+    LANGUAGE plpgsql SECURITY DEFINER
+    SET search_path TO 'pg_catalog', 'public', 'pg_temp'
+    AS $$
+DECLARE v_id bigint;
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM app_users WHERE user_id = p_user_id AND is_active) THEN
+        RAISE EXCEPTION '로그인할 수 없습니다' USING ERRCODE = 'insufficient_privilege';
+    END IF;
+    IF EXISTS (SELECT 1 FROM app_login_state WHERE user_id = p_user_id AND locked_until > now()) THEN
+        RAISE EXCEPTION '로그인할 수 없습니다' USING ERRCODE = 'insufficient_privilege';
+    END IF;
+    UPDATE app_login_state SET failed_count = 0, window_started_at = NULL, locked_until = NULL WHERE user_id = p_user_id;
+    v_id := fn_auth_issue_session(p_user_id, p_token, now() + interval '8 hours', NULL, p_addr, p_ua);
+    PERFORM fn_auth_event('LOGIN_OK', p_user_id, NULL, p_addr, v_id, NULL);
+    RETURN v_id;
+END $$;
+
+
+--
+-- Name: fn_auth_logout(text, inet); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.fn_auth_logout(p_token text, p_addr inet) RETURNS boolean
+    LANGUAGE plpgsql SECURITY DEFINER
+    SET search_path TO 'pg_catalog', 'public', 'pg_temp'
+    AS $$
+DECLARE s app_sessions;
+BEGIN
+    SELECT * INTO s FROM app_sessions WHERE token_hash = fn_auth_token_hash(p_token) AND revoked_at IS NULL;
+    IF s.session_id IS NULL THEN
+        RETURN false;
+    END IF;
+    UPDATE app_sessions SET revoked_at = now() WHERE session_id = s.session_id;
+    PERFORM fn_auth_event('LOGOUT', s.user_id, NULL, p_addr, s.session_id, NULL);
+    RETURN true;
+END $$;
+
+
+--
+-- Name: fn_auth_lookup(text); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.fn_auth_lookup(p_login text) RETURNS TABLE(user_id bigint, password_hash text, is_active boolean, locked_until timestamp with time zone)
+    LANGUAGE sql STABLE SECURITY DEFINER
+    SET search_path TO 'pg_catalog', 'public', 'pg_temp'
+    AS $$
+    SELECT u.user_id, u.password_hash, u.is_active,
+           CASE WHEN l.locked_until > now() THEN l.locked_until END
+    FROM app_users u LEFT JOIN app_login_state l ON l.user_id = u.user_id
+    WHERE lower(u.login_name) = lower(p_login)
+$$;
+
+
+--
+-- Name: fn_auth_mfa_begin(text, bytea, inet); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.fn_auth_mfa_begin(p_token text, p_ciphertext bytea, p_addr inet) RETURNS void
+    LANGUAGE plpgsql SECURITY DEFINER
+    SET search_path TO 'pg_catalog', 'public', 'pg_temp'
+    AS $$
+DECLARE s app_sessions;
+BEGIN
+    s := fn_auth_live_session(p_token);
+    IF s.session_id IS NULL THEN
+        RAISE EXCEPTION '세션이 없습니다' USING ERRCODE = 'insufficient_privilege';
+    END IF;
+    IF EXISTS (SELECT 1 FROM app_user_mfa WHERE user_id = s.user_id AND enabled_at IS NOT NULL) THEN
+        RAISE EXCEPTION '이미 2단계 인증이 켜져 있습니다' USING ERRCODE = 'unique_violation';
+    END IF;
+    INSERT INTO app_user_mfa (user_id, secret_ciphertext, enabled_at, last_used_step)
+    VALUES (s.user_id, p_ciphertext, NULL, NULL)
+    ON CONFLICT (user_id) DO UPDATE SET secret_ciphertext = EXCLUDED.secret_ciphertext, created_at = now(), last_used_step = NULL;
+    PERFORM fn_auth_event('MFA_ENROLL_BEGIN', s.user_id, NULL, p_addr, s.session_id, NULL);
+END $$;
+
+
+--
+-- Name: fn_auth_mfa_complete(text, bigint, text, text[], inet); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.fn_auth_mfa_complete(p_token text, p_step bigint, p_new_token text, p_recovery_codes text[], p_addr inet) RETURNS bigint
+    LANGUAGE plpgsql SECURITY DEFINER
+    SET search_path TO 'pg_catalog', 'public', 'pg_temp'
+    AS $$
+DECLARE
+    s  app_sessions;
+    m  app_user_mfa;
+    v_new bigint;
+    v_enroll boolean;
+BEGIN
+    s := fn_auth_live_session(p_token);
+    IF s.session_id IS NULL THEN
+        RAISE EXCEPTION '세션이 없습니다' USING ERRCODE = 'insufficient_privilege';
+    END IF;
+    SELECT * INTO m FROM app_user_mfa WHERE user_id = s.user_id FOR UPDATE;
+    IF m.user_id IS NULL THEN
+        RAISE EXCEPTION '2단계 인증이 등록되지 않았습니다' USING ERRCODE = 'no_data_found';
+    END IF;
+    IF p_step IS NULL OR p_step < 0 OR (m.last_used_step IS NOT NULL AND p_step <= m.last_used_step) THEN
+        -- 같은 코드·이전 코드 재사용 → 실패 1회(기록·잠금 판정). 예외 대신 NULL — 기록이 롤백되지 않게
+        PERFORM fn_auth_register_failure(s.user_id, 'MFA_FAIL', p_addr, s.session_id);
+        RETURN NULL;
+    END IF;
+    v_enroll := m.enabled_at IS NULL;
+    IF v_enroll THEN
+        IF p_recovery_codes IS NULL OR cardinality(p_recovery_codes) < 8 THEN
+            RAISE EXCEPTION '복구 코드가 필요합니다' USING ERRCODE = 'invalid_parameter_value';
+        END IF;
+        UPDATE app_user_mfa SET enabled_at = now(), last_used_step = p_step WHERE user_id = s.user_id;
+        DELETE FROM app_user_recovery_codes WHERE user_id = s.user_id;
+        INSERT INTO app_user_recovery_codes (user_id, code_hash)
+        SELECT s.user_id, sha256(convert_to(c, 'UTF8')) FROM unnest(p_recovery_codes) c;
+    ELSE
+        UPDATE app_user_mfa SET last_used_step = p_step WHERE user_id = s.user_id;
+    END IF;
+    UPDATE app_sessions SET revoked_at = now() WHERE session_id = s.session_id;
+    v_new := fn_auth_issue_session(s.user_id, p_new_token, s.expires_at, now(), p_addr, s.user_agent);
+    UPDATE app_login_state SET failed_count = 0, window_started_at = NULL WHERE user_id = s.user_id;
+    PERFORM fn_auth_event(CASE WHEN v_enroll THEN 'MFA_ENROLL' ELSE 'MFA_OK' END, s.user_id, NULL, p_addr, v_new, NULL);
+    RETURN v_new;
+END $$;
+
+
+--
+-- Name: fn_auth_mfa_failed(text, inet); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.fn_auth_mfa_failed(p_token text, p_addr inet) RETURNS timestamp with time zone
+    LANGUAGE plpgsql SECURITY DEFINER
+    SET search_path TO 'pg_catalog', 'public', 'pg_temp'
+    AS $$
+DECLARE s app_sessions;
+BEGIN
+    s := fn_auth_live_session(p_token);
+    IF s.session_id IS NULL THEN
+        RETURN NULL;
+    END IF;
+    RETURN fn_auth_register_failure(s.user_id, 'MFA_FAIL', p_addr, s.session_id);
+END $$;
+
+
+--
+-- Name: fn_auth_mfa_required(bigint); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.fn_auth_mfa_required(p_user_id bigint) RETURNS boolean
+    LANGUAGE sql STABLE
+    SET search_path TO 'pg_catalog', 'public', 'pg_temp'
+    AS $$
+    SELECT EXISTS (SELECT 1 FROM app_users u WHERE u.user_id = p_user_id AND u.role IN ('ADMIN', 'ANALYST'))
+        OR EXISTS (SELECT 1 FROM app_user_mfa m WHERE m.user_id = p_user_id AND m.enabled_at IS NOT NULL)
+$$;
+
+
+--
+-- Name: fn_auth_mfa_state(text); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.fn_auth_mfa_state(p_token text) RETURNS TABLE(secret_ciphertext bytea, enabled boolean, last_used_step bigint)
+    LANGUAGE sql STABLE SECURITY DEFINER
+    SET search_path TO 'pg_catalog', 'public', 'pg_temp'
+    AS $$
+    SELECT m.secret_ciphertext, m.enabled_at IS NOT NULL, m.last_used_step
+    FROM fn_auth_live_session(p_token) s JOIN app_user_mfa m ON m.user_id = s.user_id
+$$;
+
+
+--
+-- Name: fn_auth_my_sessions(text); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.fn_auth_my_sessions(p_token text) RETURNS TABLE(session_id bigint, created_at timestamp with time zone, last_used_at timestamp with time zone, expires_at timestamp with time zone, client_addr inet, user_agent text, is_current boolean)
+    LANGUAGE sql STABLE SECURITY DEFINER
+    SET search_path TO 'pg_catalog', 'public', 'pg_temp'
+    AS $$
+    SELECT a.session_id, a.created_at, a.last_used_at, a.expires_at, a.client_addr, a.user_agent,
+           a.session_id = me.session_id
+    FROM fn_auth_live_session(p_token) me
+    JOIN app_sessions a ON a.user_id = me.user_id
+    WHERE a.revoked_at IS NULL AND a.expires_at > now() AND a.last_used_at > now() - interval '30 minutes'
+    ORDER BY a.created_at DESC
+$$;
+
+
+--
+-- Name: fn_auth_recovery_complete(text, text, text, inet); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.fn_auth_recovery_complete(p_token text, p_code text, p_new_token text, p_addr inet) RETURNS bigint
+    LANGUAGE plpgsql SECURITY DEFINER
+    SET search_path TO 'pg_catalog', 'public', 'pg_temp'
+    AS $$
+DECLARE
+    s  app_sessions;
+    v_code bigint;
+    v_new bigint;
+BEGIN
+    s := fn_auth_live_session(p_token);
+    IF s.session_id IS NULL THEN
+        RAISE EXCEPTION '세션이 없습니다' USING ERRCODE = 'insufficient_privilege';
+    END IF;
+    UPDATE app_user_recovery_codes SET used_at = now()
+    WHERE user_id = s.user_id AND used_at IS NULL AND code_hash = sha256(convert_to(coalesce(p_code, ''), 'UTF8'))
+      AND EXISTS (SELECT 1 FROM app_user_mfa m WHERE m.user_id = s.user_id AND m.enabled_at IS NOT NULL)
+    RETURNING code_id INTO v_code;
+    IF v_code IS NULL THEN
+        PERFORM fn_auth_register_failure(s.user_id, 'MFA_FAIL', p_addr, s.session_id);
+        RETURN NULL;
+    END IF;
+    UPDATE app_sessions SET revoked_at = now() WHERE session_id = s.session_id;
+    v_new := fn_auth_issue_session(s.user_id, p_new_token, s.expires_at, now(), p_addr, s.user_agent);
+    UPDATE app_login_state SET failed_count = 0, window_started_at = NULL WHERE user_id = s.user_id;
+    PERFORM fn_auth_event('RECOVERY_USED', s.user_id, NULL, p_addr, v_new,
+                          jsonb_build_object('remaining', (SELECT count(*) FROM app_user_recovery_codes
+                                                           WHERE user_id = s.user_id AND used_at IS NULL)));
+    RETURN v_new;
+END $$;
+
+
+--
+-- Name: fn_auth_register_failure(bigint, text, inet, bigint); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.fn_auth_register_failure(p_user_id bigint, p_type text, p_addr inet, p_session bigint) RETURNS timestamp with time zone
+    LANGUAGE plpgsql
+    SET search_path TO 'pg_catalog', 'public', 'pg_temp'
+    AS $$
+DECLARE
+    st app_login_state;
+BEGIN
+    INSERT INTO app_login_state (user_id) VALUES (p_user_id) ON CONFLICT (user_id) DO NOTHING;
+    SELECT * INTO st FROM app_login_state WHERE user_id = p_user_id FOR UPDATE;
+
+    IF st.locked_until IS NOT NULL AND st.locked_until > now() THEN
+        PERFORM fn_auth_event(p_type, p_user_id, NULL, p_addr, p_session, jsonb_build_object('locked', true));
+        RETURN st.locked_until;                    -- 잠긴 동안의 시도는 기록만(잠금을 늘리지 않음)
+    END IF;
+
+    IF st.window_started_at IS NULL OR st.window_started_at < now() - interval '15 minutes' THEN
+        st.failed_count := 1;
+        st.window_started_at := now();
+    ELSE
+        st.failed_count := st.failed_count + 1;
+    END IF;
+    PERFORM fn_auth_event(p_type, p_user_id, NULL, p_addr, p_session, jsonb_build_object('count', st.failed_count));
+
+    IF st.failed_count >= 5 THEN
+        UPDATE app_login_state SET failed_count = 0, window_started_at = NULL, locked_until = now() + interval '15 minutes'
+        WHERE user_id = p_user_id;
+        UPDATE app_sessions SET revoked_at = now() WHERE user_id = p_user_id AND revoked_at IS NULL;
+        PERFORM fn_auth_event('LOCKED', p_user_id, NULL, p_addr, p_session, jsonb_build_object('minutes', 15));
+        RETURN now() + interval '15 minutes';
+    END IF;
+
+    UPDATE app_login_state SET failed_count = st.failed_count, window_started_at = st.window_started_at, locked_until = NULL
+    WHERE user_id = p_user_id;
+    RETURN NULL;
+END $$;
+
+
+--
+-- Name: fn_auth_revoke_my_session(text, bigint, inet); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.fn_auth_revoke_my_session(p_token text, p_session_id bigint, p_addr inet) RETURNS boolean
+    LANGUAGE plpgsql SECURITY DEFINER
+    SET search_path TO 'pg_catalog', 'public', 'pg_temp'
+    AS $$
+DECLARE
+    me app_sessions;
+    n  integer;
+BEGIN
+    me := fn_auth_live_session(p_token);
+    IF me.session_id IS NULL THEN
+        RETURN false;
+    END IF;
+    UPDATE app_sessions SET revoked_at = now()
+    WHERE session_id = p_session_id AND user_id = me.user_id AND revoked_at IS NULL;   -- 남의 세션 번호는 0행
+    GET DIAGNOSTICS n = ROW_COUNT;
+    IF n = 1 THEN
+        PERFORM fn_auth_event('SESSION_REVOKE', me.user_id, me.user_id, p_addr, p_session_id, NULL);
+    END IF;
+    RETURN n = 1;
+END $$;
+
+
+--
+-- Name: fn_auth_session_state(text); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.fn_auth_session_state(p_token text) RETURNS TABLE(session_id bigint, user_id bigint, login_name text, display_name text, role text, department text, mfa_required boolean, mfa_enabled boolean, mfa_pending boolean, mfa_verified boolean, must_change_password boolean, created_at timestamp with time zone, expires_at timestamp with time zone)
+    LANGUAGE sql STABLE SECURITY DEFINER
+    SET search_path TO 'pg_catalog', 'public', 'pg_temp'
+    AS $$
+    SELECT s.session_id, u.user_id, u.login_name, u.display_name, u.role, u.department::text,
+           fn_auth_mfa_required(u.user_id),
+           EXISTS (SELECT 1 FROM app_user_mfa m WHERE m.user_id = u.user_id AND m.enabled_at IS NOT NULL),
+           EXISTS (SELECT 1 FROM app_user_mfa m WHERE m.user_id = u.user_id AND m.enabled_at IS NULL),
+           s.mfa_verified_at IS NOT NULL,
+           u.must_change_password, s.created_at, s.expires_at
+    FROM fn_auth_live_session(p_token) s JOIN app_users u ON u.user_id = s.user_id
+$$;
+
+
+--
+-- Name: fn_auth_token_hash(text); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.fn_auth_token_hash(p_token text) RETURNS bytea
+    LANGUAGE sql IMMUTABLE
+    SET search_path TO 'pg_catalog', 'public', 'pg_temp'
+    AS $$ SELECT sha256(convert_to(NULLIF(p_token, ''), 'UTF8')) $$;
+
+
+--
+-- Name: fn_auth_touch(text); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.fn_auth_touch(p_token text) RETURNS boolean
+    LANGUAGE plpgsql SECURITY DEFINER
+    SET search_path TO 'pg_catalog', 'public', 'pg_temp'
+    AS $$
+DECLARE s app_sessions;
+BEGIN
+    s := fn_auth_live_session(p_token);
+    IF s.session_id IS NULL THEN
+        RETURN false;
+    END IF;
+    IF s.last_used_at < now() - interval '1 minute' THEN
+        UPDATE app_sessions SET last_used_at = now() WHERE session_id = s.session_id;
+    END IF;
+    RETURN true;
+END $$;
+
+
+--
 -- Name: fn_current_dept(); Type: FUNCTION; Schema: public; Owner: -
 --
 
@@ -388,10 +1099,7 @@ CREATE FUNCTION public.fn_current_dept() RETURNS text
     LANGUAGE sql STABLE
     SET search_path TO 'pg_catalog', 'public', 'pg_temp'
     AS $$
-    SELECT COALESCE(
-        NULLIF(current_setting('app.department', true), ''),
-        (SELECT r.department FROM rls_role_department r WHERE r.role_name = current_user)
-    );
+    SELECT r.department::text FROM rls_role_department r WHERE r.role_name = current_user;
 $$;
 
 
@@ -399,7 +1107,7 @@ $$;
 -- Name: FUNCTION fn_current_dept(); Type: COMMENT; Schema: public; Owner: -
 --
 
-COMMENT ON FUNCTION public.fn_current_dept() IS '현재 세션의 부서 컨텍스트(RLS). SECURITY INVOKER 지만 RLS 경로라 search_path 고정으로 하이재킹 차단.';
+COMMENT ON FUNCTION public.fn_current_dept() IS 'V048 현재 DB role 의 부서(rls_role_department 매핑만). app.department 설정값은 보지 않는다';
 
 
 --
@@ -447,6 +1155,26 @@ $$;
 --
 
 COMMENT ON FUNCTION public.fn_event_department(p_event_id integer) IS 'event_id -> 자산 부서 (RLS 우회 조회용). SECURITY DEFINER + search_path 고정으로 하이재킹 차단.';
+
+
+--
+-- Name: fn_purge_auth_events(interval); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.fn_purge_auth_events(p_retention interval DEFAULT '1 year'::interval) RETURNS bigint
+    LANGUAGE plpgsql SECURITY DEFINER
+    SET search_path TO 'pg_catalog', 'public', 'pg_temp'
+    AS $$
+DECLARE n bigint; m bigint;
+BEGIN
+    PERFORM set_config('auth_events.maintenance', 'on', true);
+    DELETE FROM auth_events WHERE occurred_at < now() - p_retention;
+    GET DIAGNOSTICS n = ROW_COUNT;
+    PERFORM set_config('auth_events.maintenance', 'off', true);
+    DELETE FROM app_sessions WHERE coalesce(revoked_at, expires_at) < now() - interval '30 days';
+    GET DIAGNOSTICS m = ROW_COUNT;
+    RETURN n + m;
+END $$;
 
 
 --
@@ -598,10 +1326,6 @@ END $$;
 COMMENT ON FUNCTION public.fn_verify_audit_chain() IS 'audit_log 해시 체인 무결성 검증. 조작/삭제/삽입된 지점을 행으로 반환. 0행이면 무결.';
 
 
-SET default_tablespace = '';
-
-SET default_table_access_method = heap;
-
 --
 -- Name: alert_log; Type: TABLE; Schema: public; Owner: -
 --
@@ -654,30 +1378,16 @@ ALTER SEQUENCE public.alert_log_alert_id_seq OWNED BY public.alert_log.alert_id;
 
 
 --
--- Name: app_sessions; Type: TABLE; Schema: public; Owner: -
+-- Name: app_login_state; Type: TABLE; Schema: public; Owner: -
 --
 
-CREATE TABLE public.app_sessions (
-    session_id bigint NOT NULL,
-    token_hash bytea NOT NULL,
+CREATE TABLE public.app_login_state (
     user_id bigint NOT NULL,
-    created_at timestamp with time zone DEFAULT now() NOT NULL,
-    last_used_at timestamp with time zone DEFAULT now() NOT NULL,
-    expires_at timestamp with time zone NOT NULL,
-    revoked_at timestamp with time zone,
-    mfa_verified_at timestamp with time zone,
-    CONSTRAINT app_sessions_expires_after_created CHECK ((expires_at > created_at)),
-    CONSTRAINT app_sessions_mfa_after_created CHECK (((mfa_verified_at IS NULL) OR (mfa_verified_at >= created_at))),
-    CONSTRAINT app_sessions_revoked_after_created CHECK (((revoked_at IS NULL) OR (revoked_at >= created_at))),
-    CONSTRAINT app_sessions_token_hash_sha256 CHECK ((octet_length(token_hash) = 32))
+    failed_count integer DEFAULT 0 NOT NULL,
+    window_started_at timestamp with time zone,
+    locked_until timestamp with time zone,
+    CONSTRAINT app_login_state_count_nonneg CHECK ((failed_count >= 0))
 );
-
-
---
--- Name: TABLE app_sessions; Type: COMMENT; Schema: public; Owner: -
---
-
-COMMENT ON TABLE public.app_sessions IS 'V045 로그인 세션. 토큰 원문은 저장하지 않고 sha256(토큰) 32바이트만. 무효화 = revoked_at';
 
 
 --
@@ -686,6 +1396,63 @@ COMMENT ON TABLE public.app_sessions IS 'V045 로그인 세션. 토큰 원문은
 
 ALTER TABLE public.app_sessions ALTER COLUMN session_id ADD GENERATED ALWAYS AS IDENTITY (
     SEQUENCE NAME public.app_sessions_session_id_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1
+);
+
+
+--
+-- Name: app_user_mfa; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.app_user_mfa (
+    user_id bigint NOT NULL,
+    secret_ciphertext bytea NOT NULL,
+    enabled_at timestamp with time zone,
+    last_used_step bigint,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT app_user_mfa_ciphertext_len CHECK (((octet_length(secret_ciphertext) >= 28) AND (octet_length(secret_ciphertext) <= 512))),
+    CONSTRAINT app_user_mfa_step_nonneg CHECK (((last_used_step IS NULL) OR (last_used_step >= 0)))
+);
+
+
+--
+-- Name: TABLE app_user_mfa; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.app_user_mfa IS 'V050 TOTP. 비밀키는 API 가 secrets 키로 암호화한 값만. enabled_at 이 있으면 역할과 무관하게 2단계 필수';
+
+
+--
+-- Name: app_user_recovery_codes; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.app_user_recovery_codes (
+    code_id bigint NOT NULL,
+    user_id bigint NOT NULL,
+    code_hash bytea NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    used_at timestamp with time zone,
+    CONSTRAINT app_user_recovery_codes_sha256 CHECK ((octet_length(code_hash) = 32))
+);
+
+
+--
+-- Name: TABLE app_user_recovery_codes; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.app_user_recovery_codes IS 'V050 일회용 복구 코드 — sha256 해시만. 원문은 등록 때 한 번만 사용자에게';
+
+
+--
+-- Name: app_user_recovery_codes_code_id_seq; Type: SEQUENCE; Schema: public; Owner: -
+--
+
+ALTER TABLE public.app_user_recovery_codes ALTER COLUMN code_id ADD GENERATED ALWAYS AS IDENTITY (
+    SEQUENCE NAME public.app_user_recovery_codes_code_id_seq
     START WITH 1
     INCREMENT BY 1
     NO MINVALUE
@@ -709,6 +1476,7 @@ CREATE TABLE public.app_users (
     is_active boolean DEFAULT true NOT NULL,
     created_at timestamp with time zone DEFAULT now() NOT NULL,
     updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    must_change_password boolean DEFAULT false NOT NULL,
     CONSTRAINT app_users_dept_user_needs_department CHECK (((role <> 'DEPT_USER'::text) OR (department IS NOT NULL))),
     CONSTRAINT app_users_display_name_len CHECK (((length(btrim(display_name)) >= 1) AND (length(btrim(display_name)) <= 100))),
     CONSTRAINT app_users_login_name_format CHECK ((login_name ~ '^[A-Za-z0-9._@-]{3,64}$'::text)),
@@ -929,6 +1697,47 @@ COMMENT ON COLUMN public.audit_log_archive.old_data IS '변경 전 행 스냅샷
 --
 
 COMMENT ON COLUMN public.audit_log_archive.new_data IS '변경 후 행 스냅샷(JSONB). DELETE의 경우 NULL';
+
+
+--
+-- Name: auth_events; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.auth_events (
+    event_id bigint NOT NULL,
+    occurred_at timestamp with time zone DEFAULT now() NOT NULL,
+    event_type text NOT NULL,
+    user_id bigint,
+    actor_user_id bigint,
+    login_hmac bytea,
+    client_addr inet,
+    session_id bigint,
+    detail jsonb,
+    CONSTRAINT auth_events_detail_len CHECK (((detail IS NULL) OR (octet_length((detail)::text) <= 2000))),
+    CONSTRAINT auth_events_login_hmac_len CHECK (((login_hmac IS NULL) OR (octet_length(login_hmac) = 32))),
+    CONSTRAINT auth_events_type_check CHECK ((event_type = ANY (ARRAY['LOGIN_OK'::text, 'LOGIN_FAIL'::text, 'LOCKED'::text, 'LOGOUT'::text, 'SESSION_REVOKE'::text, 'MFA_ENROLL_BEGIN'::text, 'MFA_ENROLL'::text, 'MFA_OK'::text, 'MFA_FAIL'::text, 'RECOVERY_USED'::text, 'PASSWORD_CHANGE'::text, 'USER_CREATE'::text, 'USER_UPDATE'::text, 'USER_DEACTIVATE'::text, 'USER_ACTIVATE'::text, 'PASSWORD_RESET'::text, 'MFA_RESET'::text, 'UNLOCK'::text])))
+);
+
+
+--
+-- Name: TABLE auth_events; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.auth_events IS 'V050 인증 기록(추가만). 보존 1년 — fn_purge_auth_events(). 없는 아이디는 login_hmac 만';
+
+
+--
+-- Name: auth_events_event_id_seq; Type: SEQUENCE; Schema: public; Owner: -
+--
+
+ALTER TABLE public.auth_events ALTER COLUMN event_id ADD GENERATED ALWAYS AS IDENTITY (
+    SEQUENCE NAME public.auth_events_event_id_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1
+);
 
 
 --
@@ -1848,6 +2657,14 @@ ALTER TABLE ONLY public.alert_log
 
 
 --
+-- Name: app_login_state app_login_state_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.app_login_state
+    ADD CONSTRAINT app_login_state_pkey PRIMARY KEY (user_id);
+
+
+--
 -- Name: app_sessions app_sessions_pkey; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -1861,6 +2678,30 @@ ALTER TABLE ONLY public.app_sessions
 
 ALTER TABLE ONLY public.app_sessions
     ADD CONSTRAINT app_sessions_token_hash_unique UNIQUE (token_hash);
+
+
+--
+-- Name: app_user_mfa app_user_mfa_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.app_user_mfa
+    ADD CONSTRAINT app_user_mfa_pkey PRIMARY KEY (user_id);
+
+
+--
+-- Name: app_user_recovery_codes app_user_recovery_codes_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.app_user_recovery_codes
+    ADD CONSTRAINT app_user_recovery_codes_pkey PRIMARY KEY (code_id);
+
+
+--
+-- Name: app_user_recovery_codes app_user_recovery_codes_unique; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.app_user_recovery_codes
+    ADD CONSTRAINT app_user_recovery_codes_unique UNIQUE (code_hash);
 
 
 --
@@ -1901,6 +2742,14 @@ ALTER TABLE ONLY public.assets
 
 ALTER TABLE ONLY public.audit_log
     ADD CONSTRAINT audit_log_pkey PRIMARY KEY (audit_id);
+
+
+--
+-- Name: auth_events auth_events_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.auth_events
+    ADD CONSTRAINT auth_events_pkey PRIMARY KEY (event_id);
 
 
 --
@@ -2061,10 +2910,24 @@ CREATE INDEX idx_alert_log_type ON public.alert_log USING btree (alert_type, cre
 
 
 --
+-- Name: idx_app_sessions_expires; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_app_sessions_expires ON public.app_sessions USING btree (expires_at);
+
+
+--
 -- Name: idx_app_sessions_user_id; Type: INDEX; Schema: public; Owner: -
 --
 
 CREATE INDEX idx_app_sessions_user_id ON public.app_sessions USING btree (user_id);
+
+
+--
+-- Name: idx_app_user_recovery_codes_user; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_app_user_recovery_codes_user ON public.app_user_recovery_codes USING btree (user_id);
 
 
 --
@@ -2086,6 +2949,27 @@ CREATE INDEX idx_asset_vulnerabilities_vuln_id ON public.asset_vulnerabilities U
 --
 
 CREATE INDEX idx_audit_log_table_time ON public.audit_log USING btree (table_name, changed_at DESC);
+
+
+--
+-- Name: idx_auth_events_addr_fail; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_auth_events_addr_fail ON public.auth_events USING btree (client_addr, occurred_at) WHERE (event_type = ANY (ARRAY['LOGIN_FAIL'::text, 'MFA_FAIL'::text]));
+
+
+--
+-- Name: idx_auth_events_time; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_auth_events_time ON public.auth_events USING btree (occurred_at);
+
+
+--
+-- Name: idx_auth_events_user_time; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_auth_events_user_time ON public.auth_events USING btree (user_id, occurred_at DESC);
 
 
 --
@@ -2285,6 +3169,20 @@ CREATE TRIGGER trg_audit_security_events AFTER INSERT OR DELETE OR UPDATE ON pub
 
 
 --
+-- Name: auth_events trg_auth_events_no_truncate; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER trg_auth_events_no_truncate BEFORE TRUNCATE ON public.auth_events FOR EACH STATEMENT EXECUTE FUNCTION public.fn_auth_events_block_mutation();
+
+
+--
+-- Name: auth_events trg_auth_events_no_update; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER trg_auth_events_no_update BEFORE DELETE OR UPDATE ON public.auth_events FOR EACH ROW EXECUTE FUNCTION public.fn_auth_events_block_mutation();
+
+
+--
 -- Name: responses trg_responses_time_check; Type: TRIGGER; Schema: public; Owner: -
 --
 
@@ -2340,11 +3238,35 @@ ALTER TABLE ONLY public.event_threat_matches
 
 
 --
+-- Name: app_login_state fk_app_login_state_user; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.app_login_state
+    ADD CONSTRAINT fk_app_login_state_user FOREIGN KEY (user_id) REFERENCES public.app_users(user_id) ON UPDATE CASCADE ON DELETE RESTRICT;
+
+
+--
 -- Name: app_sessions fk_app_sessions_user; Type: FK CONSTRAINT; Schema: public; Owner: -
 --
 
 ALTER TABLE ONLY public.app_sessions
     ADD CONSTRAINT fk_app_sessions_user FOREIGN KEY (user_id) REFERENCES public.app_users(user_id) ON UPDATE CASCADE ON DELETE RESTRICT;
+
+
+--
+-- Name: app_user_mfa fk_app_user_mfa_user; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.app_user_mfa
+    ADD CONSTRAINT fk_app_user_mfa_user FOREIGN KEY (user_id) REFERENCES public.app_users(user_id) ON UPDATE CASCADE ON DELETE RESTRICT;
+
+
+--
+-- Name: app_user_recovery_codes fk_app_user_recovery_codes_user; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.app_user_recovery_codes
+    ADD CONSTRAINT fk_app_user_recovery_codes_user FOREIGN KEY (user_id) REFERENCES public.app_users(user_id) ON UPDATE CASCADE ON DELETE RESTRICT;
 
 
 --
@@ -2385,6 +3307,22 @@ ALTER TABLE ONLY public.audit_log
 
 ALTER TABLE ONLY public.audit_log_archive
     ADD CONSTRAINT fk_audit_log_archive_app_user FOREIGN KEY (app_user_id) REFERENCES public.app_users(user_id) ON UPDATE RESTRICT ON DELETE RESTRICT;
+
+
+--
+-- Name: auth_events fk_auth_events_actor; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.auth_events
+    ADD CONSTRAINT fk_auth_events_actor FOREIGN KEY (actor_user_id) REFERENCES public.app_users(user_id) ON UPDATE CASCADE ON DELETE RESTRICT;
+
+
+--
+-- Name: auth_events fk_auth_events_user; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.auth_events
+    ADD CONSTRAINT fk_auth_events_user FOREIGN KEY (user_id) REFERENCES public.app_users(user_id) ON UPDATE CASCADE ON DELETE RESTRICT;
 
 
 --
@@ -2468,6 +3406,12 @@ ALTER TABLE ONLY public.threat_reports
 
 
 --
+-- Name: app_users; Type: ROW SECURITY; Schema: public; Owner: -
+--
+
+ALTER TABLE public.app_users ENABLE ROW LEVEL SECURITY;
+
+--
 -- Name: asset_vulnerabilities; Type: ROW SECURITY; Schema: public; Owner: -
 --
 
@@ -2478,6 +3422,20 @@ ALTER TABLE public.asset_vulnerabilities ENABLE ROW LEVEL SECURITY;
 --
 
 ALTER TABLE public.assets ENABLE ROW LEVEL SECURITY;
+
+--
+-- Name: app_users p_app_users_svc_api; Type: POLICY; Schema: public; Owner: -
+--
+
+CREATE POLICY p_app_users_svc_api ON public.app_users FOR SELECT TO svc_api USING (((( SELECT public.fn_app_role() AS fn_app_role) = ANY (ARRAY['ADMIN'::text, 'ANALYST'::text, 'MANAGER'::text])) OR (user_id = ( SELECT public.fn_app_user_id() AS fn_app_user_id))));
+
+
+--
+-- Name: app_users p_app_users_svc_auth; Type: POLICY; Schema: public; Owner: -
+--
+
+CREATE POLICY p_app_users_svc_auth ON public.app_users FOR SELECT TO svc_auth USING (true);
+
 
 --
 -- Name: asset_vulnerabilities p_asset_vulns_rbac_admin; Type: POLICY; Schema: public; Owner: -
@@ -2525,9 +3483,7 @@ CREATE POLICY p_asset_vulns_svc_kisa_update ON public.asset_vulnerabilities FOR 
 -- Name: assets p_assets_dept_scope; Type: POLICY; Schema: public; Owner: -
 --
 
-CREATE POLICY p_assets_dept_scope ON public.assets FOR SELECT TO dept_infra, dept_dev, dept_sales USING (((department)::text = COALESCE(NULLIF(current_setting('app.department'::text, true), ''::text), (( SELECT r.department
-   FROM public.rls_role_department r
-  WHERE (r.role_name = CURRENT_USER)))::text)));
+CREATE POLICY p_assets_dept_scope ON public.assets FOR SELECT TO dept_infra, dept_dev, dept_sales USING (((department)::text = ( SELECT public.fn_current_dept() AS fn_current_dept)));
 
 
 --
@@ -3009,6 +3965,83 @@ GRANT ALL ON FUNCTION public.cosine_distance(public.vector, public.vector) TO sv
 
 
 --
+-- Name: FUNCTION fn_admin_create_user(p_login text, p_display text, p_password_hash text, p_role text, p_department text, p_staff_id integer); Type: ACL; Schema: public; Owner: -
+--
+
+REVOKE ALL ON FUNCTION public.fn_admin_create_user(p_login text, p_display text, p_password_hash text, p_role text, p_department text, p_staff_id integer) FROM PUBLIC;
+GRANT ALL ON FUNCTION public.fn_admin_create_user(p_login text, p_display text, p_password_hash text, p_role text, p_department text, p_staff_id integer) TO svc_api;
+
+
+--
+-- Name: FUNCTION fn_admin_is_last_admin(p_user_id bigint); Type: ACL; Schema: public; Owner: -
+--
+
+REVOKE ALL ON FUNCTION public.fn_admin_is_last_admin(p_user_id bigint) FROM PUBLIC;
+
+
+--
+-- Name: FUNCTION fn_admin_require(); Type: ACL; Schema: public; Owner: -
+--
+
+REVOKE ALL ON FUNCTION public.fn_admin_require() FROM PUBLIC;
+
+
+--
+-- Name: FUNCTION fn_admin_reset_mfa(p_user_id bigint); Type: ACL; Schema: public; Owner: -
+--
+
+REVOKE ALL ON FUNCTION public.fn_admin_reset_mfa(p_user_id bigint) FROM PUBLIC;
+GRANT ALL ON FUNCTION public.fn_admin_reset_mfa(p_user_id bigint) TO svc_api;
+
+
+--
+-- Name: FUNCTION fn_admin_reset_password(p_user_id bigint, p_password_hash text); Type: ACL; Schema: public; Owner: -
+--
+
+REVOKE ALL ON FUNCTION public.fn_admin_reset_password(p_user_id bigint, p_password_hash text) FROM PUBLIC;
+GRANT ALL ON FUNCTION public.fn_admin_reset_password(p_user_id bigint, p_password_hash text) TO svc_api;
+
+
+--
+-- Name: FUNCTION fn_admin_revoke_sessions(p_user_id bigint); Type: ACL; Schema: public; Owner: -
+--
+
+REVOKE ALL ON FUNCTION public.fn_admin_revoke_sessions(p_user_id bigint) FROM PUBLIC;
+
+
+--
+-- Name: FUNCTION fn_admin_set_active(p_user_id bigint, p_active boolean); Type: ACL; Schema: public; Owner: -
+--
+
+REVOKE ALL ON FUNCTION public.fn_admin_set_active(p_user_id bigint, p_active boolean) FROM PUBLIC;
+GRANT ALL ON FUNCTION public.fn_admin_set_active(p_user_id bigint, p_active boolean) TO svc_api;
+
+
+--
+-- Name: FUNCTION fn_admin_unlock(p_user_id bigint); Type: ACL; Schema: public; Owner: -
+--
+
+REVOKE ALL ON FUNCTION public.fn_admin_unlock(p_user_id bigint) FROM PUBLIC;
+GRANT ALL ON FUNCTION public.fn_admin_unlock(p_user_id bigint) TO svc_api;
+
+
+--
+-- Name: FUNCTION fn_admin_update_user(p_user_id bigint, p_display text, p_role text, p_department text, p_clear_department boolean); Type: ACL; Schema: public; Owner: -
+--
+
+REVOKE ALL ON FUNCTION public.fn_admin_update_user(p_user_id bigint, p_display text, p_role text, p_department text, p_clear_department boolean) FROM PUBLIC;
+GRANT ALL ON FUNCTION public.fn_admin_update_user(p_user_id bigint, p_display text, p_role text, p_department text, p_clear_department boolean) TO svc_api;
+
+
+--
+-- Name: FUNCTION fn_admin_user_status(); Type: ACL; Schema: public; Owner: -
+--
+
+REVOKE ALL ON FUNCTION public.fn_admin_user_status() FROM PUBLIC;
+GRANT ALL ON FUNCTION public.fn_admin_user_status() TO svc_api;
+
+
+--
 -- Name: FUNCTION fn_api_asset_ip(p_asset_id integer); Type: ACL; Schema: public; Owner: -
 --
 
@@ -3127,6 +4160,175 @@ REVOKE ALL ON FUNCTION public.fn_audit_row_change() FROM PUBLIC;
 
 
 --
+-- Name: FUNCTION fn_auth_addr_failures(p_addr inet, p_window interval); Type: ACL; Schema: public; Owner: -
+--
+
+REVOKE ALL ON FUNCTION public.fn_auth_addr_failures(p_addr inet, p_window interval) FROM PUBLIC;
+GRANT ALL ON FUNCTION public.fn_auth_addr_failures(p_addr inet, p_window interval) TO svc_auth;
+
+
+--
+-- Name: FUNCTION fn_auth_change_password(p_token text, p_new_hash text, p_new_token text, p_addr inet); Type: ACL; Schema: public; Owner: -
+--
+
+REVOKE ALL ON FUNCTION public.fn_auth_change_password(p_token text, p_new_hash text, p_new_token text, p_addr inet) FROM PUBLIC;
+GRANT ALL ON FUNCTION public.fn_auth_change_password(p_token text, p_new_hash text, p_new_token text, p_addr inet) TO svc_auth;
+
+
+--
+-- Name: FUNCTION fn_auth_event(p_type text, p_user bigint, p_actor bigint, p_addr inet, p_session bigint, p_detail jsonb, p_login_hmac bytea); Type: ACL; Schema: public; Owner: -
+--
+
+REVOKE ALL ON FUNCTION public.fn_auth_event(p_type text, p_user bigint, p_actor bigint, p_addr inet, p_session bigint, p_detail jsonb, p_login_hmac bytea) FROM PUBLIC;
+
+
+--
+-- Name: FUNCTION fn_auth_events_block_mutation(); Type: ACL; Schema: public; Owner: -
+--
+
+REVOKE ALL ON FUNCTION public.fn_auth_events_block_mutation() FROM PUBLIC;
+
+
+--
+-- Name: FUNCTION fn_auth_issue_session(p_user_id bigint, p_token text, p_expires timestamp with time zone, p_mfa_verified timestamp with time zone, p_addr inet, p_ua text); Type: ACL; Schema: public; Owner: -
+--
+
+REVOKE ALL ON FUNCTION public.fn_auth_issue_session(p_user_id bigint, p_token text, p_expires timestamp with time zone, p_mfa_verified timestamp with time zone, p_addr inet, p_ua text) FROM PUBLIC;
+
+
+--
+-- Name: FUNCTION fn_auth_live_session(p_token text); Type: ACL; Schema: public; Owner: -
+--
+
+REVOKE ALL ON FUNCTION public.fn_auth_live_session(p_token text) FROM PUBLIC;
+
+
+--
+-- Name: FUNCTION fn_auth_login_failed(p_user_id bigint, p_login_hmac bytea, p_addr inet); Type: ACL; Schema: public; Owner: -
+--
+
+REVOKE ALL ON FUNCTION public.fn_auth_login_failed(p_user_id bigint, p_login_hmac bytea, p_addr inet) FROM PUBLIC;
+GRANT ALL ON FUNCTION public.fn_auth_login_failed(p_user_id bigint, p_login_hmac bytea, p_addr inet) TO svc_auth;
+
+
+--
+-- Name: FUNCTION fn_auth_login_succeeded(p_user_id bigint, p_token text, p_addr inet, p_ua text); Type: ACL; Schema: public; Owner: -
+--
+
+REVOKE ALL ON FUNCTION public.fn_auth_login_succeeded(p_user_id bigint, p_token text, p_addr inet, p_ua text) FROM PUBLIC;
+GRANT ALL ON FUNCTION public.fn_auth_login_succeeded(p_user_id bigint, p_token text, p_addr inet, p_ua text) TO svc_auth;
+
+
+--
+-- Name: FUNCTION fn_auth_logout(p_token text, p_addr inet); Type: ACL; Schema: public; Owner: -
+--
+
+REVOKE ALL ON FUNCTION public.fn_auth_logout(p_token text, p_addr inet) FROM PUBLIC;
+GRANT ALL ON FUNCTION public.fn_auth_logout(p_token text, p_addr inet) TO svc_auth;
+
+
+--
+-- Name: FUNCTION fn_auth_lookup(p_login text); Type: ACL; Schema: public; Owner: -
+--
+
+REVOKE ALL ON FUNCTION public.fn_auth_lookup(p_login text) FROM PUBLIC;
+GRANT ALL ON FUNCTION public.fn_auth_lookup(p_login text) TO svc_auth;
+
+
+--
+-- Name: FUNCTION fn_auth_mfa_begin(p_token text, p_ciphertext bytea, p_addr inet); Type: ACL; Schema: public; Owner: -
+--
+
+REVOKE ALL ON FUNCTION public.fn_auth_mfa_begin(p_token text, p_ciphertext bytea, p_addr inet) FROM PUBLIC;
+GRANT ALL ON FUNCTION public.fn_auth_mfa_begin(p_token text, p_ciphertext bytea, p_addr inet) TO svc_auth;
+
+
+--
+-- Name: FUNCTION fn_auth_mfa_complete(p_token text, p_step bigint, p_new_token text, p_recovery_codes text[], p_addr inet); Type: ACL; Schema: public; Owner: -
+--
+
+REVOKE ALL ON FUNCTION public.fn_auth_mfa_complete(p_token text, p_step bigint, p_new_token text, p_recovery_codes text[], p_addr inet) FROM PUBLIC;
+GRANT ALL ON FUNCTION public.fn_auth_mfa_complete(p_token text, p_step bigint, p_new_token text, p_recovery_codes text[], p_addr inet) TO svc_auth;
+
+
+--
+-- Name: FUNCTION fn_auth_mfa_failed(p_token text, p_addr inet); Type: ACL; Schema: public; Owner: -
+--
+
+REVOKE ALL ON FUNCTION public.fn_auth_mfa_failed(p_token text, p_addr inet) FROM PUBLIC;
+GRANT ALL ON FUNCTION public.fn_auth_mfa_failed(p_token text, p_addr inet) TO svc_auth;
+
+
+--
+-- Name: FUNCTION fn_auth_mfa_required(p_user_id bigint); Type: ACL; Schema: public; Owner: -
+--
+
+REVOKE ALL ON FUNCTION public.fn_auth_mfa_required(p_user_id bigint) FROM PUBLIC;
+
+
+--
+-- Name: FUNCTION fn_auth_mfa_state(p_token text); Type: ACL; Schema: public; Owner: -
+--
+
+REVOKE ALL ON FUNCTION public.fn_auth_mfa_state(p_token text) FROM PUBLIC;
+GRANT ALL ON FUNCTION public.fn_auth_mfa_state(p_token text) TO svc_auth;
+
+
+--
+-- Name: FUNCTION fn_auth_my_sessions(p_token text); Type: ACL; Schema: public; Owner: -
+--
+
+REVOKE ALL ON FUNCTION public.fn_auth_my_sessions(p_token text) FROM PUBLIC;
+GRANT ALL ON FUNCTION public.fn_auth_my_sessions(p_token text) TO svc_auth;
+
+
+--
+-- Name: FUNCTION fn_auth_recovery_complete(p_token text, p_code text, p_new_token text, p_addr inet); Type: ACL; Schema: public; Owner: -
+--
+
+REVOKE ALL ON FUNCTION public.fn_auth_recovery_complete(p_token text, p_code text, p_new_token text, p_addr inet) FROM PUBLIC;
+GRANT ALL ON FUNCTION public.fn_auth_recovery_complete(p_token text, p_code text, p_new_token text, p_addr inet) TO svc_auth;
+
+
+--
+-- Name: FUNCTION fn_auth_register_failure(p_user_id bigint, p_type text, p_addr inet, p_session bigint); Type: ACL; Schema: public; Owner: -
+--
+
+REVOKE ALL ON FUNCTION public.fn_auth_register_failure(p_user_id bigint, p_type text, p_addr inet, p_session bigint) FROM PUBLIC;
+
+
+--
+-- Name: FUNCTION fn_auth_revoke_my_session(p_token text, p_session_id bigint, p_addr inet); Type: ACL; Schema: public; Owner: -
+--
+
+REVOKE ALL ON FUNCTION public.fn_auth_revoke_my_session(p_token text, p_session_id bigint, p_addr inet) FROM PUBLIC;
+GRANT ALL ON FUNCTION public.fn_auth_revoke_my_session(p_token text, p_session_id bigint, p_addr inet) TO svc_auth;
+
+
+--
+-- Name: FUNCTION fn_auth_session_state(p_token text); Type: ACL; Schema: public; Owner: -
+--
+
+REVOKE ALL ON FUNCTION public.fn_auth_session_state(p_token text) FROM PUBLIC;
+GRANT ALL ON FUNCTION public.fn_auth_session_state(p_token text) TO svc_auth;
+
+
+--
+-- Name: FUNCTION fn_auth_token_hash(p_token text); Type: ACL; Schema: public; Owner: -
+--
+
+REVOKE ALL ON FUNCTION public.fn_auth_token_hash(p_token text) FROM PUBLIC;
+
+
+--
+-- Name: FUNCTION fn_auth_touch(p_token text); Type: ACL; Schema: public; Owner: -
+--
+
+REVOKE ALL ON FUNCTION public.fn_auth_touch(p_token text) FROM PUBLIC;
+GRANT ALL ON FUNCTION public.fn_auth_touch(p_token text) TO svc_auth;
+
+
+--
 -- Name: FUNCTION fn_current_dept(); Type: ACL; Schema: public; Owner: -
 --
 
@@ -3161,6 +4363,14 @@ GRANT ALL ON FUNCTION public.fn_event_department(p_event_id integer) TO security
 GRANT ALL ON FUNCTION public.fn_event_department(p_event_id integer) TO dept_infra;
 GRANT ALL ON FUNCTION public.fn_event_department(p_event_id integer) TO dept_dev;
 GRANT ALL ON FUNCTION public.fn_event_department(p_event_id integer) TO dept_sales;
+
+
+--
+-- Name: FUNCTION fn_purge_auth_events(p_retention interval); Type: ACL; Schema: public; Owner: -
+--
+
+REVOKE ALL ON FUNCTION public.fn_purge_auth_events(p_retention interval) FROM PUBLIC;
+GRANT ALL ON FUNCTION public.fn_purge_auth_events(p_retention interval) TO svc_maintenance;
 
 
 --
@@ -3818,13 +5028,6 @@ GRANT USAGE ON SEQUENCE public.alert_log_alert_id_seq TO svc_healthcheck;
 
 
 --
--- Name: TABLE app_sessions; Type: ACL; Schema: public; Owner: -
---
-
-GRANT SELECT,INSERT,UPDATE ON TABLE public.app_sessions TO svc_auth;
-
-
---
 -- Name: TABLE app_users; Type: ACL; Schema: public; Owner: -
 --
 
@@ -3892,6 +5095,13 @@ GRANT SELECT(created_at) ON TABLE public.app_users TO svc_api;
 --
 
 GRANT SELECT(updated_at) ON TABLE public.app_users TO svc_api;
+
+
+--
+-- Name: COLUMN app_users.must_change_password; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(must_change_password) ON TABLE public.app_users TO svc_api;
 
 
 --
@@ -5035,5 +6245,5 @@ GRANT SELECT ON TABLE public.vw_priority_vulnerabilities TO svc_dashboard;
 -- PostgreSQL database dump complete
 --
 
-\unrestrict 5BjhMCAIvGYNosmnZurXfephgjfXjwpngvpeoK3joslui0bLSZBMSfc3fDh3yhR
+\unrestrict MArOq8HC62VyB74qdJK3ux0iGcuBOzIEcamMU2b1jrfqWwXPtaEpZvnMIeJ5ihg
 
