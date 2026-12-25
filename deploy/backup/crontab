@@ -10,3 +10,6 @@
 # 02:00 전체 백업 **직전**에 돈다: 전날 02:00 백업 이후 하루치 WAL 을 재생하는, 가장 불리한 상태를 매주 시험하려고
 # (백업 직후 02:40 에 돌리던 때는 재생할 WAL 이 거의 없어 WAL 누적 결함이 드러나지 않았다 — 2026-12-24). 같은 분의 pgbackrest_check 와는 잠금이 겹치지 않는다.
 20    1    *   *   0    /deploy/scripts/run_job.sh pitr_drill
+# 밀린 주간·일일 백업 자동 실행(1-6) — 놓친 pitr_drill·pgbackrest_full·pgbackrest_diff 를 깨어난 뒤 1번씩(drill → full 순, full 이 밀렸으면 diff 는 생략).
+# 예정 시각은 이 파일에서 읽는다(scripts/catchup.sh · catchup_plan.sql). 끄기: 이 줄을 '#' 으로 막고 `docker compose restart backup`
+*/10    *    *   *   *    /deploy/scripts/catchup.sh run /deploy/backup/crontab

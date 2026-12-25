@@ -367,3 +367,55 @@ def test_wal_archive_fails_when_archive_mode_off_or_never_archived():
     assert _wal(archived_count=0, last_archived_wal=None, last_archived_time=None).status == "FAIL"
     assert _wal(current_wal=W(0x01), archived_count=0, last_archived_wal=None,
                 last_archived_time=None).status == "OK"
+
+
+# ---------------------------------------------------------------------------
+# container 모드 재개 유예 (1-6) — job_runs 공백으로 '깨어남'을 보고, 밀린 잡이 채워질 때까지만 SKIP
+# ---------------------------------------------------------------------------
+def _every(start, end, step):
+    out, t = [], start
+    while t <= end:
+        out.append(t)
+        t += step
+    return out
+
+
+def test_resume_none_when_jobs_ran_continuously():
+    runs = _every(NOW - dt.timedelta(hours=6), NOW - dt.timedelta(minutes=1), dt.timedelta(minutes=2))
+    assert hc.resume_from_job_runs(runs, NOW) is None
+
+
+def test_resume_after_gap():
+    before = _every(NOW - dt.timedelta(hours=12), NOW - dt.timedelta(hours=9), dt.timedelta(minutes=2))
+    after = _every(NOW - dt.timedelta(minutes=20), NOW - dt.timedelta(minutes=1), dt.timedelta(minutes=2))
+    assert hc.resume_from_job_runs(before + after, NOW) == dt.timedelta(minutes=20)
+
+
+def test_resume_none_while_still_in_gap():
+    """지금도 아무 잡이 안 돈다면(멈춘 상태) 유예하지 않는다 — 멈춤을 숨기지 않게"""
+    runs = _every(NOW - dt.timedelta(hours=6), NOW - dt.timedelta(minutes=30), dt.timedelta(minutes=2))
+    assert hc.resume_from_job_runs(runs, NOW) is None
+
+
+def test_jobs_stale_skipped_only_within_grace(monkeypatch):
+    monkeypatch.setattr(hc, "WAKE_GRACE", dt.timedelta(minutes=60))
+    latest, last_ok = _all_ok(NOW)
+    last_ok["refresh_risk"] = NOW - dt.timedelta(hours=10)
+    r = hc.eval_jobs(latest, last_ok, NOW, awake_for=dt.timedelta(minutes=20))
+    assert r.status == "SKIP" and "refresh_risk" in r.reason
+    r = hc.eval_jobs(latest, last_ok, NOW, awake_for=dt.timedelta(minutes=61))   # 유예 지나면 반드시 FAIL
+    assert r.status == "FAIL" and r.reason.startswith("refresh_risk: 마지막 성공")
+    assert hc.eval_jobs(latest, last_ok, NOW).status == "FAIL"                   # 재개 정보 없으면 유예 없음
+
+
+def test_jobs_failure_not_hidden_by_grace(monkeypatch):
+    monkeypatch.setattr(hc, "WAKE_GRACE", dt.timedelta(minutes=60))
+    latest, last_ok = _all_ok(NOW)
+    last_ok["refresh_risk"] = NOW - dt.timedelta(hours=10)
+    latest["backup"] = (NOW - dt.timedelta(minutes=5), 1, "[catchup] 예정 x\npg_dump: error")
+    r = hc.eval_jobs(latest, last_ok, NOW, awake_for=dt.timedelta(minutes=5))
+    assert r.status == "FAIL" and "backup: 최근 실행 실패 exit=1" in r.reason and "refresh_risk" in r.reason
+    latest, last_ok = _all_ok(NOW)
+    del latest["epss"], last_ok["epss"]
+    r = hc.eval_jobs(latest, last_ok, NOW, awake_for=dt.timedelta(minutes=5))
+    assert r.status == "FAIL" and "epss: 실행 기록 없음" in r.reason

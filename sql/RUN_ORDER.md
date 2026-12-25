@@ -749,6 +749,39 @@ docker compose run --rm --no-deps --entrypoint sh -v "$HOME/.cache/huggingface/h
 급할 땐 컨테이너째 `docker compose stop scheduler`(다른 잡도 멈춤). healthcheck 의 `JOB_PERIODS` 에서도 그 잡을 빼야 `jobs` 점검이 FAIL 하지 않는다
 (`tests/test_healthcheck.py::test_job_periods_match_worker_crontab` 가 둘의 불일치를 잡는다).
 
+### 밀린 잡 자동 실행 — 1-6, 2026-12-25
+supercronic 은 맥이 잠들거나 꺼져 놓친 시각을 채우지 않는다(12-24 재시동·12-25 잠자기로 새벽 백업이 실제로 빠짐). 그래서 `scheduler`·`backup`
+컨테이너가 각각 **10분마다 `scripts/catchup.sh run <자기 crontab>`** 을 돌려 밀린 잡을 1번씩 실행한다. 새벽 일정 자체는 그대로다.
+
+| 컨테이너 | 맡는 잡 (crontab 순서, 단 맨 앞 우선) | 실행 순서 |
+|---|---|---|
+| scheduler (`/app/crontab`) | archive_audit · purge_job_runs · backup · auditverify · nvd_sync · epss · nvd_watch | **backup(pg_dump) 먼저**, 나머지는 crontab 순서 |
+| backup (`/deploy/backup/crontab`) | pitr_drill · pgbackrest_full · pgbackrest_diff | **pitr_drill → full → diff**. full 이 밀렸으면 diff 는 안 돌린다(full 이 대신함) |
+
+- **판정**(`scripts/catchup_plan.sql`, `svc_jobmon` 으로 `job_runs` 를 읽기만): crontab 의 가장 최근 예정 시각 이후 **성공 기록이 없으면** 밀린 것.
+  여러 번 놓쳤어도 가장 최근 1회분만 1번 실행한다. 예정 시각은 **crontab 에서만** 읽는다(스크립트에 시각을 적지 않음 — pytest 가 확인).
+  짧은 주기 잡(alertpoll·threatlink·synth·healthcheck·refresh_risk·pgbackrest_check)은 저절로 다시 돌아 대상이 아니다.
+- **겹침 방지**: `run_job.sh` 가 잡별 잠금(`flock`, `/tmp/run_job_locks/<잡>.lock`)을 잡는다. 같은 잡이 이미 돌고 있으면
+  `[잡] 이미 실행 중 — 건너뜀` 을 찍고 exit 0 — `job_runs` 에 남기지 않는다. 예정 시각 뒤 15분은 정기 실행에 맡긴다. catchup 자체도 한 번에 하나만.
+- **재시도**: 밀린 실행이 실패하면 **1시간 뒤**, 예정 1회당 **최대 3번**. 그 뒤는 시도하지 않고 헬스체크 `jobs` FAIL 알림에 맡긴다.
+  정기 실행 실패도 1시간 간격은 지키지만 3번 횟수에는 넣지 않는다.
+- **깨어난 직후**: nvd_sync·nvd_watch(services.nvd.nist.gov)·epss(api.first.org)는 TCP 443 연결을 먼저 확인하고, 안 되면 횟수를 쓰지 않고 다음 확인(10분 뒤)으로 미룬다.
+  실행 중에 다시 잠들어 제한시간에 걸리면 실패 1회로 세고 1시간 뒤 다시 한다. 잠금은 프로세스가 죽으면 커널이 푼다.
+- **구분**: 밀린 실행은 `job_runs.message` 첫 줄이 `[catchup] 예정 <시각>`, 컨테이너 로그는 `[catchup] …` 줄과 `[잡] 시작 … (밀린 실행, 예정 …)`. 스키마 변경 없음.
+- **헬스체크 유예**: container 모드는 `job_runs` 에서 15분 넘는 공백 뒤 잡이 다시 돌기 시작한 시각을 '재개' 로 보고, **60분 동안** `backup`(덤프 나이)·`jobs`(오래됨)·신선도를
+  SKIP 한다. 실패한 실행·기록 없음은 유예 없이 FAIL, 60분이 지나면 오래된 것도 FAIL. 지금도 잡이 멈춰 있으면(공백 진행 중) 유예하지 않는다.
+- **한계**: 잠든 동안의 WAL 보관·알림·짧은 주기 잡 공백은 채워지지 않는다(맥이 깨어 있어야 돈다).
+
+```
+# 판정만 보기 (실행 안 함)
+docker compose exec -u app scheduler /app/scripts/catchup.sh plan /app/crontab
+docker compose exec -u postgres backup /deploy/scripts/catchup.sh plan /deploy/backup/crontab
+#   → 잡|예정 시각|판정(done·due·wait_regular·retry_wait·gave_up·covered_by_full)|밀린 실행 실패 횟수|마지막 실패
+# 무엇이 밀린 실행이었나
+docker compose logs scheduler backup | grep '\[catchup\]'
+# 끄기 (두 컨테이너 모두): .env 에 CATCHUP_DISABLED=1 → docker compose up -d scheduler backup   (켜기: 0 또는 줄 삭제)
+```
+
 ### Discord 알림 설정 (사용자가 할 일)
 1. Discord 에서 알림 받을 채널 → **채널 편집 → 연동 → 웹후크 → 새 웹후크** → 이름 지정 → **웹후크 URL 복사**
 2. 저장소 루트의 터미널에서 **아래 명령을 먼저 실행**하고, 입력 대기 상태가 되면 그때 URL 을 붙여 넣고 Enter (화면에 표시되지 않는다):

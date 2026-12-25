@@ -49,6 +49,24 @@ case "$JOB" in
 esac
 case "$ROLE" in svc_*) ;; *) echo "run_job.sh: 서비스 role 이 아님($ROLE) — 거부" >&2; exit 64 ;; esac
 
+# --- 잡별 잠금 (1-6) — 정기 실행·밀린 실행(catchup.sh)·수동 실행이 같은 잡을 동시에 돌리지 않게 ----------------
+#   이미 실행 중이면 실패가 아니라 건너뜀: exit 0, job_runs 에 남기지 않는다. 잠금은 이 셸만 잡는다(잡 프로세스엔 fd 를
+#   넘기지 않음 — pitr_drill 의 임시 서버처럼 남는 프로세스가 잠금을 붙잡지 않게). 프로세스가 죽으면 커널이 푼다.
+LOCK_DIR="${RUN_JOB_LOCK_DIR:-/tmp/run_job_locks}"
+mkdir -p "$LOCK_DIR" 2>/dev/null
+[ -e "$LOCK_DIR/$JOB.lock" ] || : > "$LOCK_DIR/$JOB.lock" 2>/dev/null
+if ! exec 9<"$LOCK_DIR/$JOB.lock"; then
+    echo "[$JOB] 잠금 파일을 열 수 없음: $LOCK_DIR/$JOB.lock" >&2; exit 1
+fi
+if ! flock -n 9; then
+    echo "[$JOB] 이미 실행 중 — 건너뜀 (job_runs 기록 안 함)"
+    exit 0
+fi
+
+# 정기(supercronic)·수동 = regular, 밀린 실행 = catchup (catchup.sh 가 RUN_KIND=catchup 으로 부른다)
+KIND="${RUN_KIND:-regular}"
+case "$KIND" in catchup) ;; *) KIND=regular ;; esac
+
 # --- 접속 설정 (서비스 role 전용) -----------------------------------------
 unset PGPASSWORD
 export PGHOST="${PGHOST:-db}" PGPORT="${PGPORT:-5432}" PGDATABASE="${PGDATABASE:-security_db}"
@@ -63,8 +81,12 @@ export BACKUP_DIR="${BACKUP_DIR:-/backups}"
 OUT="$(mktemp)"
 trap 'rm -f "$OUT"' EXIT
 START="$(date -Iseconds)"
-echo "[$JOB] 시작 role=$ROLE host=$PGHOST:$PGPORT"
-timeout --kill-after=30 "$LIMIT" "${CMD[@]}" > "$OUT" 2>&1
+if [ "$KIND" = catchup ]; then
+    echo "[$JOB] 시작 role=$ROLE host=$PGHOST:$PGPORT (밀린 실행, 예정 ${CATCHUP_SCHED:-?})"
+else
+    echo "[$JOB] 시작 role=$ROLE host=$PGHOST:$PGPORT"
+fi
+timeout --kill-after=30 "$LIMIT" "${CMD[@]}" > "$OUT" 2>&1 9<&-
 RC=$?
 sed "s/^/[$JOB] /" "$OUT"
 END="$(date -Iseconds)"
@@ -75,6 +97,8 @@ echo "[$JOB] 종료 exit=$RC"
 # 출력에 깨진 바이트(예: 잘못된 키로 복호화된 파일 내용)가 섞이면 psql 변수 치환이 "invalid multibyte character" 로
 # 거부돼 기록이 통째로 실패한다(1-4 에서 발생) — 유효한 UTF-8 만 남긴다
 MSG="$(tail -n 20 "$OUT" | tail -c 1500 | { iconv -c -f UTF-8 -t UTF-8 2>/dev/null || LC_ALL=C tr -cd '\11\12\15\40-\176'; })"
+# 밀린 실행은 message 첫 줄로 구분한다(스키마 변경 없이) — catchup_plan.sql 이 재시도 횟수를 이것으로 센다
+if [ "$KIND" = catchup ]; then MSG="[catchup] 예정 ${CATCHUP_SCHED:-?}"$'\n'"$MSG"; fi
 if ! PGUSER=svc_jobmon psql -X -q -v ON_ERROR_STOP=1 \
         -v job="$JOB" -v st="$START" -v ft="$END" -v rc="$RC" -v host="$(hostname)" -v msg="$MSG" <<'SQL' >/dev/null 2>"$OUT.rec"
 INSERT INTO job_runs (job, started_at, finished_at, exit_code, host, message)

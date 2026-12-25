@@ -9,7 +9,7 @@
 
 ## 현재 상태
 
-_최종 갱신: 2026-12-25 00:20 KST (1단계 운영 기반 완료 — 1-5B 최종 전환 직후. 아래 값은 2026-12-25 00:00~00:20 에 직접 확인한 것)_
+_최종 갱신: 2026-12-25 23:45 KST (1-6 놓친 잡 자동 실행 반영. 따로 적지 않은 값은 2026-12-25 00:00~00:20 확인)_
 
 ### 1. 위치 · 환경
 - 경로 **`~/security_db_project/`**. GitHub **공개(PUBLIC)** 저장소 `origin` → `github.com/hyeonggeun0721/security-db-project`. 비밀번호·키·인증서·덤프는 절대 커밋 금지(`.gitignore`: `.env*`, `secrets/`, `deploy/certs/`, `db_backups/`, `logs/`, `*.dump` 등). 매 라운드 commit + push.
@@ -17,9 +17,9 @@ _최종 갱신: 2026-12-25 00:20 KST (1단계 운영 기반 완료 — 1-5B 최�
   | 서비스 | 이미지 | 하는 일 |
   |---|---|---|
   | `db` (`security-db-postgres`) | 자체 `security-db/postgres:15.20-pgvector0.8.0-pgbackrest2.60.2` | **PostgreSQL 15.20** (Debian 15.20-1.pgdg12+1) + **pgvector 0.8.0**, `127.0.0.1:5434`, WAL 보관 |
-  | `scheduler` | `security-db/worker:1-5` (python 3.11, supercronic) | 잡 12개, 비root(uid 10001) |
+  | `scheduler` | `security-db/worker:1-6` (python 3.11, supercronic) | 잡 12개 + 밀린 잡 확인, 비root(uid 10001) |
   | `backup` | DB 이미지와 같음 | pgBackRest, 네트워크 없음, pgdata 읽기 전용 |
-  | `dashboard` | `security-db/worker:1-5` | Streamlit, `127.0.0.1:8501`, 읽기 전용 FS |
+  | `dashboard` | `security-db/worker:1-6` | Streamlit, `127.0.0.1:8501`, 읽기 전용 FS, 로그인 비밀번호 설정됨(12-25 22:48) |
 - 맥 launchd 에는 **바깥 감시 `com.security-db.dockerwatch` 하나**만(5분, 알림만). 옛 launchd 7종은 `~/Library/LaunchAgents/disabled_security_db/` 로 옮김(지우지 않음).
 - **Homebrew PostgreSQL 15.20(5432)**: 같은 서버에 다른 DB(`secdb_course`·`security_db_fds` 등)가 있어 계속 돈다. 이 프로젝트의 `security_db` 는 **`default_transaction_read_only=on` 으로 잠금**(전환 직전 00:06 상태, 되돌리기용). 스키마 44 · 미적용 0 · drift 0.
 - 포트: 5434 운영 · 5432 Homebrew(잠금) · 5435 `db-test`(pytest 전용) · 5433 다른 프로젝트(aegis-postgres, 접속 금지). **설정 없이 스크립트를 돌리면 5432 로 붙는다** — 접속법은 `sql/RUN_ORDER.md` 맨 앞.
@@ -46,20 +46,25 @@ _최종 갱신: 2026-12-25 00:20 KST (1단계 운영 기반 완료 — 1-5B 최�
 | auditverify | 04:00 | svc_auditverify |
 | nvd_sync · epss · nvd_watch | 04:30 · 05:00 · 05:15 | svc_nvd · svc_epss · svc_nvd |
 | (backup 컨테이너) pgbackrest_full · diff · check · pitr_drill | 일 02:00 · 월~토 02:00 · 매시 20분 · 일 01:20 | svc_pgbackrest |
-- 전환 뒤(00:07~00:11) 실행 9종 전부 exit 0(alertpoll·threatlink·pgbackrest_full·pitr_drill·nvd_sync·epss·nvd_watch·backup·healthcheck).
+| (두 컨테이너) **catchup** — 밀린 일일·주간 잡 1번씩 | 10분 | 판정 svc_jobmon(읽기), 실행은 각 잡 role |
+- **밀린 잡 자동 실행(1-6)**: 맥이 잠들거나 꺼져 놓친 일일·주간 잡(위 표의 03:00~05:15 잡, full·diff·drill)을 깨어난 뒤 10분 안에 1번씩 돌린다. 예정 시각은 crontab 에서만 읽고,
+  재시도는 1시간 간격·예정당 3번, 외부 잡은 네트워크 확인 뒤. 밀린 실행은 `job_runs.message` 첫 줄 `[catchup] 예정 …`. 끄기 `CATCHUP_DISABLED=1`. 세부 `RUN_ORDER.md` 「밀린 잡 자동 실행」.
+- 같은 잡은 동시에 하나만(`run_job.sh` 잡별 잠금, 겹치면 건너뜀·기록 없음).
+- 12-25 23:10 첫 자동 실행: 밀려 있던 8개 전부 exit 0.
 
 ### 4. 안전장치
 - **인증·전송**: 컨테이너 `pg_hba` 는 `local`·`hostssl` 만 scram-sha-256, 비SSL `host` 는 reject, `ssl=on`. 클라이언트는 `verify-full`(개발용 자체 서명 CA, `deploy/certs/`). superuser 는 `postgres` 하나(`summer` 는 NOSUPERUSER NOLOGIN).
 - **최소권한**: 로그인 가능한 서비스 role 13개(V039~V043) — 잡마다 다른 role, 비밀번호는 compose `secrets:` 파일로만(이미지·`docker inspect` 환경변수에 없음). 대시보드는 읽기 전용 `svc_dashboard`.
-- **헬스체크**(container 모드, 30분): backup·jobs(16개 잡)·wal_archive·extension·fresh_sim·fresh_match·fresh_epss·audit_chain — **00:10 8개 전부 OK**. 알림은 하루 1회 + 복구 1회(`logs/healthcheck_state.json`, `alert_log` HEALTH).
-- **바깥 감시** dockerwatch(launchd 5분): docker·containers·scheduler(alertpoll 10분)·disk — 00:10 4개 OK.
+- **헬스체크**(container 모드, 30분): backup·jobs(16개 잡)·wal_archive·extension·fresh_sim·fresh_match·fresh_epss·audit_chain — **12-25 23:42 8개 전부 OK**. 알림은 하루 1회 + 복구 1회(`logs/healthcheck_state.json`, `alert_log` HEALTH).
+  깨어난 직후 60분은 오래된 항목만 SKIP(재개 시각 = `job_runs` 15분 이상 공백 뒤 첫 실행). 실패·기록 없음은 유예 없이 FAIL.
+- **바깥 감시** dockerwatch(launchd 5분): docker·containers·scheduler(alertpoll 10분)·disk — 12-25 23:07~23:37 4개 OK.
 - **백업 2중**: pgBackRest(WAL 연속 보관 + full `20261225-000759F` 전환 직후, aes-256-cbc) / pg_dump 사본 `db_backups/container/`(700·600, 00:10 29,977,729 B). 전환 원본 `db_backups/cutover_20261225/`(덤프 + 지문 + SHA256SUMS, 400) 영구 보관.
 - **PITR 드릴**: 전환 직후 최신 시점 복원으로 새 DB 내용 확인 — RTO 2.0초, RPO≈3초, 해시체인·vector·HNSW·마이그레이션 OK. 주간 정기(일 01:20).
 - **해시체인**: `fn_verify_audit_chain()` 0행 — 매일 auditverify + 30분 헬스체크.
 - **테스트 격리**: pytest 는 `scripts/run_tests.sh` → 일회용 `db-test` 에서만(conftest 가 `cluster_name` 확인).
 
 ### 5. 테스트 · CI
-- pytest **189개**(`run_tests.sh`) — CI run 51612719116(`6ba5dce`) 189 passed.
+- pytest **215개**(`run_tests.sh`) — 1-6 에서 26개 추가(밀린 잡 판정·실행·잠금, 헬스체크 재개 유예).
 - CI(`migrate-check.yml`, 매 push): 자체 DB 이미지 빌드 → 빈 DB 에 V001~V044 → `미적용 0 · drift 0` → pytest, 워커 이미지 빌드 + 점검(`ci_worker_smoke.sh`). 최근 성공 run 51612719116(`6ba5dce`, 1-5B 전환 커밋).
 - CI·pytest 가 대신하지 않는 검증: `RUN_ORDER.md` 「CI 에서 빠지는 검증」.
 
@@ -72,6 +77,7 @@ _최종 갱신: 2026-12-25 00:20 KST (1단계 운영 기반 완료 — 1-5B 최�
   - 1-4 pgBackRest 백업 컨테이너 + WAL 보관 + PITR 드릴(V042). 1-5 보완: 드릴 WAL 누적 결함 수정.
   - 1-5A 대시보드 컨테이너(V043)·바깥 감시·Docker 밖 백업 사본·워커 CI. 1-5B 준비 V044(새 테이블 자동 권한 제거).
   - **1-5B 최종 전환**: Homebrew → 컨테이너, launchd 7종 종료, Homebrew `security_db` 잠금.
+  - **1-6 놓친 잡 자동 실행**: 깨어난 뒤 밀린 일일·주간 잡 1회 실행, 잡별 잠금, 헬스체크 재개 유예.
 
 ### 7. 알려진 한계
 **1단계에서 해결된 것**
@@ -84,6 +90,8 @@ _최종 갱신: 2026-12-25 00:20 KST (1단계 운영 기반 완료 — 1-5B 최�
 
 **남은 것**
 - **노트북 잠자기·재시동 중 정지** — 맥이 잠들면 Docker VM 이 멈추고 잡·WAL 보관·백업도 멈춘다. 2026-12-24 00:44 macOS 자동 업데이트 재시동 뒤 Docker 가 로그인 때 자동으로 뜨지 않아 10:19 까지 9시간 반 멈췄다(히스토리 1-5B). → 상시 서버로 옮길 때 해결.
+  - 1-6 으로 **놓친 일일·주간 잡은 깨어난 뒤 채워진다**(10분 안). 그러나 **잠든 동안의 WAL 보관·알림·짧은 주기 잡(alertpoll·synth 등)의 공백은 채워지지 않고**, Docker 가 아예 안 뜨면(로그인 항목 꺼짐) 채울 것도 없다. 이 정지 자체는 그대로 남은 한계.
+  - Docker 로그인 항목: 12-25 23:20 무렵 `osascript` 목록에 Docker 있음(12-25 00:00 에는 없었음). `sfltool` 로 활성 여부는 다시 확인 못 함 — 다음 재시동 뒤 확인.
 - **백업이 같은 맥에 있음** — pgBackRest 저장소·pg_dump 사본·DB 가 같은 디스크. 맥이 고장 나면 함께 잃는다. 암호 키 `secrets/pgbackrest_cipher` 도 같은 맥(비밀번호 관리자 보관 필요). → 원격 저장소(repo2).
 - **실제 데이터 수집 없음** — 실제 이벤트 42건은 마이그레이션으로 넣은 것, 나머지는 합성(`[SIM]` 3,717). KISA 스캐너는 수동. → **3단계**
 - **사용자 계층 없음** — API 서버·사용자 테이블 없음. 대시보드는 공유 비밀번호 1개(bcrypt 해시) + `svc_dashboard` 고정. → **2단계**
@@ -103,6 +111,66 @@ _최종 갱신: 2026-12-25 00:20 KST (1단계 운영 기반 완료 — 1-5B 최�
 ---
 
 ## 히스토리
+
+### 2026-12-25 KST — 운영기반(1-6): 놓친 일일·주간 잡 자동 실행
+
+지시서 `reports/prompts/1-6_놓친작업_자동실행.md`. 사용자 결정: 밀린 작업 자동 실행을 먼저 넣고 2단계로 간다. 새벽 일정은 그대로.
+**결과: 배포(23:01) 뒤 손대지 않고 첫 확인(23:10)에서 밀려 있던 8개 잡이 1번씩 자동 실행, 전부 exit 0.**
+
+#### 시작 전 밀린 상태 (22:52, 손으로 돌리지 않음)
+- 맥이 12-25 새벽(02:00~05:15)과 낮에 잠들어 그날 일일 잡이 하나도 돌지 않았다(`pmset` 마지막 완전 깨어남 22:45:55). 손으로 돌리지 않고 기록만 함.
+- 밀린 것 8개: scheduler 의 archive_audit·purge_job_runs·auditverify(마지막 성공 12-25 00:00) · backup·nvd_sync·epss·nvd_watch(00:10), backup 컨테이너의 pgbackrest_diff(00:00).
+  pgbackrest_full·pitr_drill 은 마지막 예정(일 12-20) 이후 00:08 성공 → 밀리지 않음.
+
+#### 구현
+- **`scripts/catchup.sh`** (`plan`·`run`) + **`scripts/catchup_plan.sql`**: scheduler·backup 컨테이너가 각자 crontab 에서 `*/10` 으로 돈다. 자기 crontab 의 대상 잡만 맡는다
+  (scheduler 7개, backup 3개). 예정 시각은 crontab 줄을 awk 로 읽어(분·시·요일; 일·월이 `*` 가 아니거나 분·시가 숫자가 아니면 거부) SQL 에 넘긴다 — 코드에 시각을 적지 않음.
+  판정은 SQL(`svc_jobmon`, `job_runs` 읽기만): 가장 최근 예정 시각 이후 성공이 없으면 `due`. 여러 번 놓쳐도 1회. 예정 뒤 15분은 `wait_regular`(정기 실행 몫).
+  full 이 밀렸으면 diff 는 `covered_by_full`, full 이 diff 예정 뒤에 성공했으면 diff 도 충족. 순서: scheduler 는 backup 먼저 + crontab 순, backup 은 pitr_drill → full → diff.
+- **재시도**: 실패 뒤 1시간(`retry_wait`), 예정 1회당 밀린 실행 실패 최대 3번(`gave_up`, 이후 헬스체크 알림에 맡김). 정기 실행 실패는 간격만 지키고 횟수에 안 넣는다.
+  nvd_sync·nvd_watch·epss 는 TCP 443 연결 확인 뒤 실행, 안 되면 횟수 안 쓰고 다음 확인으로 미룸(깨어난 직후 네트워크·dark wake 대비).
+- **`run_job.sh`**: 잡별 `flock` 잠금(`/tmp/run_job_locks/<잡>.lock`). 이미 실행 중이면 `[잡] 이미 실행 중 — 건너뜀` + exit 0, `job_runs` 기록 없음.
+  잡 프로세스엔 잠금 fd 를 넘기지 않는다(`9<&-`). 밀린 실행은 `RUN_KIND=catchup` → message 첫 줄 `[catchup] 예정 <시각>`, 로그 `(밀린 실행, 예정 …)`. 스키마 변경 없음.
+- **`healthcheck.py`**(container 모드): 맥 sysctl 이 컨테이너에서 안 보여 `job_runs` 공백(15분 이상 아무 잡도 안 끝남) 뒤 재개 시각을 '깨어남' 으로 본다. 유예 60분 동안
+  `jobs` 의 '오래됨'·backup 나이·신선도만 SKIP. 실패한 실행·기록 없음은 유예 없이 FAIL, 60분 뒤엔 오래된 것도 FAIL, 지금도 공백 중이면 유예 없음.
+- 끄기: `.env` 에 `CATCHUP_DISABLED=1` → `docker compose up -d scheduler backup`. compose: 워커 이미지 `1-6`(1-5·1-4 이미지는 남김), backup 에 catchup 2개 파일 읽기 전용 마운트.
+- 문서: `RUN_ORDER.md` 스케줄러 절에 「밀린 잡 자동 실행」(동작·대상·재시도·끄기·판정 보기).
+
+#### 시험
+- **pytest 215개 통과**(`run_tests.sh`, 기존 189 + 26). 판정: 매일·요일·자정 경계, 밀림, 1회, 15분, full/diff, 재시도 간격·한도·정기 실패, crontab 외 시각 없음, 지원 안 하는 일정 거부.
+  실행: 순서, 1회, full 이 대신한 diff 생략, 네트워크 없을 때 미룸, 끄기. 잠금(워커 이미지 안 `flock`): 같은 잡 건너뜀·다른 잡 무관·끝나면 풀림·catchup 중복 건너뜀.
+  헬스체크: 재개 계산 3, 유예 안 SKIP/유예 뒤 FAIL/정보 없으면 FAIL, 실패·기록 없음은 유예 중에도 FAIL. `ci_worker_smoke.sh`(1-6 이미지) OK.
+- **실제(배포 23:01:31, 손으로 돌리지 않음)** — 23:10 첫 확인:
+  | run_id | 잡 | 시작 | 걸린 시간 | exit | message 첫 줄 |
+  |---|---|---|---|---|---|
+  | 1737 | pgbackrest_diff | 23:10:00 | 1초 | 0 | `[catchup] 예정 2026-12-25 02:00` (diff 66.4MB, `20261225-000759F_20261225-231000D`) |
+  | 1738 | backup | 23:10:00 | 5초 | 0 | `[catchup] 예정 2026-12-25 03:30` |
+  | 1739 | archive_audit | 23:10:05 | 0초 | 0 | `[catchup] 예정 2026-12-25 03:00` |
+  | 1740 | purge_job_runs | 23:10:05 | 0초 | 0 | `[catchup] 예정 2026-12-25 03:10` |
+  | 1741 | auditverify | 23:10:05 | 0초 | 0 | `[catchup] 예정 2026-12-25 04:00` |
+  | 1744 | nvd_sync | 23:10:05 | 2분 | 0 | `[catchup] 예정 2026-12-25 04:30` |
+  | 1745 | epss | 23:12:05 | 1초 | 0 | `[catchup] 예정 2026-12-25 05:00` |
+  | 1746 | nvd_watch | 23:12:06 | 44초 | 0 | `[catchup] 예정 2026-12-25 05:15` |
+  직후 `plan`: 10개 모두 `done`. (전: 위 「밀린 상태」 표, 후: 이 표)
+- **동시 실행**: scheduler 에서 `backup` 을 1초 간격으로 2번 → 두 번째 `이미 실행 중 — 건너뜀`, exit 0, `job_runs` 는 1건(run 1749)만. 운영 잠금 파일을 잡아 둔 채 `refresh_risk` → 즉시 건너뜀, 기록 수 44→44.
+- **재시작**: 23:13:43 `docker compose restart scheduler backup` → 23:20 확인에서 실행 0건(재시작 뒤 `[catchup]` 기록 0).
+- **헬스체크**: 23:30 정기 실행 — 7개 OK + `fresh_match` SKIP("깨어난 지 43분 — 밀린 잡 대기", 재개 시각은 job_runs 공백으로 계산), 복구 알림 2건(jobs·fresh_sim).
+  23:42 `--dry-run`(threatlink 23:40 뒤) — **8개 전부 OK**.
+- **dockerwatch**: 23:07~23:37 매회 4개 OK.
+
+#### 확인만 (바꾸지 않음)
+- **Docker 로그인 항목**: `osascript`(System Events) 로그인 항목 목록에 **Docker 가 있다**(SKCertService, RunCat, Docker, Spectacle, 카카오톡) — 12-25 00:00 확인 때는 없었다. Docker `AutoStart: true`.
+  `sfltool dumpbtm` 은 이번엔 300초 안에 끝나지 않아 활성(enabled) 표시는 다시 확인하지 못했다 → 다음 재시동 뒤 Docker 가 저절로 뜨는지로 확인.
+- **대시보드**: `security-db-dashboard` healthy, 재시작 0, 22:40 이후 로그에 예외 0. DB 로그에 `svc_dashboard` 가 scram-sha-256 + TLSv1.3 으로 접속(22:49:26, 사용자 로그인 직후). 비밀번호는 묻거나 찾지 않음.
+
+#### 관찰
+- 배포 전 22:58·23:00 헬스체크(옛 코드)는 깨어난 직후 synth·fresh_sim·fresh_match 오래됨으로 FAIL 알림을 보냈다 — 이번 유예가 막으려는 경우. 23:30 에는 복구 2건(jobs·fresh_sim).
+- 깨어난 직후 supercronic 이 멈췄던 타이머를 늦게 쏘는 것으로 보인다(refresh_risk 22:54, healthcheck 22:58 — 정시가 아님). synth 는 18:27 뒤 23:25 정기 실행까지 없었다. 짧은 주기 잡이라 대상 밖, 기록만.
+
+#### 지시서와 다르게 한 것 / 해석
+- **backup 컨테이너 순서 = pitr_drill → full → diff**: 지시서 "backup 을 먼저" 는 scheduler 의 pg_dump `backup` 으로 해석, backup 컨테이너는 1-5 보완 의도(새 full 전에 드릴)에 따랐다.
+- **catchup 확인 자체는 `job_runs` 에 기록하지 않음**(10분마다 쌓이지 않게) — 컨테이너 로그에만. 밀린 잡이 실제로 돌면 그 잡은 기록된다.
+- **동시 실행 시험에 실제 `backup` 1회 추가 실행**: 짧은 잡은 겹치지 않아(0.3초에 끝남) 5초 걸리는 pg_dump 로 겹침을 만들었다 — 덤프 1개(`security_db_20261225_231337.dump`)가 늘었다.
 
 ### 2026-12-25 KST — 운영기반(1-5B): 컨테이너 DB 로 최종 전환
 

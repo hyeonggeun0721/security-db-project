@@ -20,3 +20,6 @@
 30      4    *   *   *    /app/scripts/run_job.sh nvd_sync
 0       5    *   *   *    /app/scripts/run_job.sh epss
 15      5    *   *   *    /app/scripts/run_job.sh nvd_watch
+# 밀린 일일 잡 자동 실행(1-6) — 맥이 잠들거나 꺼져 위의 일일 잡(03:00~05:15)을 놓쳤으면 깨어난 뒤 1번씩 채운다.
+# 예정 시각은 이 파일에서 읽는다(scripts/catchup.sh · catchup_plan.sql). 끄기: compose 의 CATCHUP_DISABLED=1
+*/10    *    *   *   *    /app/scripts/catchup.sh run /app/crontab

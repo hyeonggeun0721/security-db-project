@@ -32,6 +32,8 @@ healthcheck.py — security_db 운영 헬스체크 + 실패 알림 (launchd 30�
   2026-11-12 ~ 11-26 에도 [SIM] 이벤트 간격이 2h 를 넘은 경우가 수십 번 있었다(최대 15h).
   시간 기준 항목(backup 나이, fresh_sim, fresh_match)은 깨어난 지 WAKE_GRACE 미만이면
   FAIL 대신 SKIP 한다. 깨어난 시각은 macOS sysctl kern.waketime/boottime 로 얻는다.
+  container 모드(1-6)는 맥의 sysctl 이 안 보여 job_runs 의 공백(15분 이상 아무 잡도 안 끝남)으로 재개 시각을 보고,
+  유예 60분 동안 jobs 의 '오래됨' 도 SKIP 한다(scripts/catchup.sh 가 밀린 일일 잡을 채우는 시간). 실패·기록 없음은 유예 없음.
 
 사용:
   python3 scripts/healthcheck.py                 # 점검 + 알림 + 상태파일/로그 기록
@@ -110,8 +112,12 @@ SIM_MAX_AGE = dt.timedelta(hours=2)
 MATCH_MAX_AGE = dt.timedelta(hours=2)
 # FIRST 가 EPSS 를 매일 발행, epsssync 매일 05:00 -> 하루 밀림까지 허용
 EPSS_MAX_AGE_DAYS = 2
-# 깨어난 직후 launchd 가 밀린 잡을 돌릴 시간
-WAKE_GRACE = dt.timedelta(minutes=30)
+# 깨어난 직후 밀린 잡을 돌릴 시간 — launchd 30분. container 는 catchup.sh(10분 주기)가 밀린 일일 잡을 채우는 시간까지 60분(1-6).
+# 유예 중에도 "실패한 실행"·"기록 없음" 은 그대로 FAIL 이고, 유예가 지나면 오래된 항목도 FAIL 로 알린다.
+WAKE_GRACE = dt.timedelta(minutes=60 if MODE == "container" else 30)
+# container 모드의 '깨어남' 판정: 컨테이너 안에선 맥의 잠자기를 sysctl 로 볼 수 없다 → job_runs 의 공백으로 본다.
+# 평소 잡 간격은 2분(alertpoll)·10분(threatlink) — 15분 넘게 아무 잡도 끝나지 않았다가 다시 돌기 시작하면 '재개'.
+RESUME_GAP = dt.timedelta(minutes=15)
 
 
 @dataclass
@@ -146,6 +152,37 @@ def awake_duration(now):
 
 def in_wake_grace(awake_for):
     return awake_for is not None and awake_for < WAKE_GRACE
+
+
+def resume_from_job_runs(finished, now, gap=RESUME_GAP):
+    """
+    container 모드의 '깨어난 뒤 경과'(1-6). finished: 최근 잡 종료 시각들(healthcheck 자신 제외).
+    가장 최근의 공백(gap 이상) 뒤 첫 실행부터 지금까지를 돌려준다. 공백이 없으면 None(유예 없음).
+    지금이 공백 한가운데(마지막 실행이 gap 보다 오래됨)면 None — 잡이 멈춘 상태를 유예로 덮지 않는다.
+    """
+    ts = sorted(t for t in finished if t <= now)
+    if not ts or now - ts[-1] >= gap:
+        return None
+    for i in range(len(ts) - 1, 0, -1):
+        if ts[i] - ts[i - 1] >= gap:
+            return now - ts[i]
+    return None
+
+
+def container_awake_duration(conn, now):
+    """job_runs(최근 24시간)로 재개 시각을 본다. 못 읽으면 None(유예 없음 — 실패를 숨기지 않는 쪽)."""
+    if conn is None:
+        return None
+    cur = conn.cursor()
+    try:
+        cur.execute("SELECT finished_at FROM job_runs "
+                    "WHERE job <> 'healthcheck' AND finished_at > %s - interval '24 hours'", (now,))
+        return resume_from_job_runs([r[0] for r in cur.fetchall()], now)
+    except Exception:
+        conn.rollback()
+        return None
+    finally:
+        cur.close()
 
 
 # --- 1. 백업 (DB 불필요) --------------------------------------------------------
@@ -227,13 +264,14 @@ def check_launchd(jobs):
 
 
 # --- 2'. jobs (container 모드: job_runs) ------------------------------------------
-def eval_jobs(latest, last_ok, now):
+def eval_jobs(latest, last_ok, now, awake_for=None):
     """
     latest  : {job: (finished_at, exit_code, message)}  가장 최근 실행
     last_ok : {job: finished_at}                       마지막 성공
     → CheckResult('jobs'). 문제: 기록 없음 / 마지막 성공이 주기×2+여유 밖 / 가장 최근 실행 실패
+    깨어난 직후(유예 안)에는 '오래됨' 만 있으면 SKIP — 밀린 잡이 채워질 때까지. 실패·기록 없음은 유예 없이 FAIL.
     """
-    problems = []
+    problems, stale = [], []
     for job, period in JOB_PERIODS.items():
         limit = period * 2 + JOB_GRACE
         if job not in latest:
@@ -243,7 +281,7 @@ def eval_jobs(latest, last_ok, now):
         fin, rc, msg = latest[job]
         if job in EXIT_AGNOSTIC_JOBS:
             if now - fin > limit:
-                problems.append(f"{job}: 마지막 실행 {fmt_td(now - fin)} 전 (기준 {fmt_td(limit)})")
+                stale.append(f"{job}: 마지막 실행 {fmt_td(now - fin)} 전 (기준 {fmt_td(limit)})")
             continue
         if rc != 0:
             tail = (msg or "").strip().splitlines()[-1:] or [""]
@@ -251,13 +289,16 @@ def eval_jobs(latest, last_ok, now):
             continue
         ok = last_ok.get(job)
         if ok is None or now - ok > limit:
-            problems.append(f"{job}: 마지막 성공 {fmt_td(now - ok) + ' 전' if ok else '없음'} (기준 {fmt_td(limit)})")
+            stale.append(f"{job}: 마지막 성공 {fmt_td(now - ok) + ' 전' if ok else '없음'} (기준 {fmt_td(limit)})")
+    if stale and not problems and in_wake_grace(awake_for):
+        return CheckResult("jobs", "SKIP", f"{'; '.join(stale)} — 재개 {fmt_td(awake_for)} 뒤, 밀린 잡 대기")
+    problems += stale
     if problems:
         return CheckResult("jobs", "FAIL", "; ".join(problems))
     return CheckResult("jobs", "OK", f"{len(JOB_PERIODS)}개 잡 최근 성공")
 
 
-def check_jobs(conn, conn_err, now):
+def check_jobs(conn, conn_err, now, awake_for=None):
     if conn is None:
         return CheckResult("jobs", "FAIL", f"DB 접속 실패: {conn_err}")
     cur = conn.cursor()
@@ -271,7 +312,7 @@ def check_jobs(conn, conn_err, now):
         return _db_fail("jobs", conn, e)
     finally:
         cur.close()
-    return eval_jobs(latest, last_ok, now)
+    return eval_jobs(latest, last_ok, now, awake_for)
 
 
 # --- 2''. wal_archive (container 모드: pg_stat_archiver, 1-4) ------------------------
@@ -484,24 +525,27 @@ def _health_logger(path=HEALTH_LOG):
 
 
 def run_checks(backup_dir, database, now):
-    awake_for = awake_duration(now)
-    if MODE == "container":
-        # 스케줄러 컨테이너: crontab 의 잡은 늘 등록돼 있다고 보고(unload 개념 없음), 잡 상태는 job_runs 로 본다
-        jobs = {j: "0" for j in (*JOBS, *JOB_PERIODS)}
-        results = [check_backup(backup_dir, now, awake_for)]
-    else:
-        jobs = launchctl_jobs()
-        results = [check_backup(backup_dir, now, awake_for), check_launchd(jobs)]
-
     conn, conn_err = None, None
     try:
         conn = psycopg2.connect(dbname=database, user=DB_USER, connect_timeout=5,
                                 options="-c statement_timeout=60000")
     except Exception as e:
         conn_err = str(e).strip().splitlines()[0] if str(e).strip() else type(e).__name__
+
+    if MODE == "container":
+        # 스케줄러 컨테이너: crontab 의 잡은 늘 등록돼 있다고 보고(unload 개념 없음), 잡 상태는 job_runs 로 본다.
+        # 깨어남은 job_runs 공백으로(1-6) — 맥의 sysctl 은 컨테이너에서 안 보인다
+        awake_for = container_awake_duration(conn, now)
+        jobs = {j: "0" for j in (*JOBS, *JOB_PERIODS)}
+        results = [check_backup(backup_dir, now, awake_for)]
+    else:
+        awake_for = awake_duration(now)
+        jobs = launchctl_jobs()
+        results = [check_backup(backup_dir, now, awake_for), check_launchd(jobs)]
+
     # 각 DB 점검은 자체적으로 예외를 잡아 FAIL 로 바꾼다(한 점검 실패가 나머지를 막지 않음)
     if MODE == "container":
-        results.append(check_jobs(conn, conn_err, now))
+        results.append(check_jobs(conn, conn_err, now, awake_for))
         results.append(check_wal_archive(conn, conn_err, now))
     results.append(check_extension(conn, conn_err))
     results.extend(check_freshness(conn, conn_err, jobs, now, awake_for))

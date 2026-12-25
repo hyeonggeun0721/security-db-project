@@ -141,6 +141,7 @@ services:
       PGBACKREST_CONFIG_INCLUDE_PATH: /run/pgbackrest/conf.d
       APP_DIR: /deploy                 # run_job.sh 가 /deploy/scripts 에서 pitr_drill.sh 를 찾는다
       DRILL_DIR: /drill
+      CATCHUP_DISABLED: ${CATCHUP_DISABLED:-0}   # 1 이면 밀린 잡 자동 실행(catchup.sh run) 끔 — .env 에서 (1-6)
     secrets:
       - source: pgbackrest_cipher
         target: pgbackrest_cipher
@@ -158,6 +159,9 @@ services:
       - ./deploy/backup:/deploy/backup:ro
       - ./scripts/run_job.sh:/deploy/scripts/run_job.sh:ro
       - ./scripts/pitr_drill.sh:/deploy/scripts/pitr_drill.sh:ro
+      # 밀린 잡 자동 실행(1-6) — 이 컨테이너의 crontab(/deploy/backup/crontab) 잡만 맡는다
+      - ./scripts/catchup.sh:/deploy/scripts/catchup.sh:ro
+      - ./scripts/catchup_plan.sql:/deploy/scripts/catchup_plan.sql:ro
     logging:
       driver: json-file
       options:
@@ -169,7 +173,7 @@ services:
     build:
       context: .
       dockerfile: deploy/worker/Dockerfile
-    image: security-db/worker:1-5
+    image: security-db/worker:1-6
     container_name: security-db-scheduler
     restart: unless-stopped
     depends_on:
@@ -184,6 +188,7 @@ services:
       PGPASSFILE: /run/app/pgpass
       HEALTHCHECK_MODE: container
       BACKUP_DIR: /backups
+      CATCHUP_DISABLED: ${CATCHUP_DISABLED:-0}   # 1 이면 밀린 잡 자동 실행(catchup.sh run) 끔 — .env 에서 (1-6)
       # [SIM] CRITICAL 시연 이벤트 알림은 Discord 에 보내지 않는다(헬스체크·감사체인 알림은 항상 보냄)
       ALERT_INCLUDE_SIM: "0"
       DISCORD_WEBHOOK_URL_FILE: /run/app/discord_webhook_url
@@ -213,7 +218,7 @@ services:
   # DB 는 읽기 전용 svc_dashboard(V043) 한 줄짜리 pgpass 만 받는다 — 다른 서비스 role 비밀번호·웹훅은 넘기지 않는다.
   # 로그인 해시가 없으면(자리표시 파일) 대시보드는 열리지 않는다(fail-closed). 설정: scripts/set_dashboard_password.py
   dashboard:
-    image: security-db/worker:1-5
+    image: security-db/worker:1-6
     container_name: security-db-dashboard
     restart: unless-stopped
     depends_on:
