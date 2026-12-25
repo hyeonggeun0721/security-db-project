@@ -69,8 +69,8 @@ _최종 갱신: 2026-12-26 01:10 KST (2-2A 로그인 DB 반영. 따로 적지 �
 - **테스트 격리**: pytest 는 `scripts/run_tests.sh` → 일회용 `db-test` 에서만(conftest 가 `cluster_name` 확인).
 
 ### 5. 테스트 · CI
-- pytest **424개**(`run_tests.sh`) — 2-1 `tests/test_app_auth.py` 88개(역할별 행 수·무효 세션·우회·감사 체인·동시 쓰기), 2-2A `tests/test_auth_db.py` 121개(부서 role·세션 만료·잠금·2단계·복구 코드·인증 기록·사용자 관리).
-- CI(`migrate-check.yml`, 매 push): 자체 DB 이미지 빌드 → 빈 DB 에 V001~V051 → `미적용 0 · drift 0` → pytest, 워커 이미지 빌드 + 점검(`ci_worker_smoke.sh`). 최근 성공 run 51807732856(`e4734b1`, 2-1 커밋).
+- pytest **424개**(`run_tests.sh`) — 2-1 `tests/test_app_auth.py` 88개(역할별 행 수·무효 세션·우회·감사 체인·동시 쓰기), 2-2A `tests/test_auth_db.py` 121개(부서 role·세션 만료·잠금·2단계·복구 코드·인증 기록·사용자 관리). CI run 51811649232(`3559ef2`) 424 passed.
+- CI(`migrate-check.yml`, 매 push): 자체 DB 이미지 빌드 → 빈 DB 에 V001~V051 → `미적용 0 · drift 0` → pytest, 워커 이미지 빌드 + 점검(`ci_worker_smoke.sh`). 최근 성공 run 51811649232(`3559ef2`, 2-2A 커밋).
 - CI·pytest 가 대신하지 않는 검증: `RUN_ORDER.md` 「CI 에서 빠지는 검증」.
 
 ### 6. 완료된 기능 (누적)
@@ -179,6 +179,8 @@ _최종 갱신: 2026-12-26 01:10 KST (2-2A 로그인 DB 반영. 따로 적지 �
   운영에 남은 사용자·세션·인증 기록·2단계·잠금 행 **0**(검증절은 ROLLBACK).
 - 적용 뒤(00:57~01:02): auditverify·refresh_risk(손으로 1회)·pitr_drill·alertpoll 3·synth·threatlink·healthcheck 01:00 — **전부 exit 0**.
   **최신 시점 드릴**(pg_switch_wal 뒤 00:58): **마이그레이션 51개**, 체인 0, RTO 2.0초, RPO≈23초. healthcheck 01:00 **8개 OK**·알림 0, dockerwatch 00:58 4개 OK, 대시보드 healthy·로그 오류 0. 체인 0행.
+
+- **CI**: `3559ef2` run 51811649232 성공(5분 23초) — 빈 DB 에 V001~V051 적용 51 · 미적용 0 · drift 0, pytest 424 passed.
 
 #### 지시서·관례와 다르게 된 것
 - **백업을 잘못된 사용자로 먼저 실행**: `backup` 컨테이너 잡 경로를 틀린 뒤 root 로 `pgbackrest_diff` 를 돌려 **exit 31 기록 1건**(pgBackRest 가 root 거부, 백업은 안 만들어짐) — 바로 `-u postgres` 로 다시 돌려 성공.
