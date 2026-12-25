@@ -67,8 +67,8 @@ _최종 갱신: 2026-12-26 00:40 KST (2-1 사용자·권한 DB 반영. 따로 �
 - **테스트 격리**: pytest 는 `scripts/run_tests.sh` → 일회용 `db-test` 에서만(conftest 가 `cluster_name` 확인).
 
 ### 5. 테스트 · CI
-- pytest **303개**(`run_tests.sh`) — 2-1 에서 `tests/test_app_auth.py` 88개 추가(역할별 행 수·무효 세션·우회·감사 체인·동시 쓰기).
-- CI(`migrate-check.yml`, 매 push): 자체 DB 이미지 빌드 → 빈 DB 에 V001~V044 → `미적용 0 · drift 0` → pytest, 워커 이미지 빌드 + 점검(`ci_worker_smoke.sh`). 최근 성공 run 51801467528(`dd9663b`, 1-6 커밋).
+- pytest **303개**(`run_tests.sh`) — 2-1 에서 `tests/test_app_auth.py` 88개 추가(역할별 행 수·무효 세션·우회·감사 체인·동시 쓰기). CI run 51807732856(`e4734b1`) 303 passed.
+- CI(`migrate-check.yml`, 매 push): 자체 DB 이미지 빌드 → 빈 DB 에 V001~V047 → `미적용 0 · drift 0` → pytest, 워커 이미지 빌드 + 점검(`ci_worker_smoke.sh`). 최근 성공 run 51807732856(`e4734b1`, 2-1 커밋).
 - CI·pytest 가 대신하지 않는 검증: `RUN_ORDER.md` 「CI 에서 빠지는 검증」.
 
 ### 6. 완료된 기능 (누적)
@@ -191,6 +191,8 @@ _최종 갱신: 2026-12-26 00:40 KST (2-1 사용자·권한 DB 반영. 따로 �
   refresh_risk(매시 05분)·archive_audit(매일)·auditverify 는 손으로 1회씩 실행. 새 v2 감사 행 4(app_user_id 없음 — 잡), v1 8,791, 체인 0행.
   healthcheck 00:30 **8개 OK**, dockerwatch 00:22·00:27 4개 OK, 대시보드 healthy·재시작 0·예외 0. DB 로그 ERROR 4건은 모두 검증절의 의도된 거부.
   **최신 시점 드릴**: 00:17·00:18 은 적용 직후라 WAL 이 아직 보관 전이어서 마이그레이션 44개 상태로 복원(성공). 00:29 드릴 — **마이그레이션 47개**, 체인 0, vector·HNSW OK, RTO 2.1초, RPO≈275초.
+
+- **CI**: `e4734b1` run 51807732856 성공(4분 35초) — 빈 DB 에 V001~V047 적용 47 · 미적용 0 · drift 0, pytest 303 passed.
 
 #### 토큰이 남을 수 있는 경로 (db-test 에서 확인)
 - **서버 로그**: svc_api 로 토큰이 든 문장에서 오류 → 로그에 토큰 없음. 같은 문장을 postgres 로 → 로그에 토큰 있음. → role 기본값(`log_min_error_statement=panic` 등)이 막는다.
