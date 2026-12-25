@@ -2,7 +2,7 @@
 -- PostgreSQL database dump
 --
 
-\restrict Gvzj7cFFnQJ2vB77ZoPsVtUfh6GPcxJioehlS9FhwIJo9M3bBEw0MvqCgumhL9C
+\restrict 5BjhMCAIvGYNosmnZurXfephgjfXjwpngvpeoK3joslui0bLSZBMSfc3fDh3yhR
 
 -- Dumped from database version 15.20 (Debian 15.20-1.pgdg12+1)
 -- Dumped by pg_dump version 15.20 (Homebrew)
@@ -33,6 +33,121 @@ COMMENT ON EXTENSION vector IS 'vector data type and ivfflat and hnsw access met
 
 
 --
+-- Name: fn_api_asset_ip(integer); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.fn_api_asset_ip(p_asset_id integer) RETURNS inet
+    LANGUAGE sql STABLE SECURITY DEFINER
+    SET search_path TO 'pg_catalog', 'public', 'pg_temp'
+    AS $$
+    SELECT a.ip_address
+    FROM fn_app_session_user() u
+    JOIN assets a ON a.asset_id = p_asset_id
+    WHERE u.role IN ('ADMIN', 'ANALYST', 'MANAGER')
+$$;
+
+
+--
+-- Name: FUNCTION fn_api_asset_ip(p_asset_id integer); Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON FUNCTION public.fn_api_asset_ip(p_asset_id integer) IS 'V046 svc_api 용 자산 IP. ADMIN·ANALYST·MANAGER 에게만 값, 그 외(DEPT_USER·무효 세션) NULL — V024 규칙';
+
+
+--
+-- Name: fn_app_department(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.fn_app_department() RETURNS text
+    LANGUAGE sql STABLE
+    SET search_path TO 'pg_catalog', 'public', 'pg_temp'
+    AS $$ SELECT department FROM fn_app_session_user() $$;
+
+
+--
+-- Name: fn_app_role(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.fn_app_role() RETURNS text
+    LANGUAGE sql STABLE
+    SET search_path TO 'pg_catalog', 'public', 'pg_temp'
+    AS $$ SELECT role FROM fn_app_session_user() $$;
+
+
+--
+-- Name: fn_app_session_user(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.fn_app_session_user() RETURNS TABLE(user_id bigint, role text, department text)
+    LANGUAGE sql STABLE SECURITY DEFINER
+    SET search_path TO 'pg_catalog', 'public', 'pg_temp'
+    AS $$
+    SELECT u.user_id, u.role, u.department::text
+    FROM app_sessions s
+    JOIN app_users u ON u.user_id = s.user_id
+    WHERE s.token_hash = sha256(convert_to(NULLIF(current_setting('app.session', true), ''), 'UTF8'))
+      AND s.revoked_at IS NULL
+      AND s.expires_at > now()
+      AND u.is_active
+      AND (u.role NOT IN ('ADMIN', 'ANALYST') OR s.mfa_verified_at IS NOT NULL)
+$$;
+
+
+--
+-- Name: FUNCTION fn_app_session_user(); Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON FUNCTION public.fn_app_session_user() IS 'V046 app.session(토큰 원문, 트랜잭션 로컬) → sha256 → 유효한 세션의 앱 사용자. 무효면 0행';
+
+
+--
+-- Name: fn_app_user_id(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.fn_app_user_id() RETURNS bigint
+    LANGUAGE sql STABLE
+    SET search_path TO 'pg_catalog', 'public', 'pg_temp'
+    AS $$ SELECT user_id FROM fn_app_session_user() $$;
+
+
+--
+-- Name: fn_app_users_touch(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.fn_app_users_touch() RETURNS trigger
+    LANGUAGE plpgsql
+    SET search_path TO 'pg_catalog', 'public', 'pg_temp'
+    AS $$
+BEGIN
+    NEW.updated_at := now();
+    NEW.created_at := OLD.created_at;          -- 생성 시각은 바꿀 수 없다
+    RETURN NEW;
+END $$;
+
+
+--
+-- Name: fn_app_visible_asset_ids(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.fn_app_visible_asset_ids() RETURNS SETOF integer
+    LANGUAGE sql STABLE SECURITY DEFINER
+    SET search_path TO 'pg_catalog', 'public', 'pg_temp'
+    AS $$
+    SELECT a.asset_id
+    FROM fn_app_session_user() u
+    JOIN assets a ON u.role IN ('ADMIN', 'ANALYST', 'MANAGER')
+                  OR (u.role = 'DEPT_USER' AND a.department::text = u.department)
+$$;
+
+
+--
+-- Name: FUNCTION fn_app_visible_asset_ids(); Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON FUNCTION public.fn_app_visible_asset_ids() IS 'V046 현재 앱 사용자가 볼 수 있는 asset_id 집합(ADMIN·ANALYST·MANAGER 전체, DEPT_USER 자기 부서, 그 외 없음)';
+
+
+--
 -- Name: fn_archive_audit_log(interval); Type: FUNCTION; Schema: public; Owner: -
 --
 
@@ -44,20 +159,25 @@ DECLARE
     v_cutoff timestamptz := now() - p_retention;
     v_moved  bigint;
 BEGIN
-    -- 변경 차단 트리거를 이 트랜잭션에 한해 예외 처리
-    PERFORM set_config('audit_log.maintenance', 'on', true);  -- true = SET LOCAL
+    PERFORM pg_advisory_xact_lock(45170047);                   -- 새 감사 행과 겹치지 않게
+    -- 변경 차단 트리거(audit_log·audit_log_archive)를 이 트랜잭션에 한해 예외 처리
+    PERFORM set_config('audit_log.maintenance', 'on', true);   -- true = SET LOCAL
 
     WITH cte AS (
         DELETE FROM audit_log
         WHERE changed_at < v_cutoff
-        RETURNING audit_id, table_name, row_pk, operation, old_data, new_data, changed_by, changed_at
+        RETURNING audit_id, table_name, row_pk, operation, old_data, new_data, changed_by, changed_at,
+                  prev_hash, row_hash, app_user_id, hash_version
     )
     INSERT INTO audit_log_archive
-        (audit_id, table_name, row_pk, operation, old_data, new_data, changed_by, changed_at)
-    SELECT audit_id, table_name, row_pk, operation, old_data, new_data, changed_by, changed_at
+        (audit_id, table_name, row_pk, operation, old_data, new_data, changed_by, changed_at,
+         prev_hash, row_hash, app_user_id, hash_version)
+    SELECT audit_id, table_name, row_pk, operation, old_data, new_data, changed_by, changed_at,
+           prev_hash, row_hash, app_user_id, hash_version
     FROM cte;
 
     GET DIAGNOSTICS v_moved = ROW_COUNT;
+    PERFORM set_config('audit_log.maintenance', 'off', true);
     RETURN v_moved;
 END;
 $$;
@@ -87,6 +207,71 @@ $$;
 --
 
 COMMENT ON FUNCTION public.fn_asset_department(p_asset_id integer) IS 'asset_id -> 부서 (RLS 우회 조회용). SECURITY DEFINER + search_path 고정으로 하이재킹 차단.';
+
+
+--
+-- Name: fn_audit_archive_guard(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.fn_audit_archive_guard() RETURNS trigger
+    LANGUAGE plpgsql
+    SET search_path TO 'pg_catalog', 'public', 'pg_temp'
+    AS $$
+BEGIN
+    IF TG_OP = 'INSERT' AND current_setting('audit_log.maintenance', true) = 'on' THEN
+        RETURN NEW;                       -- 보관 함수 안에서만
+    END IF;
+    RAISE EXCEPTION 'audit_log_archive 는 보관 함수(fn_archive_audit_log)만 쓸 수 있습니다: % 불가', TG_OP
+        USING ERRCODE = 'insufficient_privilege';
+END $$;
+
+
+--
+-- Name: fn_audit_chain_lock(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.fn_audit_chain_lock() RETURNS trigger
+    LANGUAGE plpgsql
+    SET search_path TO 'pg_catalog', 'public', 'pg_temp'
+    AS $$
+BEGIN
+    PERFORM pg_advisory_xact_lock(45170047);
+    RETURN NULL;
+END $$;
+
+
+--
+-- Name: fn_audit_hash(smallint, text, text, text, text, jsonb, jsonb, text, timestamp with time zone, bigint); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.fn_audit_hash(p_version smallint, p_prev text, p_table text, p_row_pk text, p_op text, p_old jsonb, p_new jsonb, p_actor text, p_changed_at timestamp with time zone, p_app_user_id bigint) RETURNS text
+    LANGUAGE sql STABLE
+    SET search_path TO 'pg_catalog', 'public', 'pg_temp'
+    AS $$
+    SELECT encode(sha256(convert_to(
+        CASE p_version
+        WHEN 1 THEN
+               p_prev
+            || '|' || p_table
+            || '|' || COALESCE(p_row_pk, '')
+            || '|' || p_op
+            || '|' || COALESCE(p_old::text, '')
+            || '|' || COALESCE(p_new::text, '')
+            || '|' || p_actor
+            || '|' || p_changed_at::text
+        WHEN 2 THEN
+               p_prev
+            || '|' || p_table
+            || '|' || COALESCE(p_row_pk, '')
+            || '|' || p_op
+            || '|' || COALESCE(p_old::text, '')
+            || '|' || COALESCE(p_new::text, '')
+            || '|' || p_actor
+            || '|' || to_char(p_changed_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')
+            || '|' || COALESCE(p_app_user_id::text, '')
+            || '|v2'
+        END, 'UTF8')), 'hex')
+$$;
 
 
 --
@@ -125,9 +310,17 @@ DECLARE
     v_new        JSONB := NULL;
     v_changed_at TIMESTAMPTZ := now();   -- 원본 DEFAULT now() 의미 유지
     v_actor      TEXT := session_user;
+    v_app_user   BIGINT;
     v_prev       TEXT;
     v_hash       TEXT;
 BEGIN
+    -- 스냅샷이 잠금보다 먼저 잡히는 격리 수준에서는 체인이 갈라질 수 있다 → 거부 (V047 머리말 3)
+    IF current_setting('transaction_isolation') <> 'read committed' THEN
+        RAISE EXCEPTION '감사 대상 테이블(%)은 READ COMMITTED 트랜잭션에서만 쓸 수 있습니다 (현재 %)',
+            TG_TABLE_NAME, current_setting('transaction_isolation')
+            USING ERRCODE = 'feature_not_supported';
+    END IF;
+
     IF (TG_OP = 'DELETE') THEN
         v_old := to_jsonb(OLD);
     ELSIF (TG_OP = 'INSERT') THEN
@@ -137,31 +330,40 @@ BEGIN
         v_new := to_jsonb(NEW);
     END IF;
 
+    -- app_users: 비밀번호 해시는 남기지 않는다. 바뀌었다는 사실만.
+    IF TG_TABLE_NAME = 'app_users' THEN
+        IF TG_OP = 'UPDATE' AND (v_old ->> 'password_hash') IS DISTINCT FROM (v_new ->> 'password_hash') THEN
+            v_new := (v_new - 'password_hash') || jsonb_build_object('password_hash_changed', true);
+        ELSE
+            v_new := v_new - 'password_hash';
+        END IF;
+        v_old := v_old - 'password_hash';
+    END IF;
+
     v_row_pk := CASE TG_TABLE_NAME
         WHEN 'security_events' THEN COALESCE(v_new ->> 'event_id',    v_old ->> 'event_id')
         WHEN 'responses'       THEN COALESCE(v_new ->> 'response_id', v_old ->> 'response_id')
+        WHEN 'app_users'       THEN COALESCE(v_new ->> 'user_id',     v_old ->> 'user_id')
         ELSE NULL
     END;
 
-    -- 직전 행의 row_hash (없으면 genesis)
+    v_app_user := fn_app_user_id();       -- 유효한 앱 세션이 없으면 NULL (잡·사람용 role 직접 접속)
+
+    -- 체인 잠금 (문장 트리거가 이미 잡았으면 재진입 — 같은 트랜잭션이라 즉시 통과). 잡은 뒤 새 스냅샷으로 마지막 행을 읽는다.
+    PERFORM pg_advisory_xact_lock(45170047);
     SELECT row_hash INTO v_prev FROM audit_log ORDER BY audit_id DESC LIMIT 1;
+    IF v_prev IS NULL THEN               -- audit_log 가 비었으면(전부 보관됨) 보관 테이블의 마지막 행에 잇는다
+        SELECT row_hash INTO v_prev FROM audit_log_archive ORDER BY audit_id DESC LIMIT 1;
+    END IF;
     v_prev := COALESCE(v_prev, repeat('0', 64));
 
-    v_hash := encode(sha256(convert_to(
-          v_prev
-       || '|' || TG_TABLE_NAME
-       || '|' || COALESCE(v_row_pk, '')
-       || '|' || TG_OP
-       || '|' || COALESCE(v_old::text, '')
-       || '|' || COALESCE(v_new::text, '')
-       || '|' || v_actor
-       || '|' || v_changed_at::text
-       , 'UTF8')), 'hex');
+    v_hash := fn_audit_hash(2::smallint, v_prev, TG_TABLE_NAME, v_row_pk, TG_OP, v_old, v_new,
+                            v_actor, v_changed_at, v_app_user);
 
     INSERT INTO audit_log (table_name, row_pk, operation, old_data, new_data,
-                           changed_by, changed_at, prev_hash, row_hash)
+                           changed_by, changed_at, prev_hash, row_hash, app_user_id, hash_version)
     VALUES (TG_TABLE_NAME, v_row_pk, TG_OP, v_old, v_new,
-            v_actor, v_changed_at, v_prev, v_hash);
+            v_actor, v_changed_at, v_prev, v_hash, v_app_user, 2);
 
     IF (TG_OP = 'DELETE') THEN
         RETURN OLD;
@@ -356,17 +558,18 @@ DECLARE
     v_prev TEXT := repeat('0', 64);   -- genesis
     v_calc TEXT;
 BEGIN
-    FOR r IN SELECT * FROM audit_log ORDER BY audit_id LOOP
-        v_calc := encode(sha256(convert_to(
-              v_prev
-           || '|' || r.table_name
-           || '|' || COALESCE(r.row_pk, '')
-           || '|' || r.operation
-           || '|' || COALESCE(r.old_data::text, '')
-           || '|' || COALESCE(r.new_data::text, '')
-           || '|' || r.changed_by
-           || '|' || r.changed_at::text
-           , 'UTF8')), 'hex');
+    FOR r IN
+        SELECT a.audit_id, a.table_name, a.row_pk, a.operation, a.old_data, a.new_data, a.changed_by, a.changed_at,
+               a.prev_hash, a.row_hash, a.app_user_id, a.hash_version
+        FROM audit_log_archive a
+        UNION ALL
+        SELECT l.audit_id, l.table_name, l.row_pk, l.operation, l.old_data, l.new_data, l.changed_by, l.changed_at,
+               l.prev_hash, l.row_hash, l.app_user_id, l.hash_version
+        FROM audit_log l
+        ORDER BY 1
+    LOOP
+        v_calc := fn_audit_hash(r.hash_version, v_prev, r.table_name, r.row_pk, r.operation,
+                                r.old_data, r.new_data, r.changed_by, r.changed_at, r.app_user_id);
 
         IF r.prev_hash IS DISTINCT FROM v_prev THEN
             audit_id := r.audit_id;
@@ -451,6 +654,99 @@ ALTER SEQUENCE public.alert_log_alert_id_seq OWNED BY public.alert_log.alert_id;
 
 
 --
+-- Name: app_sessions; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.app_sessions (
+    session_id bigint NOT NULL,
+    token_hash bytea NOT NULL,
+    user_id bigint NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    last_used_at timestamp with time zone DEFAULT now() NOT NULL,
+    expires_at timestamp with time zone NOT NULL,
+    revoked_at timestamp with time zone,
+    mfa_verified_at timestamp with time zone,
+    CONSTRAINT app_sessions_expires_after_created CHECK ((expires_at > created_at)),
+    CONSTRAINT app_sessions_mfa_after_created CHECK (((mfa_verified_at IS NULL) OR (mfa_verified_at >= created_at))),
+    CONSTRAINT app_sessions_revoked_after_created CHECK (((revoked_at IS NULL) OR (revoked_at >= created_at))),
+    CONSTRAINT app_sessions_token_hash_sha256 CHECK ((octet_length(token_hash) = 32))
+);
+
+
+--
+-- Name: TABLE app_sessions; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.app_sessions IS 'V045 로그인 세션. 토큰 원문은 저장하지 않고 sha256(토큰) 32바이트만. 무효화 = revoked_at';
+
+
+--
+-- Name: app_sessions_session_id_seq; Type: SEQUENCE; Schema: public; Owner: -
+--
+
+ALTER TABLE public.app_sessions ALTER COLUMN session_id ADD GENERATED ALWAYS AS IDENTITY (
+    SEQUENCE NAME public.app_sessions_session_id_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1
+);
+
+
+--
+-- Name: app_users; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.app_users (
+    user_id bigint NOT NULL,
+    login_name text NOT NULL,
+    display_name text NOT NULL,
+    password_hash text NOT NULL,
+    role text NOT NULL,
+    department character varying(50),
+    staff_id integer,
+    is_active boolean DEFAULT true NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT app_users_dept_user_needs_department CHECK (((role <> 'DEPT_USER'::text) OR (department IS NOT NULL))),
+    CONSTRAINT app_users_display_name_len CHECK (((length(btrim(display_name)) >= 1) AND (length(btrim(display_name)) <= 100))),
+    CONSTRAINT app_users_login_name_format CHECK ((login_name ~ '^[A-Za-z0-9._@-]{3,64}$'::text)),
+    CONSTRAINT app_users_password_hash_phc CHECK (((password_hash ~ '^\$[a-z0-9-]+\$'::text) AND ((length(password_hash) >= 40) AND (length(password_hash) <= 512)))),
+    CONSTRAINT app_users_role_check CHECK ((role = ANY (ARRAY['ADMIN'::text, 'ANALYST'::text, 'MANAGER'::text, 'DEPT_USER'::text]))),
+    CONSTRAINT app_users_updated_after_created CHECK ((updated_at >= created_at))
+);
+
+
+--
+-- Name: TABLE app_users; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.app_users IS 'V045 앱 사용자(2단계). 삭제 대신 is_active=false. password_hash 는 감사 로그에 남지 않는다(V047)';
+
+
+--
+-- Name: COLUMN app_users.password_hash; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.app_users.password_hash IS 'PHC 문자열($알고리즘$…). svc_api 는 읽을 수 없다. 감사 로그엔 "바뀌었다"는 사실만';
+
+
+--
+-- Name: app_users_user_id_seq; Type: SEQUENCE; Schema: public; Owner: -
+--
+
+ALTER TABLE public.app_users ALTER COLUMN user_id ADD GENERATED ALWAYS AS IDENTITY (
+    SEQUENCE NAME public.app_users_user_id_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1
+);
+
+
+--
 -- Name: asset_vulnerabilities; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -531,6 +827,9 @@ CREATE TABLE public.audit_log (
     changed_at timestamp with time zone DEFAULT now() NOT NULL,
     prev_hash text,
     row_hash text,
+    app_user_id bigint,
+    hash_version smallint DEFAULT 2 NOT NULL,
+    CONSTRAINT audit_log_hash_version_check CHECK ((hash_version = ANY (ARRAY[1, 2]))),
     CONSTRAINT audit_log_operation_check CHECK ((operation = ANY (ARRAY['INSERT'::text, 'UPDATE'::text, 'DELETE'::text])))
 );
 
@@ -602,7 +901,12 @@ CREATE TABLE public.audit_log_archive (
     new_data jsonb,
     changed_by text DEFAULT CURRENT_USER NOT NULL,
     changed_at timestamp with time zone DEFAULT now() NOT NULL,
-    archived_at timestamp with time zone DEFAULT now() NOT NULL
+    archived_at timestamp with time zone DEFAULT now() NOT NULL,
+    prev_hash text,
+    row_hash text,
+    app_user_id bigint,
+    hash_version smallint DEFAULT 1 NOT NULL,
+    CONSTRAINT audit_log_archive_hash_version_check CHECK ((hash_version = ANY (ARRAY[1, 2])))
 );
 
 
@@ -1544,6 +1848,38 @@ ALTER TABLE ONLY public.alert_log
 
 
 --
+-- Name: app_sessions app_sessions_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.app_sessions
+    ADD CONSTRAINT app_sessions_pkey PRIMARY KEY (session_id);
+
+
+--
+-- Name: app_sessions app_sessions_token_hash_unique; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.app_sessions
+    ADD CONSTRAINT app_sessions_token_hash_unique UNIQUE (token_hash);
+
+
+--
+-- Name: app_users app_users_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.app_users
+    ADD CONSTRAINT app_users_pkey PRIMARY KEY (user_id);
+
+
+--
+-- Name: app_users app_users_staff_unique; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.app_users
+    ADD CONSTRAINT app_users_staff_unique UNIQUE (staff_id);
+
+
+--
 -- Name: asset_vulnerabilities asset_vulnerabilities_pkey; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -1704,6 +2040,13 @@ ALTER TABLE ONLY public.vulnerabilities
 
 
 --
+-- Name: app_users_login_name_lower_uq; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX app_users_login_name_lower_uq ON public.app_users USING btree (lower(login_name));
+
+
+--
 -- Name: idx_alert_log_created; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -1715,6 +2058,13 @@ CREATE INDEX idx_alert_log_created ON public.alert_log USING btree (created_at D
 --
 
 CREATE INDEX idx_alert_log_type ON public.alert_log USING btree (alert_type, created_at DESC);
+
+
+--
+-- Name: idx_app_sessions_user_id; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_app_sessions_user_id ON public.app_sessions USING btree (user_id);
 
 
 --
@@ -1858,6 +2208,55 @@ CREATE UNIQUE INDEX uq_vulnerabilities_finding_ref ON public.vulnerabilities USI
 
 
 --
+-- Name: app_users trg_app_users_touch; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER trg_app_users_touch BEFORE UPDATE ON public.app_users FOR EACH ROW EXECUTE FUNCTION public.fn_app_users_touch();
+
+
+--
+-- Name: app_users trg_audit_app_users; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER trg_audit_app_users AFTER INSERT OR DELETE OR UPDATE ON public.app_users FOR EACH ROW EXECUTE FUNCTION public.fn_audit_row_change();
+
+
+--
+-- Name: audit_log_archive trg_audit_archive_guard; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER trg_audit_archive_guard BEFORE INSERT OR DELETE OR UPDATE ON public.audit_log_archive FOR EACH ROW EXECUTE FUNCTION public.fn_audit_archive_guard();
+
+
+--
+-- Name: audit_log_archive trg_audit_archive_no_truncate; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER trg_audit_archive_no_truncate BEFORE TRUNCATE ON public.audit_log_archive FOR EACH STATEMENT EXECUTE FUNCTION public.fn_audit_archive_guard();
+
+
+--
+-- Name: app_users trg_audit_lock_app_users; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER trg_audit_lock_app_users BEFORE INSERT OR DELETE OR UPDATE ON public.app_users FOR EACH STATEMENT EXECUTE FUNCTION public.fn_audit_chain_lock();
+
+
+--
+-- Name: responses trg_audit_lock_responses; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER trg_audit_lock_responses BEFORE INSERT OR DELETE OR UPDATE ON public.responses FOR EACH STATEMENT EXECUTE FUNCTION public.fn_audit_chain_lock();
+
+
+--
+-- Name: security_events trg_audit_lock_security_events; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER trg_audit_lock_security_events BEFORE INSERT OR DELETE OR UPDATE ON public.security_events FOR EACH STATEMENT EXECUTE FUNCTION public.fn_audit_chain_lock();
+
+
+--
 -- Name: audit_log trg_audit_log_no_truncate; Type: TRIGGER; Schema: public; Owner: -
 --
 
@@ -1941,11 +2340,51 @@ ALTER TABLE ONLY public.event_threat_matches
 
 
 --
+-- Name: app_sessions fk_app_sessions_user; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.app_sessions
+    ADD CONSTRAINT fk_app_sessions_user FOREIGN KEY (user_id) REFERENCES public.app_users(user_id) ON UPDATE CASCADE ON DELETE RESTRICT;
+
+
+--
+-- Name: app_users fk_app_users_department; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.app_users
+    ADD CONSTRAINT fk_app_users_department FOREIGN KEY (department) REFERENCES public.departments(dept_name) ON UPDATE CASCADE ON DELETE RESTRICT;
+
+
+--
+-- Name: app_users fk_app_users_staff; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.app_users
+    ADD CONSTRAINT fk_app_users_staff FOREIGN KEY (staff_id) REFERENCES public.staff(staff_id) ON UPDATE CASCADE ON DELETE RESTRICT;
+
+
+--
 -- Name: assets fk_assets_department; Type: FK CONSTRAINT; Schema: public; Owner: -
 --
 
 ALTER TABLE ONLY public.assets
     ADD CONSTRAINT fk_assets_department FOREIGN KEY (department) REFERENCES public.departments(dept_name) ON UPDATE CASCADE ON DELETE RESTRICT;
+
+
+--
+-- Name: audit_log fk_audit_log_app_user; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.audit_log
+    ADD CONSTRAINT fk_audit_log_app_user FOREIGN KEY (app_user_id) REFERENCES public.app_users(user_id) ON UPDATE RESTRICT ON DELETE RESTRICT;
+
+
+--
+-- Name: audit_log_archive fk_audit_log_archive_app_user; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.audit_log_archive
+    ADD CONSTRAINT fk_audit_log_archive_app_user FOREIGN KEY (app_user_id) REFERENCES public.app_users(user_id) ON UPDATE RESTRICT ON DELETE RESTRICT;
 
 
 --
@@ -2029,10 +2468,58 @@ ALTER TABLE ONLY public.threat_reports
 
 
 --
+-- Name: asset_vulnerabilities; Type: ROW SECURITY; Schema: public; Owner: -
+--
+
+ALTER TABLE public.asset_vulnerabilities ENABLE ROW LEVEL SECURITY;
+
+--
 -- Name: assets; Type: ROW SECURITY; Schema: public; Owner: -
 --
 
 ALTER TABLE public.assets ENABLE ROW LEVEL SECURITY;
+
+--
+-- Name: asset_vulnerabilities p_asset_vulns_rbac_admin; Type: POLICY; Schema: public; Owner: -
+--
+
+CREATE POLICY p_asset_vulns_rbac_admin ON public.asset_vulnerabilities TO security_admin USING (true) WITH CHECK (true);
+
+
+--
+-- Name: asset_vulnerabilities p_asset_vulns_rbac_read; Type: POLICY; Schema: public; Owner: -
+--
+
+CREATE POLICY p_asset_vulns_rbac_read ON public.asset_vulnerabilities FOR SELECT TO security_analyst, security_manager USING (true);
+
+
+--
+-- Name: asset_vulnerabilities p_asset_vulns_svc_api; Type: POLICY; Schema: public; Owner: -
+--
+
+CREATE POLICY p_asset_vulns_svc_api ON public.asset_vulnerabilities FOR SELECT TO svc_api USING ((asset_id IN ( SELECT public.fn_app_visible_asset_ids() AS fn_app_visible_asset_ids)));
+
+
+--
+-- Name: asset_vulnerabilities p_asset_vulns_svc_kisa_insert; Type: POLICY; Schema: public; Owner: -
+--
+
+CREATE POLICY p_asset_vulns_svc_kisa_insert ON public.asset_vulnerabilities FOR INSERT TO svc_kisa_import WITH CHECK (true);
+
+
+--
+-- Name: asset_vulnerabilities p_asset_vulns_svc_kisa_select; Type: POLICY; Schema: public; Owner: -
+--
+
+CREATE POLICY p_asset_vulns_svc_kisa_select ON public.asset_vulnerabilities FOR SELECT TO svc_kisa_import USING (true);
+
+
+--
+-- Name: asset_vulnerabilities p_asset_vulns_svc_kisa_update; Type: POLICY; Schema: public; Owner: -
+--
+
+CREATE POLICY p_asset_vulns_svc_kisa_update ON public.asset_vulnerabilities FOR UPDATE TO svc_kisa_import USING (true) WITH CHECK (true);
+
 
 --
 -- Name: assets p_assets_dept_scope; Type: POLICY; Schema: public; Owner: -
@@ -2048,6 +2535,13 @@ CREATE POLICY p_assets_dept_scope ON public.assets FOR SELECT TO dept_infra, dep
 --
 
 CREATE POLICY p_assets_rbac_all ON public.assets TO security_analyst, security_admin, security_manager USING (true) WITH CHECK (true);
+
+
+--
+-- Name: assets p_assets_svc_api; Type: POLICY; Schema: public; Owner: -
+--
+
+CREATE POLICY p_assets_svc_api ON public.assets FOR SELECT TO svc_api USING ((asset_id IN ( SELECT public.fn_app_visible_asset_ids() AS fn_app_visible_asset_ids)));
 
 
 --
@@ -2083,6 +2577,13 @@ CREATE POLICY p_events_dept_scope ON public.security_events FOR SELECT TO dept_i
 --
 
 CREATE POLICY p_events_rbac_all ON public.security_events TO security_analyst, security_admin, security_manager USING (true) WITH CHECK (true);
+
+
+--
+-- Name: security_events p_events_svc_api; Type: POLICY; Schema: public; Owner: -
+--
+
+CREATE POLICY p_events_svc_api ON public.security_events FOR SELECT TO svc_api USING ((asset_id IN ( SELECT public.fn_app_visible_asset_ids() AS fn_app_visible_asset_ids)));
 
 
 --
@@ -2125,6 +2626,15 @@ CREATE POLICY p_responses_dept_scope ON public.responses FOR SELECT TO dept_infr
 --
 
 CREATE POLICY p_responses_rbac_all ON public.responses TO security_analyst, security_admin, security_manager USING (true) WITH CHECK (true);
+
+
+--
+-- Name: responses p_responses_svc_api; Type: POLICY; Schema: public; Owner: -
+--
+
+CREATE POLICY p_responses_svc_api ON public.responses FOR SELECT TO svc_api USING ((event_id IN ( SELECT e.event_id
+   FROM public.security_events e
+  WHERE (e.asset_id IN ( SELECT public.fn_app_visible_asset_ids() AS fn_app_visible_asset_ids)))));
 
 
 --
@@ -2499,6 +3009,61 @@ GRANT ALL ON FUNCTION public.cosine_distance(public.vector, public.vector) TO sv
 
 
 --
+-- Name: FUNCTION fn_api_asset_ip(p_asset_id integer); Type: ACL; Schema: public; Owner: -
+--
+
+REVOKE ALL ON FUNCTION public.fn_api_asset_ip(p_asset_id integer) FROM PUBLIC;
+GRANT ALL ON FUNCTION public.fn_api_asset_ip(p_asset_id integer) TO svc_api;
+
+
+--
+-- Name: FUNCTION fn_app_department(); Type: ACL; Schema: public; Owner: -
+--
+
+REVOKE ALL ON FUNCTION public.fn_app_department() FROM PUBLIC;
+GRANT ALL ON FUNCTION public.fn_app_department() TO svc_api;
+
+
+--
+-- Name: FUNCTION fn_app_role(); Type: ACL; Schema: public; Owner: -
+--
+
+REVOKE ALL ON FUNCTION public.fn_app_role() FROM PUBLIC;
+GRANT ALL ON FUNCTION public.fn_app_role() TO svc_api;
+
+
+--
+-- Name: FUNCTION fn_app_session_user(); Type: ACL; Schema: public; Owner: -
+--
+
+REVOKE ALL ON FUNCTION public.fn_app_session_user() FROM PUBLIC;
+GRANT ALL ON FUNCTION public.fn_app_session_user() TO svc_api;
+
+
+--
+-- Name: FUNCTION fn_app_user_id(); Type: ACL; Schema: public; Owner: -
+--
+
+REVOKE ALL ON FUNCTION public.fn_app_user_id() FROM PUBLIC;
+GRANT ALL ON FUNCTION public.fn_app_user_id() TO svc_api;
+
+
+--
+-- Name: FUNCTION fn_app_users_touch(); Type: ACL; Schema: public; Owner: -
+--
+
+REVOKE ALL ON FUNCTION public.fn_app_users_touch() FROM PUBLIC;
+
+
+--
+-- Name: FUNCTION fn_app_visible_asset_ids(); Type: ACL; Schema: public; Owner: -
+--
+
+REVOKE ALL ON FUNCTION public.fn_app_visible_asset_ids() FROM PUBLIC;
+GRANT ALL ON FUNCTION public.fn_app_visible_asset_ids() TO svc_api;
+
+
+--
 -- Name: FUNCTION fn_archive_audit_log(p_retention interval); Type: ACL; Schema: public; Owner: -
 --
 
@@ -2518,6 +3083,33 @@ GRANT ALL ON FUNCTION public.fn_asset_department(p_asset_id integer) TO security
 GRANT ALL ON FUNCTION public.fn_asset_department(p_asset_id integer) TO dept_infra;
 GRANT ALL ON FUNCTION public.fn_asset_department(p_asset_id integer) TO dept_dev;
 GRANT ALL ON FUNCTION public.fn_asset_department(p_asset_id integer) TO dept_sales;
+
+
+--
+-- Name: FUNCTION fn_audit_archive_guard(); Type: ACL; Schema: public; Owner: -
+--
+
+REVOKE ALL ON FUNCTION public.fn_audit_archive_guard() FROM PUBLIC;
+
+
+--
+-- Name: FUNCTION fn_audit_chain_lock(); Type: ACL; Schema: public; Owner: -
+--
+
+REVOKE ALL ON FUNCTION public.fn_audit_chain_lock() FROM PUBLIC;
+
+
+--
+-- Name: FUNCTION fn_audit_hash(p_version smallint, p_prev text, p_table text, p_row_pk text, p_op text, p_old jsonb, p_new jsonb, p_actor text, p_changed_at timestamp with time zone, p_app_user_id bigint); Type: ACL; Schema: public; Owner: -
+--
+
+REVOKE ALL ON FUNCTION public.fn_audit_hash(p_version smallint, p_prev text, p_table text, p_row_pk text, p_op text, p_old jsonb, p_new jsonb, p_actor text, p_changed_at timestamp with time zone, p_app_user_id bigint) FROM PUBLIC;
+GRANT ALL ON FUNCTION public.fn_audit_hash(p_version smallint, p_prev text, p_table text, p_row_pk text, p_op text, p_old jsonb, p_new jsonb, p_actor text, p_changed_at timestamp with time zone, p_app_user_id bigint) TO security_admin;
+GRANT ALL ON FUNCTION public.fn_audit_hash(p_version smallint, p_prev text, p_table text, p_row_pk text, p_op text, p_old jsonb, p_new jsonb, p_actor text, p_changed_at timestamp with time zone, p_app_user_id bigint) TO security_manager;
+GRANT ALL ON FUNCTION public.fn_audit_hash(p_version smallint, p_prev text, p_table text, p_row_pk text, p_op text, p_old jsonb, p_new jsonb, p_actor text, p_changed_at timestamp with time zone, p_app_user_id bigint) TO security_analyst;
+GRANT ALL ON FUNCTION public.fn_audit_hash(p_version smallint, p_prev text, p_table text, p_row_pk text, p_op text, p_old jsonb, p_new jsonb, p_actor text, p_changed_at timestamp with time zone, p_app_user_id bigint) TO svc_alertpoll;
+GRANT ALL ON FUNCTION public.fn_audit_hash(p_version smallint, p_prev text, p_table text, p_row_pk text, p_op text, p_old jsonb, p_new jsonb, p_actor text, p_changed_at timestamp with time zone, p_app_user_id bigint) TO svc_healthcheck;
+GRANT ALL ON FUNCTION public.fn_audit_hash(p_version smallint, p_prev text, p_table text, p_row_pk text, p_op text, p_old jsonb, p_new jsonb, p_actor text, p_changed_at timestamp with time zone, p_app_user_id bigint) TO svc_auditverify;
 
 
 --
@@ -3226,6 +3818,83 @@ GRANT USAGE ON SEQUENCE public.alert_log_alert_id_seq TO svc_healthcheck;
 
 
 --
+-- Name: TABLE app_sessions; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT,INSERT,UPDATE ON TABLE public.app_sessions TO svc_auth;
+
+
+--
+-- Name: TABLE app_users; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT ON TABLE public.app_users TO svc_auth;
+
+
+--
+-- Name: COLUMN app_users.user_id; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(user_id) ON TABLE public.app_users TO svc_api;
+
+
+--
+-- Name: COLUMN app_users.login_name; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(login_name) ON TABLE public.app_users TO svc_api;
+
+
+--
+-- Name: COLUMN app_users.display_name; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(display_name) ON TABLE public.app_users TO svc_api;
+
+
+--
+-- Name: COLUMN app_users.role; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(role) ON TABLE public.app_users TO svc_api;
+
+
+--
+-- Name: COLUMN app_users.department; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(department) ON TABLE public.app_users TO svc_api;
+
+
+--
+-- Name: COLUMN app_users.staff_id; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(staff_id) ON TABLE public.app_users TO svc_api;
+
+
+--
+-- Name: COLUMN app_users.is_active; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(is_active) ON TABLE public.app_users TO svc_api;
+
+
+--
+-- Name: COLUMN app_users.created_at; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(created_at) ON TABLE public.app_users TO svc_api;
+
+
+--
+-- Name: COLUMN app_users.updated_at; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(updated_at) ON TABLE public.app_users TO svc_api;
+
+
+--
 -- Name: TABLE asset_vulnerabilities; Type: ACL; Schema: public; Owner: -
 --
 
@@ -3240,6 +3909,7 @@ GRANT SELECT ON TABLE public.asset_vulnerabilities TO svc_kisa_import;
 --
 
 GRANT INSERT(asset_id) ON TABLE public.asset_vulnerabilities TO svc_kisa_import;
+GRANT SELECT(asset_id) ON TABLE public.asset_vulnerabilities TO svc_api;
 
 
 --
@@ -3247,6 +3917,7 @@ GRANT INSERT(asset_id) ON TABLE public.asset_vulnerabilities TO svc_kisa_import;
 --
 
 GRANT INSERT(vuln_id) ON TABLE public.asset_vulnerabilities TO svc_kisa_import;
+GRANT SELECT(vuln_id) ON TABLE public.asset_vulnerabilities TO svc_api;
 
 
 --
@@ -3254,6 +3925,7 @@ GRANT INSERT(vuln_id) ON TABLE public.asset_vulnerabilities TO svc_kisa_import;
 --
 
 GRANT INSERT(detected_date),UPDATE(detected_date) ON TABLE public.asset_vulnerabilities TO svc_kisa_import;
+GRANT SELECT(detected_date) ON TABLE public.asset_vulnerabilities TO svc_api;
 
 
 --
@@ -3261,6 +3933,7 @@ GRANT INSERT(detected_date),UPDATE(detected_date) ON TABLE public.asset_vulnerab
 --
 
 GRANT INSERT(status),UPDATE(status) ON TABLE public.asset_vulnerabilities TO svc_kisa_import;
+GRANT SELECT(status) ON TABLE public.asset_vulnerabilities TO svc_api;
 
 
 --
@@ -3268,6 +3941,7 @@ GRANT INSERT(status),UPDATE(status) ON TABLE public.asset_vulnerabilities TO svc
 --
 
 GRANT INSERT(scan_run_id),UPDATE(scan_run_id) ON TABLE public.asset_vulnerabilities TO svc_kisa_import;
+GRANT SELECT(scan_run_id) ON TABLE public.asset_vulnerabilities TO svc_api;
 
 
 --
@@ -3275,6 +3949,7 @@ GRANT INSERT(scan_run_id),UPDATE(scan_run_id) ON TABLE public.asset_vulnerabilit
 --
 
 GRANT INSERT(observed_detail),UPDATE(observed_detail) ON TABLE public.asset_vulnerabilities TO svc_kisa_import;
+GRANT SELECT(observed_detail) ON TABLE public.asset_vulnerabilities TO svc_api;
 
 
 --
@@ -3296,6 +3971,7 @@ GRANT SELECT(asset_id) ON TABLE public.assets TO dept_sales;
 GRANT SELECT(asset_id) ON TABLE public.assets TO svc_event_ingest;
 GRANT SELECT(asset_id) ON TABLE public.assets TO svc_alertpoll;
 GRANT SELECT(asset_id) ON TABLE public.assets TO svc_kisa_import;
+GRANT SELECT(asset_id) ON TABLE public.assets TO svc_api;
 
 
 --
@@ -3308,6 +3984,7 @@ GRANT SELECT(asset_name) ON TABLE public.assets TO dept_sales;
 GRANT SELECT(asset_name) ON TABLE public.assets TO svc_event_ingest;
 GRANT SELECT(asset_name) ON TABLE public.assets TO svc_alertpoll;
 GRANT SELECT(asset_name),INSERT(asset_name) ON TABLE public.assets TO svc_kisa_import;
+GRANT SELECT(asset_name) ON TABLE public.assets TO svc_api;
 
 
 --
@@ -3318,6 +3995,7 @@ GRANT SELECT(asset_type) ON TABLE public.assets TO dept_infra;
 GRANT SELECT(asset_type) ON TABLE public.assets TO dept_dev;
 GRANT SELECT(asset_type) ON TABLE public.assets TO dept_sales;
 GRANT INSERT(asset_type) ON TABLE public.assets TO svc_kisa_import;
+GRANT SELECT(asset_type) ON TABLE public.assets TO svc_api;
 
 
 --
@@ -3336,6 +4014,7 @@ GRANT SELECT(department) ON TABLE public.assets TO dept_dev;
 GRANT SELECT(department) ON TABLE public.assets TO dept_sales;
 GRANT SELECT(department) ON TABLE public.assets TO svc_event_ingest;
 GRANT INSERT(department) ON TABLE public.assets TO svc_kisa_import;
+GRANT SELECT(department) ON TABLE public.assets TO svc_api;
 
 
 --
@@ -3346,6 +4025,7 @@ GRANT SELECT(importance_level) ON TABLE public.assets TO dept_infra;
 GRANT SELECT(importance_level) ON TABLE public.assets TO dept_dev;
 GRANT SELECT(importance_level) ON TABLE public.assets TO dept_sales;
 GRANT INSERT(importance_level) ON TABLE public.assets TO svc_kisa_import;
+GRANT SELECT(importance_level) ON TABLE public.assets TO svc_api;
 
 
 --
@@ -3355,6 +4035,7 @@ GRANT INSERT(importance_level) ON TABLE public.assets TO svc_kisa_import;
 GRANT SELECT(created_at) ON TABLE public.assets TO dept_infra;
 GRANT SELECT(created_at) ON TABLE public.assets TO dept_dev;
 GRANT SELECT(created_at) ON TABLE public.assets TO dept_sales;
+GRANT SELECT(created_at) ON TABLE public.assets TO svc_api;
 
 
 --
@@ -3369,12 +4050,9 @@ GRANT USAGE ON SEQUENCE public.assets_asset_id_seq TO svc_kisa_import;
 -- Name: TABLE audit_log; Type: ACL; Schema: public; Owner: -
 --
 
-GRANT SELECT,INSERT ON TABLE public.audit_log TO security_admin;
-GRANT SELECT,INSERT ON TABLE public.audit_log TO security_manager;
-GRANT SELECT,INSERT ON TABLE public.audit_log TO security_analyst;
-GRANT INSERT ON TABLE public.audit_log TO dept_infra;
-GRANT INSERT ON TABLE public.audit_log TO dept_dev;
-GRANT INSERT ON TABLE public.audit_log TO dept_sales;
+GRANT SELECT ON TABLE public.audit_log TO security_admin;
+GRANT SELECT ON TABLE public.audit_log TO security_manager;
+GRANT SELECT ON TABLE public.audit_log TO security_analyst;
 GRANT SELECT ON TABLE public.audit_log TO svc_alertpoll;
 GRANT SELECT ON TABLE public.audit_log TO svc_healthcheck;
 GRANT SELECT ON TABLE public.audit_log TO svc_auditverify;
@@ -3423,18 +4101,15 @@ GRANT SELECT(changed_at) ON TABLE public.audit_log TO svc_dashboard;
 
 
 --
--- Name: SEQUENCE audit_log_audit_id_seq; Type: ACL; Schema: public; Owner: -
---
-
-GRANT ALL ON SEQUENCE public.audit_log_audit_id_seq TO security_admin;
-
-
---
 -- Name: TABLE audit_log_archive; Type: ACL; Schema: public; Owner: -
 --
 
-GRANT SELECT,INSERT,REFERENCES,TRIGGER ON TABLE public.audit_log_archive TO security_admin;
+GRANT SELECT ON TABLE public.audit_log_archive TO security_admin;
 GRANT SELECT ON TABLE public.audit_log_archive TO security_manager;
+GRANT SELECT ON TABLE public.audit_log_archive TO security_analyst;
+GRANT SELECT ON TABLE public.audit_log_archive TO svc_alertpoll;
+GRANT SELECT ON TABLE public.audit_log_archive TO svc_healthcheck;
+GRANT SELECT ON TABLE public.audit_log_archive TO svc_auditverify;
 
 
 --
@@ -3444,6 +4119,20 @@ GRANT SELECT ON TABLE public.audit_log_archive TO security_manager;
 GRANT SELECT ON TABLE public.departments TO security_analyst;
 GRANT ALL ON TABLE public.departments TO security_admin;
 GRANT SELECT ON TABLE public.departments TO security_manager;
+
+
+--
+-- Name: COLUMN departments.dept_name; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(dept_name) ON TABLE public.departments TO svc_api;
+
+
+--
+-- Name: COLUMN departments.dept_description; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(dept_description) ON TABLE public.departments TO svc_api;
 
 
 --
@@ -3897,6 +4586,21 @@ GRANT INSERT ON TABLE public.responses TO svc_event_ingest;
 --
 
 GRANT SELECT(response_id) ON TABLE public.responses TO svc_dashboard;
+GRANT SELECT(response_id) ON TABLE public.responses TO svc_api;
+
+
+--
+-- Name: COLUMN responses.event_id; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(event_id) ON TABLE public.responses TO svc_api;
+
+
+--
+-- Name: COLUMN responses.staff_id; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(staff_id) ON TABLE public.responses TO svc_api;
 
 
 --
@@ -3904,6 +4608,21 @@ GRANT SELECT(response_id) ON TABLE public.responses TO svc_dashboard;
 --
 
 GRANT SELECT(action_taken) ON TABLE public.responses TO svc_dashboard;
+GRANT SELECT(action_taken) ON TABLE public.responses TO svc_api;
+
+
+--
+-- Name: COLUMN responses.action_date; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(action_date) ON TABLE public.responses TO svc_api;
+
+
+--
+-- Name: COLUMN responses.status; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(status) ON TABLE public.responses TO svc_api;
 
 
 --
@@ -4065,6 +4784,7 @@ GRANT INSERT ON TABLE public.security_events TO svc_event_ingest;
 GRANT SELECT(event_id) ON TABLE public.security_events TO svc_threatlink;
 GRANT SELECT(event_id) ON TABLE public.security_events TO svc_alertpoll;
 GRANT SELECT(event_id) ON TABLE public.security_events TO svc_dashboard;
+GRANT SELECT(event_id) ON TABLE public.security_events TO svc_api;
 
 
 --
@@ -4072,6 +4792,7 @@ GRANT SELECT(event_id) ON TABLE public.security_events TO svc_dashboard;
 --
 
 GRANT SELECT(asset_id) ON TABLE public.security_events TO svc_alertpoll;
+GRANT SELECT(asset_id) ON TABLE public.security_events TO svc_api;
 
 
 --
@@ -4079,6 +4800,7 @@ GRANT SELECT(asset_id) ON TABLE public.security_events TO svc_alertpoll;
 --
 
 GRANT SELECT(vuln_id) ON TABLE public.security_events TO svc_dashboard;
+GRANT SELECT(vuln_id) ON TABLE public.security_events TO svc_api;
 
 
 --
@@ -4086,6 +4808,7 @@ GRANT SELECT(vuln_id) ON TABLE public.security_events TO svc_dashboard;
 --
 
 GRANT SELECT(event_type) ON TABLE public.security_events TO svc_alertpoll;
+GRANT SELECT(event_type) ON TABLE public.security_events TO svc_api;
 
 
 --
@@ -4094,6 +4817,7 @@ GRANT SELECT(event_type) ON TABLE public.security_events TO svc_alertpoll;
 
 GRANT SELECT(severity) ON TABLE public.security_events TO svc_alertpoll;
 GRANT SELECT(severity) ON TABLE public.security_events TO svc_dashboard;
+GRANT SELECT(severity) ON TABLE public.security_events TO svc_api;
 
 
 --
@@ -4103,6 +4827,7 @@ GRANT SELECT(severity) ON TABLE public.security_events TO svc_dashboard;
 GRANT SELECT(detected_at) ON TABLE public.security_events TO svc_alertpoll;
 GRANT SELECT(detected_at) ON TABLE public.security_events TO svc_healthcheck;
 GRANT SELECT(detected_at) ON TABLE public.security_events TO svc_dashboard;
+GRANT SELECT(detected_at) ON TABLE public.security_events TO svc_api;
 
 
 --
@@ -4111,6 +4836,7 @@ GRANT SELECT(detected_at) ON TABLE public.security_events TO svc_dashboard;
 
 GRANT SELECT(status) ON TABLE public.security_events TO svc_alertpoll;
 GRANT SELECT(status) ON TABLE public.security_events TO svc_dashboard;
+GRANT SELECT(status) ON TABLE public.security_events TO svc_api;
 
 
 --
@@ -4121,6 +4847,7 @@ GRANT SELECT(description) ON TABLE public.security_events TO svc_threatlink;
 GRANT SELECT(description) ON TABLE public.security_events TO svc_alertpoll;
 GRANT SELECT(description) ON TABLE public.security_events TO svc_healthcheck;
 GRANT SELECT(description) ON TABLE public.security_events TO svc_dashboard;
+GRANT SELECT(description) ON TABLE public.security_events TO svc_api;
 
 
 --
@@ -4308,5 +5035,5 @@ GRANT SELECT ON TABLE public.vw_priority_vulnerabilities TO svc_dashboard;
 -- PostgreSQL database dump complete
 --
 
-\unrestrict Gvzj7cFFnQJ2vB77ZoPsVtUfh6GPcxJioehlS9FhwIJo9M3bBEw0MvqCgumhL9C
+\unrestrict 5BjhMCAIvGYNosmnZurXfephgjfXjwpngvpeoK3joslui0bLSZBMSfc3fDh3yhR
 

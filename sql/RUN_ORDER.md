@@ -174,6 +174,59 @@ awk '/^-- @migrate:verify/{f=1} f' sql/V014__audit_log_hardening.sql | psql -X -
 - 함수는 PUBLIC 이 기본으로 EXECUTE 를 받는다(V022 의 스키마 단위 REVOKE 는 PG15 에서 기본 권한 항목을 남기지 않음) → 새 함수마다 `REVOKE EXECUTE … FROM PUBLIC` 후 필요한 role 에 GRANT.
 - 예외 없이 적용 role 과 무관한 결과가 나와야 한다. 확인: 두 클러스터에서 `scripts/cutover_fingerprint.sql` 의 `relacl.*`·`acl.default` 가 같은지.
 
+## 사용자·권한 구조 (2단계) — 2-1, V045~V047, 2026-12-26
+
+**역할** (앱 사용자 `app_users.role`, 계정은 지우지 않고 `is_active=false`)
+| 역할 | 볼 수 있는 것 (svc_api 경유) | 2단계 인증 | 자산 IP |
+|---|---|---|---|
+| ADMIN · ANALYST | 전체 | 필수 — `mfa_verified_at` 없는 세션은 "아무도 아님" | 보임 |
+| MANAGER | 전체 | 선택(필수 여부 확장은 2-2) | 보임 |
+| DEPT_USER | 자기 부서(`department`, 필수) 자산과 그 이벤트·조치·자산 취약점 | 선택 | **안 보임**(NULL) |
+
+**DB 접속 role** (둘 다 지금은 비밀번호 없음 = 접속 불가, 2-2 에서 secret 파일로)
+| role | 할 수 있는 것 | 못 하는 것 |
+|---|---|---|
+| `svc_api` | 업무 4테이블 조회(아래 정책), `departments`, `app_users`(해시 제외), `fn_app_*`·`fn_api_asset_ip` | 해시·`app_sessions`·`audit_log` 조회, IP·embedding 컬럼, 소유자 권한 뷰·매트뷰, 다른 role 로 `SET ROLE`(소속 없음), 쓰기(2-3·2-4) |
+| `svc_auth` | `app_users` 조회(해시 포함), `app_sessions` 조회·생성·수정 | 업무 테이블 전부, 세션 삭제 |
+
+**세션 토큰 → 사용자**
+1. 로그인 시 API(svc_auth)가 난수 토큰을 만들어 브라우저 쿠키로 주고, DB 에는 `sha256(토큰)` 32바이트만 `app_sessions.token_hash` 에 넣는다.
+2. 요청마다 API(svc_api)가 트랜잭션 안에서 `SELECT set_config('app.session', $1, true)` — **토큰 원문만**. 사용자 번호·역할을 넘기지 않는다.
+3. `fn_app_session_user()`(SECURITY DEFINER) 가 해시를 계산해 찾는다. 토큰 없음·틀림·만료·폐기·비활성·필수 2단계 인증 미완료 → 0행 → 모든 업무 조회 0건.
+4. `true`(트랜잭션 로컬) 라 커밋·롤백과 함께 사라진다 — 풀 연결을 다음 사용자가 이어 써도 앞 사람 신원이 남지 않는다(pytest).
+- 무효화: `UPDATE app_sessions SET revoked_at = now()` 즉시 반영(다음 트랜잭션부터).
+
+**svc_api 조회 정책** (쓰기 정책 없음 — 2-3·2-4)
+| 테이블 | 정책 |
+|---|---|
+| assets · security_events · asset_vulnerabilities | `asset_id IN (SELECT fn_app_visible_asset_ids())` |
+| responses | 그 이벤트가 위 조건으로 보일 때 |
+- `IN (SELECT 함수())` 는 쿼리당 1번 계산되는 해시 집합(실행 계획 `hashed SubPlan`) — 행마다 함수를 부르지 않는다.
+  운영 덤프 복원본(이벤트 3,764)에서 이벤트 건수 조회: RLS 없음 0.8ms · 기존 dept_dev 행별 함수 17ms · svc_api DEPT_USER 1.5ms · ADMIN 1.4ms.
+- IP: svc_api 에 `assets.ip_address` 를 주지 않고 `fn_api_asset_ip(asset_id)` 로만(ADMIN·ANALYST·MANAGER 만 값) — API 실수로 IP 를 SELECT 해도 DB 가 거부.
+- `asset_vulnerabilities` RLS 를 켰다 — 기존 role(security_admin 전체, analyst·manager 조회, svc_kisa_import 조회·삽입·수정)은 같은 범위의 정책.
+
+**감사 로그** (V047)
+- `app_user_id`(유효 세션의 앱 사용자) + `hash_version`(옛 행 1, 새 행 2 — v2 는 사용자 포함·UTC 고정 표기). `changed_by` 는 DB role 그대로.
+- 감사 대상(security_events·responses·app_users) 쓰기 문장은 시작할 때 체인 잠금(`pg_advisory_xact_lock(45170047)`)을 커밋까지 쥔다.
+  다른 감사 대상 쓰기는 그동안 기다린다(threatlink 평소 0.1~0.2초, 이벤트 30건 밀림 1.7초). REPEATABLE READ 이상에서 감사 대상 쓰기는 거부.
+- `audit_log`·`audit_log_archive` 직접 쓰기 권한은 사람용 role 에 없다. archive 는 수정·삭제·TRUNCATE 를 트리거가 항상 거부하고,
+  INSERT 는 `fn_archive_audit_log()` 안에서만. 검증 `fn_verify_audit_chain()` 은 archive + audit_log 를 하나의 체인으로 genesis 부터.
+- `app_users` 변경은 `password_hash` 를 빼고 기록, 비밀번호가 바뀌면 `"password_hash_changed": true` 만.
+
+**토큰·비밀번호 해시가 남을 수 있는 곳 — 막는 방법**
+| 경로 | 지금 | 2-2 에서 지킬 것 |
+|---|---|---|
+| 서버 로그(오류 문장·DETAIL·느린 쿼리·파라미터) | svc_api·svc_auth role 기본값 `log_min_error_statement=panic`, `log_error_verbosity=terse`, `log_parameter_max_length(_on_error)=0`, `log_statement=none` 으로 막음(db-test 확인) | 이 설정을 바꾸지 않는다 |
+| `pg_stat_activity.query` | **같은 role(svc_api)의 다른 연결이 실행 중인 SQL 원문을 볼 수 있다** — 토큰을 SQL 문자열에 넣으면 노출(db-test 확인) | 토큰은 **서버 측 바인드 파라미터**(psycopg 3 / asyncpg)로만 보낸다 → `$1` 로 보임. psycopg2 는 문자열에 끼워 넣어서 안 됨 |
+| 클라이언트가 받는 오류 DETAIL("Failing row contains …") | DB 가 막을 수 없다(해시 컬럼을 읽을 수 있는 svc_auth 에 포함될 수 있음) | DB 오류 상세를 로그·응답에 넣지 않는다 |
+| 감사 로그 | 토큰은 기록 안 함(사용자 번호만), 해시는 제외 | — |
+| `pg_stat_statements`·`auto_explain` | 설치 안 됨 | 설치하면 다시 검토 |
+
+**알려진 문제 (보고만, 고치지 않음)**
+- `fn_current_dept()` 는 `app.department` 설정값을 role 의 부서보다 먼저 쓴다 → `dept_*` role 로 접속한 사람이 `SET app.department='인프라팀'` 하면 다른 부서가 보인다
+  (db-test: dept_dev 14 → 16건). 사용처는 dept_* 정책(p_assets_dept_scope·fn_current_dept)과 V006·V015 예시뿐, 코드에서 이 설정을 넣는 곳은 없다. 고치는 법은 PROJECT_LOG 2-1.
+
 ## 순서·의존성 표
 
 | V### | 파일 | 구분 | 선행 의존 |
