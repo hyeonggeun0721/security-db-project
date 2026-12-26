@@ -45,7 +45,8 @@ PROJ = Path(__file__).resolve().parent.parent
 DEFAULT_STATE_FILE = PROJ / "logs" / "dockerwatch_state.json"
 DEFAULT_LOG_FILE = PROJ / "logs" / "dockerwatch.log"
 
-DEFAULT_CONTAINERS = ("security-db-postgres", "security-db-backup", "security-db-scheduler", "security-db-dashboard")
+DEFAULT_CONTAINERS = ("security-db-postgres", "security-db-backup", "security-db-scheduler", "security-db-dashboard",
+                      "security-db-api")
 DOCKER_TIMEOUT = 20                         # 초. Docker Desktop 이 멈추면 CLI 가 무한정 기다린다
 ALERTPOLL_MAX_AGE = dt.timedelta(minutes=10)
 GB = 1_000_000_000

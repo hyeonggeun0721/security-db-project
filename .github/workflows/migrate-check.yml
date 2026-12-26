@@ -9,6 +9,8 @@ name: migrate-check
 # 접속은 로컬과 같이 scram + TLS(sslmode=verify-full, CI 에서 만든 일회용 자체 서명 인증서).
 #
 # (3) 워커 이미지(1-5)도 빌드하고 scripts/ci_worker_smoke.sh 로 crontab 문법·스크립트 import·비root 를 확인한다.
+# (4) API 이미지(2-2B)를 빌드하고 scripts/ci_api_smoke.sh 로 db-test 에 붙여 실제로 띄워 본다(HTTPS·로그인·비밀값 노출 경로).
+#     pip-audit: API lock 은 취약점이 있으면 실패, 워커 lock 은 결과를 보여 주기만 한다(알려진 것은 PROJECT_LOG 에 기록).
 # 범위: 이미지 빌드 + 스키마 재현성 + pytest. sentence-transformers 임베딩 모델 로딩/다운로드가 필요한
 #       스크립트(event_threat_linker.py 등)는 CI 에서 실행하지 않는다(너무 무겁다).
 
@@ -55,6 +57,9 @@ jobs:
           docker compose build scheduler
           bash scripts/ci_worker_smoke.sh "$(grep -E '^    image: security-db/worker:' compose.yaml | head -1 | awk '{print $2}')"
 
+      - name: API 이미지 빌드 (deploy/api/Dockerfile — 해시 검증 설치, 비root)
+        run: docker compose build api
+
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"   # 로컬 .venv(Homebrew python@3.11, 3.11.18) 와 같은 마이너 버전
@@ -70,6 +75,14 @@ jobs:
           TORCH_VER="$(grep -E '^torch==' requirements.lock | cut -d= -f3)"
           pip install "torch==${TORCH_VER}" --index-url https://download.pytorch.org/whl/cpu
           pip install -r requirements-dev.txt -c requirements.lock
+          # API 서버(2-2B) 의존성 — 해시 검증. 워커 lock 과 겹치는 패키지는 같은 버전(api/requirements.lock 머리글)
+          pip install --require-hashes -r api/requirements.lock
+
+      - name: pip-audit (API lock 은 실패 처리, 워커 lock 은 기록만)
+        run: |
+          pipx run pip-audit --require-hashes --disable-pip -r api/requirements.lock --progress-spinner off
+          pipx run pip-audit --no-deps --disable-pip -r requirements.lock --progress-spinner off \
+            || echo "::warning::워커 requirements.lock 에 알려진 취약점 — 위 표 참고(PROJECT_LOG 남은 위험)"
 
       - name: 테스트 클러스터 기동 (db-test)
         run: |
@@ -97,6 +110,16 @@ jobs:
             exit 1
           fi
           echo "OK: 빈 DB 재현 성공, drift 없음"
+
+      - name: API 컨테이너 스모크 (scripts/ci_api_smoke.sh — db-test 의 일회용 DB, 분리된 네트워크)
+        env:
+          PGHOST: localhost
+          PGUSER: postgres
+          PGSSLMODE: verify-full
+          PYTHON: python3
+        run: |
+          export PGPORT="$PG_TEST_PORT" PGPASSWORD="$PG_TEST_PASSWORD" PGSSLROOTCERT="$PWD/deploy/certs/ca.crt"
+          bash scripts/ci_api_smoke.sh security-db/api:2-2
 
       - name: pytest 회귀 스위트 (scripts/run_tests.sh — db-test, 끝나면 db-test 정리)
         env:

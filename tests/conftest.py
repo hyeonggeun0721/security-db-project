@@ -39,6 +39,7 @@ from psycopg2 import sql
 import pytest
 
 SCRATCH_DB = "security_db_pytest"
+API_SCRATCH_DB = "security_db_pytest_api"   # API 시험(2-2B) 전용 — 앱이 자기 연결로 커밋하므로 다른 시험과 나눈다
 LIVE_DB_FORBIDDEN = "security_db"     # 라이브 — 절대 접속 금지
 MAINT_DB = "template1"               # CREATE/DROP DATABASE 발행 전용 (항상 존재)
 TEST_CLUSTER_NAME = "security_db_test"   # compose db-test 의 -c cluster_name — 이 클러스터에서만 실행
@@ -50,14 +51,14 @@ def _connect(dbname):
     """허용된 dbname 만 접속한다. 그 외(특히 라이브 security_db)는 즉시 차단."""
     if dbname == LIVE_DB_FORBIDDEN:
         raise RuntimeError("안전장치: 라이브 DB(security_db) 접속은 이 스위트에서 금지됨")
-    if dbname not in (SCRATCH_DB, MAINT_DB):
+    if dbname not in (SCRATCH_DB, API_SCRATCH_DB, MAINT_DB):
         raise RuntimeError(
-            f"안전장치: 허용 dbname 은 {SCRATCH_DB!r} 또는 유지보수용 {MAINT_DB!r} 뿐 (요청: {dbname!r})"
+            f"안전장치: 허용 dbname 은 {SCRATCH_DB!r}·{API_SCRATCH_DB!r} 또는 유지보수용 {MAINT_DB!r} 뿐 (요청: {dbname!r})"
         )
     return psycopg2.connect(dbname=dbname)
 
 
-def _subprocess_env():
+def _subprocess_env(dbname=SCRATCH_DB):
     """migrate.py 서브프로세스용 env. homebrew/apt 의 psql 경로를 PATH 앞에 얹는다."""
     env = os.environ.copy()
     for cand in (
@@ -67,7 +68,7 @@ def _subprocess_env():
     ):
         if Path(cand).is_dir():
             env["PATH"] = cand + os.pathsep + env.get("PATH", "")
-    env["PGDATABASE"] = SCRATCH_DB
+    env["PGDATABASE"] = dbname
     return env
 
 
@@ -89,7 +90,7 @@ def _assert_test_cluster():
         )
 
 
-def _drop_scratch():
+def _drop_scratch(dbname=SCRATCH_DB):
     maint = _connect(MAINT_DB)
     maint.autocommit = True
     try:
@@ -97,11 +98,70 @@ def _drop_scratch():
             cur.execute(
                 "SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
                 "WHERE datname = %s AND pid <> pg_backend_pid()",
-                (SCRATCH_DB,),
+                (dbname,),
             )
-            cur.execute(sql.SQL("DROP DATABASE IF EXISTS {}").format(sql.Identifier(SCRATCH_DB)))
+            cur.execute(sql.SQL("DROP DATABASE IF EXISTS {}").format(sql.Identifier(dbname)))
     finally:
         maint.close()
+
+
+def _provision(dbname):
+    """빈 스크래치 DB 를 만들고 전체 마이그레이션(본문만)을 적용한다."""
+    _drop_scratch(dbname)
+    maint = _connect(MAINT_DB)
+    maint.autocommit = True
+    try:
+        with maint.cursor() as cur:
+            cur.execute(sql.SQL("CREATE DATABASE {} TEMPLATE template0").format(sql.Identifier(dbname)))
+    finally:
+        maint.close()
+    s = _connect(dbname)
+    s.autocommit = True
+    try:
+        with s.cursor() as cur:
+            cur.execute("CREATE EXTENSION IF NOT EXISTS vector")
+    finally:
+        s.close()
+    r = subprocess.run(
+        [sys.executable, str(PROJECT_ROOT / "scripts" / "migrate.py"), "up", "--database", dbname, "--skip-verify"],
+        capture_output=True, text=True, env=_subprocess_env(dbname), cwd=str(PROJECT_ROOT),
+    )
+    if r.returncode != 0:
+        _drop_scratch(dbname)
+        raise RuntimeError(
+            f"migrate.py up ({dbname}) 실패 (exit {r.returncode}):\n"
+            f"--- stdout ---\n{r.stdout[-4000:]}\n--- stderr ---\n{r.stderr[-4000:]}"
+        )
+
+
+@pytest.fixture(scope="session")
+def api_scratch_db():
+    """API 시험용 스크래치 DB + svc_api·svc_auth 임시 비밀번호(테스트 클러스터에만, 끝나면 다시 NULL)."""
+    _assert_test_cluster()
+    _provision(API_SCRATCH_DB)
+    import secrets as _secrets
+    pw = {r: _secrets.token_urlsafe(24) for r in ("svc_api", "svc_auth")}
+    c = _connect(MAINT_DB)
+    c.autocommit = True
+    try:
+        with c.cursor() as cur:
+            for role, p in pw.items():
+                cur.execute(sql.SQL("ALTER ROLE {} PASSWORD %s").format(sql.Identifier(role)), (p,))
+    finally:
+        c.close()
+    try:
+        yield API_SCRATCH_DB, pw
+    finally:
+        c = _connect(MAINT_DB)
+        c.autocommit = True
+        try:
+            with c.cursor() as cur:
+                for role in pw:
+                    cur.execute(sql.SQL("ALTER ROLE {} PASSWORD NULL").format(sql.Identifier(role)))
+        finally:
+            c.close()
+        if not os.environ.get("PYTEST_KEEP_DB"):
+            _drop_scratch(API_SCRATCH_DB)
 
 
 @pytest.fixture(scope="session")

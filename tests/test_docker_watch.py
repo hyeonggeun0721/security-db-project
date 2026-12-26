@@ -16,7 +16,7 @@ from healthcheck import CheckResult  # noqa: E402
 
 KST = dt.timezone(dt.timedelta(hours=9))
 NOW = dt.datetime(2026, 12, 23, 15, 0, tzinfo=KST)
-NAMES = ("security-db-postgres", "security-db-backup", "security-db-scheduler", "security-db-dashboard")
+NAMES = ("security-db-postgres", "security-db-backup", "security-db-scheduler", "security-db-dashboard", "security-db-api")
 
 
 def _c(name, status="running", health=None, exit_code=0):

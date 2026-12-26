@@ -37,6 +37,8 @@ case "$JOB" in
     # 보존 1년 = fn_archive_audit_log 의 기본값(V014 코드·주석, PERFORMANCE_NOTES.md)
     archive_audit)  ROLE=svc_maintenance;  LIMIT=900;  CMD=(psql -X -q -v ON_ERROR_STOP=1 -Atc "SELECT 'archived=' || fn_archive_audit_log(interval '1 year')") ;;
     purge_job_runs) ROLE=svc_maintenance;  LIMIT=300;  CMD=(psql -X -q -v ON_ERROR_STOP=1 -Atc "SELECT 'purged=' || fn_purge_job_runs()") ;;
+    # 인증 기록 1년 + 만료·폐기 30일 지난 세션(2-2B, V050)
+    purge_auth_events) ROLE=svc_maintenance; LIMIT=300; CMD=(psql -X -q -v ON_ERROR_STOP=1 -Atc "SELECT 'purged=' || fn_purge_auth_events()") ;;
     # --- backup 컨테이너(1-4, deploy/backup/crontab): pgBackRest 는 설정 파일의 pg1-user(svc_pgbackrest)로 접속 ---
     pgbackrest_full)  ROLE=svc_pgbackrest; LIMIT=7200; CMD=(pgbackrest --stanza=security_db --type=full backup) ;;
     pgbackrest_diff)  ROLE=svc_pgbackrest; LIMIT=3600; CMD=(pgbackrest --stanza=security_db --type=diff backup) ;;

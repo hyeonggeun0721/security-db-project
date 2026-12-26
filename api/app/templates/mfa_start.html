@@ -1,0 +1,15 @@
+{% extends "base.html" %}
+{% block title %}2단계 인증 등록 · security_db{% endblock %}
+{% block content %}
+<h1>2단계 인증 등록</h1>
+{% if session and session.mfa_required %}
+<p>이 계정({{ session.role }})은 2단계 인증이 필요합니다. 휴대폰의 인증 앱(OTP 앱)을 준비하세요.</p>
+{% else %}
+<p>2단계 인증을 켜면 다음 로그인부터 코드가 필요합니다. 켠 뒤에는 직접 끌 수 없고 관리자가 초기화해야 합니다.</p>
+{% endif %}
+<form method="post" action="/mfa/enroll" class="card">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <button type="submit">등록 시작</button>
+</form>
+<form method="post" action="/logout" class="inline"><input type="hidden" name="csrf" value="{{ csrf }}"><button type="submit" class="link">로그아웃</button></form>
+{% endblock %}

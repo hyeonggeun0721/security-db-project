@@ -2,7 +2,7 @@
 -- PostgreSQL database dump
 --
 
-\restrict cmQvn5bmQZEAvJqRoCrcK97znTzpUVcAjyQP1EecMhoCbYyUEYpL6SrOggtMeVr
+\restrict dfgTFecaRwJGREJec8hJVyEsRWHKaEoDtkL4SAOff7MdeV94mA1dbnqTVrbdZ5V
 
 -- Dumped from database version 15.20 (Debian 15.20-1.pgdg12+1)
 -- Dumped by pg_dump version 15.20 (Homebrew)
@@ -260,6 +260,36 @@ $$;
 --
 
 COMMENT ON FUNCTION public.fn_api_asset_ip(p_asset_id integer) IS 'V046 svc_api 용 자산 IP. ADMIN·ANALYST·MANAGER 에게만 값, 그 외(DEPT_USER·무효 세션) NULL — V024 규칙';
+
+
+--
+-- Name: fn_api_vulnerabilities(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.fn_api_vulnerabilities() RETURNS TABLE(vuln_id integer, cve_id text, description text, cvss_score numeric, severity text, published_date date, attack_tactic text, attack_tactic_id text, attack_technique text, attack_technique_name text, source text, finding_ref text, remediation text)
+    LANGUAGE sql STABLE SECURITY DEFINER
+    SET search_path TO 'pg_catalog', 'public', 'pg_temp'
+    AS $$
+    WITH me AS (SELECT u.role FROM fn_app_session_user() u),
+         mine AS (
+             SELECT av.vuln_id FROM asset_vulnerabilities av WHERE av.asset_id IN (SELECT fn_app_visible_asset_ids())
+             UNION
+             SELECT e.vuln_id FROM security_events e
+             WHERE e.vuln_id IS NOT NULL AND e.asset_id IN (SELECT fn_app_visible_asset_ids()))
+    SELECT v.vuln_id, v.cve_id::text, v.description, v.cvss_score, v.severity::text, v.published_date,
+           v.attack_tactic::text, v.attack_tactic_id::text, v.attack_technique::text, v.attack_technique_name::text,
+           v.source::text, v.finding_ref::text, v.remediation
+    FROM vulnerabilities v
+    WHERE EXISTS (SELECT 1 FROM me WHERE me.role IN ('ADMIN', 'ANALYST', 'MANAGER'))
+       OR (EXISTS (SELECT 1 FROM me WHERE me.role = 'DEPT_USER') AND v.vuln_id IN (SELECT mine.vuln_id FROM mine))
+$$;
+
+
+--
+-- Name: FUNCTION fn_api_vulnerabilities(); Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON FUNCTION public.fn_api_vulnerabilities() IS 'V053 svc_api 용 취약점 기준 정보. ADMIN·ANALYST·MANAGER 전체, DEPT_USER 는 자기 부서 자산에 연결된 것만, 무효 세션 0행';
 
 
 --
@@ -4106,6 +4136,14 @@ GRANT ALL ON FUNCTION public.fn_api_asset_ip(p_asset_id integer) TO svc_api;
 
 
 --
+-- Name: FUNCTION fn_api_vulnerabilities(); Type: ACL; Schema: public; Owner: -
+--
+
+REVOKE ALL ON FUNCTION public.fn_api_vulnerabilities() FROM PUBLIC;
+GRANT ALL ON FUNCTION public.fn_api_vulnerabilities() TO svc_api;
+
+
+--
 -- Name: FUNCTION fn_app_department(); Type: ACL; Schema: public; Owner: -
 --
 
@@ -6316,5 +6354,5 @@ GRANT SELECT ON TABLE public.vw_priority_vulnerabilities TO svc_dashboard;
 -- PostgreSQL database dump complete
 --
 
-\unrestrict cmQvn5bmQZEAvJqRoCrcK97znTzpUVcAjyQP1EecMhoCbYyUEYpL6SrOggtMeVr
+\unrestrict dfgTFecaRwJGREJec8hJVyEsRWHKaEoDtkL4SAOff7MdeV94mA1dbnqTVrbdZ5V
 

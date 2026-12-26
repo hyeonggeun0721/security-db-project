@@ -41,7 +41,7 @@ case "$MODE" in plan|run) ;; *) usage ;; esac
 DIR="$(cd "$(dirname "$0")" && pwd)"
 PLAN_SQL="$DIR/catchup_plan.sql"
 RUN_JOB="${CATCHUP_RUN_JOB:-$DIR/run_job.sh}"
-TARGETS="archive_audit purge_job_runs backup auditverify nvd_sync epss nvd_watch pgbackrest_full pgbackrest_diff pitr_drill"
+TARGETS="archive_audit purge_job_runs purge_auth_events backup auditverify nvd_sync epss nvd_watch pgbackrest_full pgbackrest_diff pitr_drill"
 FIRST="${CATCHUP_FIRST:-backup pitr_drill}"
 TZ_NAME="${TZ:-Asia/Seoul}"
 LOCK_DIR="${RUN_JOB_LOCK_DIR:-/tmp/run_job_locks}"

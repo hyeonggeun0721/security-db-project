@@ -112,12 +112,13 @@ ON CONFLICT (cve_id) DO UPDATE SET
 def main():
     print(f"NVD API 키: {'사용 (요청 간 0.6s)' if API_KEY else '미사용 (요청 간 6s)'}")
 
+    # 대상만 읽고 연결을 닫는다 — NVD 응답을 기다리는 동안(평소 2분, 느리면 10분 넘음) 트랜잭션을 열어 두면
+    # svc_nvd 의 idle_in_transaction_session_timeout 에 끊긴다(2026-12-26 catchup 실행 2번 실패). 저장할 때 다시 연결.
     conn = psycopg2.connect(dbname=DB_NAME, user=DB_USER)
-    conn.autocommit = False
-    cur = conn.cursor()
-
-    cur.execute("SELECT cve_id FROM vulnerabilities WHERE cve_id IS NOT NULL ORDER BY cve_id")
-    cve_ids = [row[0] for row in cur.fetchall()]
+    with conn, conn.cursor() as cur:
+        cur.execute("SELECT cve_id FROM vulnerabilities WHERE cve_id IS NOT NULL ORDER BY cve_id")
+        cve_ids = [row[0] for row in cur.fetchall()]
+    conn.close()
     print(f"대상 CVE {len(cve_ids)}건: {', '.join(cve_ids)}\n")
 
     rows = []
@@ -147,6 +148,9 @@ def main():
         if i < len(cve_ids):
             time.sleep(SLEEP_SEC)
 
+    conn = psycopg2.connect(dbname=DB_NAME, user=DB_USER)
+    conn.autocommit = False
+    cur = conn.cursor()
     execute_values(cur, UPSERT_SQL, rows)
     conn.commit()
 

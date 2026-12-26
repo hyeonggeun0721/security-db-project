@@ -1,0 +1,9 @@
+{% extends "base.html" %}
+{% block title %}복구 코드 · security_db{% endblock %}
+{% block content %}
+<h1>2단계 인증이 켜졌습니다</h1>
+<p class="warn">아래 복구 코드는 <strong>지금 한 번만</strong> 보여 줍니다. 비밀번호 관리자 등 안전한 곳에 옮겨 적으세요.
+휴대폰을 잃었을 때 코드 하나로 한 번 로그인할 수 있습니다.</p>
+<ul class="codes">{% for c in codes %}<li><code>{{ c }}</code></li>{% endfor %}</ul>
+<p><a href="{{ next }}" class="button">적어 두었습니다 — 계속</a></p>
+{% endblock %}

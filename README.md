@@ -26,6 +26,8 @@
 | 운영 헬스체크 | `healthcheck.py` 30분 주기 — 백업·잡·`vector`·신선도·해시체인 7개 점검, 실패 하루 1회·복구 1회 알림 | V038 |
 | 유사 사례 매칭 | `security_events.embedding` + `event_threat_matches`(THREAT_REPORT / PAST_EVENT) | V033·V035 |
 | SOC 대시보드 | Streamlit — 요약 카드, 자산 위험도, ATT&CK 분포, EPSS 우선순위, 유사 사례 매칭 | `scripts/soc_dashboard.py` |
+| 사용자·로그인 | 앱 사용자 4역할, 세션(30분/8시간)·잠금·2단계(TOTP)를 DB 가 강제, `svc_api` 는 RLS 로 사용자 기준 조회 | V045~V053 |
+| API 서버 | FastAPI — 로그인·2단계·사용자 관리·자산/이벤트/취약점 조회, `https://localhost:8443`(127.0.0.1 만). 첫 관리자: `scripts/api_admin.py` | `api/` · RUN_ORDER 「API 서버」 |
 
 작업 히스토리(무엇을 왜 바꿨는지)는 [`reports/PROJECT_LOG.md`](reports/PROJECT_LOG.md) 에 라운드별로 남아 있다.
 

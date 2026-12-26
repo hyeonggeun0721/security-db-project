@@ -15,6 +15,7 @@
 | **5434** | `compose.yaml` 의 `db` (`security-db-postgres`, scram + TLS verify-full) | **운영** — `scheduler`·`backup`·`dashboard` 컨테이너가 여기에 붙는다 |
 | 5432 | Homebrew `postgresql@15` | `security_db` 는 **읽기 전용으로 잠김**(되돌리기용 보관). 같은 서버의 `secdb_course` 등 다른 DB 는 그대로 돈다 |
 | 5435 | `db-test` | pytest 전용(`scripts/run_tests.sh`) |
+| 8443 | `api` (`security-db-api`, HTTPS) | API 서버·로그인 화면(2-2B) — 아래 「API 서버」 |
 | 5433 | 다른 프로젝트 `aegis-postgres` | 접속 금지 |
 
 - **설정 없이 스크립트를 직접 실행하면 libpq 기본값으로 아직 5432(Homebrew)에 붙는다.** 쓰기는 `cannot execute … in a read-only transaction` 으로
@@ -267,7 +268,7 @@ API 컨테이너에서는 모든 요청이 Docker 게이트웨이 주소 하나�
 - 종류: LOGIN_OK·LOGIN_FAIL·LOCKED·LOGOUT·SESSION_REVOKE·MFA_ENROLL_BEGIN·MFA_ENROLL·MFA_OK·MFA_FAIL·RECOVERY_USED·PASSWORD_CHANGE·PASSWORD_CHECK_FAIL(V052)·
   USER_CREATE·USER_UPDATE·USER_DEACTIVATE·USER_ACTIVATE·PASSWORD_RESET·MFA_RESET·UNLOCK.
 - **없는 아이디는 원문을 저장하지 않는다** — API 가 `secrets/` 의 키로 만든 HMAC-SHA256(소문자 아이디) 32바이트만 `login_hmac`.
-- 보존 1년: `fn_purge_auth_events()`(svc_maintenance) 가 1년 지난 기록과 만료·폐기 30일 지난 세션을 지운다. **잡 연결은 2-2B**(그 전엔 쌓이기만, 첫 대상 2027-12).
+- 보존 1년: `fn_purge_auth_events()`(svc_maintenance) 가 1년 지난 기록과 만료·폐기 30일 지난 세션을 지운다. 잡 `purge_auth_events`(매일 03:20, 2-2B 에서 연결).
 
 **사용자 관리 (V051, svc_api 가 부름 — 함수가 유효한 ADMIN 세션인지 확인)**
 | 함수 | 하는 일 | 세션 폐기 |
@@ -281,7 +282,95 @@ API 컨테이너에서는 모든 요청이 Docker 게이트웨이 주소 하나�
 | `fn_admin_user_status` | 잠금·2단계·남은 복구 코드·세션 수 | — |
 - 마지막 활성 ADMIN 은 강등·비활성화 불가. 관리 함수는 advisory lock(45170051)으로 한 번에 하나씩 — 두 관리자가 동시에 서로를 내리는 경우도 막는다.
 - 기록: `auth_events.actor_user_id` + 감사 로그 `app_user_id`(관리자). 비밀번호 해시는 API 가 argon2id 로 만들어 넘긴다(svc_api 는 읽을 수 없음).
-- 관리자가 전부 잠기거나 2단계 기기를 잃었을 때의 복구 스크립트는 2-2B.
+- 관리자가 전부 잠기거나 2단계 기기를 잃었을 때: `scripts/api_admin.py recover` — 「API 서버 (2-2B)」.
+
+## API 서버 (2-2B) — `api` 컨테이너, https://localhost:8443, 2026-12-26
+
+**구조**
+```
+브라우저 ──HTTPS(127.0.0.1:8443, 개발용 CA 로 발급한 api.crt)──▶ api 컨테이너(FastAPI + uvicorn, uid 10001)
+                                                                  ├─ svc_auth 풀 → fn_auth_*  (로그인·세션·2단계·비밀번호)
+                                                                  └─ svc_api  풀 → 업무 조회(RLS) + fn_admin_* + fn_api_vulnerabilities
+                                                                         └── 요청 하나 = 트랜잭션 하나, set_config('app.session', $1, true)
+```
+- 이미지 `security-db/api:2-2`(`deploy/api/Dockerfile`, python:3.11-slim, 약 64 MB) — 워커 이미지·torch 를 쓰지 않는다.
+  의존성은 `api/requirements.lock`(해시 검증, `--require-hashes`, `pip check`). 워커 lock 과 겹치는 패키지는 같은 버전.
+- 컨테이너 제약: 처음부터 uid 10001(root 단계 없음), 루트 FS 읽기 전용(+`/tmp` tmpfs 16 MB), `cap_drop: ALL`, `no-new-privileges`,
+  포트는 `127.0.0.1:8443` 만, 헬스체크 `python -m app.healthcheck`(HTTPS `/healthz` → svc_auth `SELECT 1`).
+- DB 연결: 토큰은 **서버 측 바인드 파라미터**(psycopg 3) — `pg_stat_activity.query` 에는 `$1` 만 보인다. 연결을 풀에 돌려줄 때
+  `app.session` 이 비었는지 확인하고 롤백한다(신원이 다음 요청으로 넘어가지 않음). DB 오류 내용은 응답·로그에 넣지 않는다(SQLSTATE 만 로그).
+- 보안 헤더: CSP `default-src 'none'; style-src 'self'; img-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'`(JS 없음),
+  nosniff, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, COOP·CORP, `/static` 외 `Cache-Control: no-store`, `server` 헤더 없음.
+  **HSTS 는 보내지 않는다** — localhost 에 HSTS 를 걸면 http 로 여는 대시보드(8501)까지 브라우저가 https 로 바꿔 버린다.
+- 허용 Host 는 `localhost:8443` 하나(정확히 일치, 아니면 400). 요청 본문 64 KiB(넘으면 413), 페이지 크기 ≤100, page ≤10000.
+  요청 로그는 메서드·경로·상태·시간만(쿠키·본문·쿼리 문자열·토큰 없음).
+- API 문서: `/docs`(우리가 만든 표, 외부 CDN 없음)와 `/openapi.json` — **ADMIN 로그인 뒤에만**. FastAPI 기본 Swagger UI 는 끔(CDN 을 씀).
+
+**로그인 흐름 (화면 `/login` · JSON `/api/v1/auth/*`)**
+1. `GET /api/v1/auth/csrf`(또는 `/login` 화면) → 로그인 전 CSRF 값(`__Host-csrf` 쿠키와 같은 값).
+2. `POST /api/v1/auth/login` → 실패는 사유와 상관없이 같은 문구·같은 시간(없는 아이디도 가짜 해시로 검증). 성공하면 `__Host-sid` 쿠키
+   (Secure, HttpOnly, SameSite=Strict, Path=/, 최대 8시간) — **2단계가 필요하면 이 세션은 2단계 등록·확인·로그아웃만** 된다.
+3. 2단계: 처음이면 `/mfa` 에서 QR(otpauth, SVG) → 앱 코드로 확인 → **복구 코드 10개를 한 번만 보여 줌**. 이후 로그인은 코드 또는 복구 코드.
+   완료하면 새 토큰(세션 고정 방지).
+4. 임시 비밀번호 계정은 `/password` 에서 바꾸기 전까지 다른 것을 못 한다. 바꾸면 그 사용자의 세션이 모두 끊기고 새 토큰 1개.
+5. 쓰기 요청(POST·PATCH)은 CSRF 필수: 헤더 `X-CSRF-Token` 또는 폼 `csrf` = HMAC(세션 토큰). `Origin` 이 있으면 `https://localhost:8443` 이어야 하고
+   `Sec-Fetch-Site: cross-site` 는 거부.
+6. 로그아웃은 DB 에서 즉시 폐기. 내 세션 목록·다른 세션 끊기: `/api/v1/me/sessions`.
+- 비밀번호 정책(`api/app/passwords.py`): 12~128자, argon2id(t=3, m=64 MiB, p=4), 흔한 비밀번호(목록 + 연속 문자 제거 후 6자 미만) 거부,
+  아이디·이름이 들어가면 거부, 공백·제어 문자 거부. 해시 계산은 동시에 4개까지(메모리 상한).
+
+**엔드포인트 요약** (역할별 허용은 `tests/test_api.py::test_role_matrix`)
+| 경로 | 누가 |
+|---|---|
+| `/api/v1/auth/*`, `/api/v1/me`, `/api/v1/me/password`, `/api/v1/me/sessions` | 로그인한 사람 전부 |
+| `/api/v1/departments`, `/assets`, `/assets/{id}`, `/assets/{id}/vulnerabilities`, `/events`, `/events/{id}`, `/vulnerabilities` | 4역할 — 보이는 범위는 DB(RLS)가 정한다. DEPT_USER 는 자기 부서만, IP 는 NULL |
+| `/api/v1/admin/users` (목록·생성·수정·비활성화·활성화·비밀번호 초기화·2단계 초기화·잠금 해제), `/docs`, `/openapi.json` | ADMIN |
+- `vulnerabilities` 는 svc_api 에 테이블 권한이 없다 → **V053 `fn_api_vulnerabilities()`**(SECURITY DEFINER): ADMIN·ANALYST·MANAGER 는 전체,
+  DEPT_USER 는 자기 부서 자산에 걸린 취약점(asset_vulnerabilities·이벤트)만, 세션이 없으면 0행.
+- 다른 부서 자산·이벤트 번호를 직접 넣으면 404(없는 것과 같다).
+
+**비밀 파일** (전부 `.gitignore`. 600. 화면·로그에 내지 않는다)
+| 파일 | 만드는 법 | 잃으면 |
+|---|---|---|
+| `secrets/pgpass_api` | `bootstrap_role_passwords.py --roles svc_api svc_auth --pgpass-file secrets/pgpass_api --pgpass-host db --pgpass-port 5432 --no-print` | 같은 명령으로 다시 → `docker compose up -d --force-recreate api` |
+| `secrets/api_mfa_key` | `bash scripts/gen_api_keys.sh` (`1:base64url(32바이트)`) | **모든 사용자의 2단계를 다시 등록해야 한다** → 비밀번호 관리자에 사본 |
+| `secrets/api_hmac_key` | 같은 스크립트 | 다시 만들면 된다(없는 아이디 HMAC 이 이어지지 않고, 열려 있는 폼만 새로 고침) |
+| `deploy/certs/api.crt`, `api.key` | 같은 스크립트(기존 개발용 CA 로 발급, SAN localhost·127.0.0.1, 825일). 다시 발급 `--renew-cert` | 다시 발급 → `docker compose restart api` |
+- svc_api·svc_auth 비밀번호는 `secrets/pgpass`(다른 서비스 role)와 **섞지 않는다** — `pgpass_container` 등으로 파생될 때 따라가지 않게.
+- `api_mfa_key` 교체: 새 줄(`2:…`)을 **맨 위에** 추가하고 옛 줄은 남긴다 — 새로 등록하는 비밀키는 첫 줄 키로, 옛 암호문은 번호로 찾아 푼다.
+- **리눅스 호스트로 옮길 때**: Docker Desktop(맥)은 바인드한 secret 파일을 읽는 uid 의 것으로 보여 600 이어도 읽힌다. 리눅스에서는
+  `sudo chown 10001:10001 secrets/pgpass_api secrets/api_mfa_key secrets/api_hmac_key deploy/certs/api.key` 가 필요하다.
+
+**브라우저가 인증서를 믿게 하기** (자동으로 하지 않는다 — 사용자가 고른다)
+- 그냥 열면 "안전하지 않음" 경고가 뜬다. 경고를 넘기지 말고, 개발용 CA 를 **로그인 키체인에** 직접 신뢰로 넣는다:
+  `security add-trusted-cert -r trustRoot -k ~/Library/Keychains/login.keychain-db deploy/certs/ca.crt`
+  (이 CA 키 `deploy/certs/ca.key` 를 가진 사람은 이 맥이 믿는 어떤 사이트 인증서든 만들 수 있게 된다 — 키는 이 맥 밖으로 내보내지 않는다.
+   빼기: 키체인 접근 → 로그인 → `security_db dev CA` 삭제.)
+
+**첫 관리자 만들기 · 복구 (`scripts/api_admin.py`, 맥에서 사용자가 직접)**
+```
+python scripts/api_admin.py create-admin --login <아이디> --name "<이름>"    # 비밀번호 두 번(화면에 안 보임)
+python scripts/api_admin.py status                                         # 관리자 목록·잠김·2단계·세션 수
+python scripts/api_admin.py recover --login <아이디> --unlock               # 관리자 전원 잠김
+python scripts/api_admin.py recover --login <아이디> --reset-mfa            # 2단계 기기 분실 → 다음 로그인 때 다시 등록
+python scripts/api_admin.py recover --login <아이디> --password             # 비밀번호 분실(잠금도 함께 풂)
+python scripts/api_admin.py recover --login <아이디> --activate             # 비활성화된 관리자
+```
+- 비밀번호는 getpass 로만 받는다(인자·환경변수 없음). 정책은 API 와 같은 코드. 기본 접속은 운영 `localhost:5434`(postgres, TLS verify-full,
+  비밀번호는 `secrets/postgres_password` → `.env`) — 5432·5433 은 거부. 한 일은 `auth_events`(`detail.via = api_admin.py`)에 남고
+  recover 는 그 사용자의 세션을 모두 끊는다. 활성 관리자가 이미 있으면 `create-admin` 은 `--additional` 이 있어야 한다.
+- 일반 사용자는 관리자가 API(`/api/v1/admin/users`)로 만든다: 관리자가 정책에 맞는 **임시 비밀번호**를 정해 전달 → 사용자가 첫 로그인 때 바꾼다.
+
+**운영**
+```
+docker compose up -d api                      # 기동(이미지: docker compose build api)
+docker compose ps api                         # (healthy)
+curl --cacert deploy/certs/ca.crt https://localhost:8443/healthz
+docker compose logs --tail 50 api             # 요청 로그: 메서드 경로 상태 ms
+```
+- 바깥 감시(`docker_watch.py`)가 `security-db-api` 도 본다. 인증 기록 정리 잡 `purge_auth_events`(03:20, svc_maintenance).
+- 시험: `tests/test_api.py`(db-test 의 `security_db_pytest_api`), 컨테이너 스모크 `scripts/ci_api_smoke.sh`(db-test 의 일회용 DB,
+  분리된 네트워크 — 운영 db 에 닿지 않음). 운영 DB 에는 시험 계정·세션을 만들지 않는다.
 
 ## 순서·의존성 표
 
@@ -826,9 +915,10 @@ docker compose restart db                       # 시작 명령이 deploy/certs 
 | refresh_risk | 매시 05분 | svc_maintenance | `fn_refresh_risk_score()` — pg_cron 이 없어 그동안 미실행 |
 | archive_audit | 03:00 | svc_maintenance | `fn_archive_audit_log(interval '1 year')` — V014 기본값 |
 | purge_job_runs | 03:10 | svc_maintenance | `fn_purge_job_runs()` — job_runs 90일 보존(V041) |
+| purge_auth_events | 03:20 | svc_maintenance | `fn_purge_auth_events()` — 인증 기록 1년·끝난 세션 30일(V050, 2-2B) |
 | backup | 03:30 | svc_backup | `pg_dump` → 맥 폴더 `db_backups/container/`(1-5, 700·600, 14일). `pg_read_all_data` + BYPASSRLS, 쓰기 없음(V041). pgBackRest 와 별개의 Docker 밖 사본 |
 | auditverify | 04:00 | svc_auditverify | 손상 시 알림은 svc_alertpoll 로 |
-| nvd_sync | 04:30 | svc_nvd | epss 보다 먼저(PENDING 정리 순서) — 지금까지 수동이던 것 |
+| nvd_sync | 04:30 | svc_nvd | epss 보다 먼저(PENDING 정리 순서). NVD 를 기다리는 동안 DB 트랜잭션을 열어 두지 않는다(2-2B — idle_in_transaction 1분에 끊기던 것) |
 | epss | 05:00 | svc_epss | |
 | nvd_watch | 05:15 | svc_nvd | 지금까지 수동이던 것 |
 
@@ -864,7 +954,7 @@ supercronic 은 맥이 잠들거나 꺼져 놓친 시각을 채우지 않는다(
 
 | 컨테이너 | 맡는 잡 (crontab 순서, 단 맨 앞 우선) | 실행 순서 |
 |---|---|---|
-| scheduler (`/app/crontab`) | archive_audit · purge_job_runs · backup · auditverify · nvd_sync · epss · nvd_watch | **backup(pg_dump) 먼저**, 나머지는 crontab 순서 |
+| scheduler (`/app/crontab`) | archive_audit · purge_job_runs · purge_auth_events · backup · auditverify · nvd_sync · epss · nvd_watch | **backup(pg_dump) 먼저**, 나머지는 crontab 순서 |
 | backup (`/deploy/backup/crontab`) | pitr_drill · pgbackrest_full · pgbackrest_diff | **pitr_drill → full → diff**. full 이 밀렸으면 diff 는 안 돌린다(full 이 대신함) |
 
 - **판정**(`scripts/catchup_plan.sql`, `svc_jobmon` 으로 `job_runs` 를 읽기만): crontab 의 가장 최근 예정 시각 이후 **성공 기록이 없으면** 밀린 것.

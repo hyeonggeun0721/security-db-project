@@ -1,0 +1,19 @@
+{% extends "base.html" %}
+{% block title %}2단계 확인 · security_db{% endblock %}
+{% block content %}
+<h1>2단계 확인</h1>
+<form method="post" action="/mfa/verify" class="card" autocomplete="off">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <label>인증 앱의 6자리 코드 <input name="code" inputmode="numeric" pattern="[0-9 ]{6,7}" maxlength="7" required autocomplete="one-time-code" autofocus></label>
+  <button type="submit">확인</button>
+</form>
+<details>
+  <summary>인증 앱을 쓸 수 없을 때(복구 코드)</summary>
+  <form method="post" action="/mfa/recovery" class="card" autocomplete="off">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <label>복구 코드(한 번만 쓸 수 있음) <input name="code" maxlength="20" required spellcheck="false"></label>
+    <button type="submit">복구 코드로 확인</button>
+  </form>
+</details>
+<form method="post" action="/logout" class="inline"><input type="hidden" name="csrf" value="{{ csrf }}"><button type="submit" class="link">로그아웃</button></form>
+{% endblock %}

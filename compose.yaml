@@ -6,6 +6,7 @@
 #      Homebrew DB + launchd 7종은 그대로(실제 전환은 1-5).
 # 1-4: `db` 에 WAL 보관(pgBackRest archive-push), 백업 전용 `backup`(pgBackRest + PITR 드릴, 네트워크 없음).
 # 1-5: SOC 대시보드 `dashboard`(읽기 전용 svc_dashboard, 127.0.0.1 만) + 바깥 감시(launchd dockerwatch, 이 파일 밖).
+# 2-2: API 서버 `api`(https://localhost:8443, svc_api·svc_auth, 로그인·2단계·사용자 관리·조회).
 #
 # 준비:  bash scripts/gen_dev_certs.sh      # deploy/certs/ (개발용 자체 서명, 커밋 금지)
 #        cp .env.example .env 후 POSTGRES_PASSWORD 등 채우기   # .env 커밋 금지
@@ -173,7 +174,7 @@ services:
     build:
       context: .
       dockerfile: deploy/worker/Dockerfile
-    image: security-db/worker:1-6
+    image: security-db/worker:2-2
     container_name: security-db-scheduler
     restart: unless-stopped
     depends_on:
@@ -218,7 +219,7 @@ services:
   # DB 는 읽기 전용 svc_dashboard(V043) 한 줄짜리 pgpass 만 받는다 — 다른 서비스 role 비밀번호·웹훅은 넘기지 않는다.
   # 로그인 해시가 없으면(자리표시 파일) 대시보드는 열리지 않는다(fail-closed). 설정: scripts/set_dashboard_password.py
   dashboard:
-    image: security-db/worker:1-6
+    image: security-db/worker:2-2
     container_name: security-db-dashboard
     restart: unless-stopped
     depends_on:
@@ -273,6 +274,56 @@ services:
         max-size: "10m"
         max-file: "3"
 
+  # API 서버 (2-2B) — FastAPI(서버 렌더링 + JSON). 전용 가벼운 이미지(deploy/api/Dockerfile), 127.0.0.1:8443 HTTPS 에만.
+  # root 단계가 없다: 처음부터 uid 10001, 루트 FS 읽기 전용, 모든 capability 제거, 권한 상승 금지.
+  # DB 는 svc_api(업무 조회, RLS)·svc_auth(로그인 함수) 두 role 만 — 비밀번호는 secrets/pgpass_api 두 줄(다른 서비스 role 없음).
+  # (Docker Desktop 은 바인드한 secret 파일을 접근하는 uid 소유로 보여 600 파일을 읽을 수 있다. 리눅스 호스트로 옮길 때는
+  #  secrets/api_* · pgpass_api · deploy/certs/api.key 의 소유자를 10001 로 맞춘다 — RUN_ORDER.md 「API 서버」)
+  api:
+    build:
+      context: .
+      dockerfile: deploy/api/Dockerfile
+    image: security-db/api:2-2
+    container_name: security-db-api
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    user: "10001:10001"
+    environment:
+      TZ: Asia/Seoul
+      API_DB_HOST: db
+      API_DB_PORT: "5432"
+      API_DB_NAME: security_db
+      API_ALLOWED_HOSTS: localhost:${API_PORT:-8443}
+      API_ORIGIN: https://localhost:${API_PORT:-8443}
+    ports:
+      - "127.0.0.1:${API_PORT:-8443}:8443"
+    secrets:
+      - source: pgpass_api
+        target: pgpass_api
+      - source: db_ca_crt
+        target: db_ca_crt
+      - source: api_mfa_key
+        target: api_mfa_key
+      - source: api_hmac_key
+        target: api_hmac_key
+      - source: api_tls_crt
+        target: api_tls_crt
+      - source: api_tls_key
+        target: api_tls_key
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m,mode=1777
+    security_opt:
+      - no-new-privileges:true
+    cap_drop: [ALL]
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+
 secrets:
   # 서비스 role 비밀번호 — localhost:5434 의 secrets/pgpass 에서 주소만 db:5432 로 파생(값 동일)
   pgpass_container:
@@ -302,6 +353,20 @@ secrets:
   # DASHBOARD_AUTH_HASH_SECRET_FILE=./secrets/dashboard_auth_hash. 없으면 빈 자리표시 파일 → 대시보드가 열리지 않음
   dashboard_auth_hash:
     file: ${DASHBOARD_AUTH_HASH_SECRET_FILE:-./deploy/worker/no_dashboard_auth_hash}
+  # API 서버(2-2B): svc_api·svc_auth 두 줄(db:5432) — bootstrap_role_passwords.py --roles svc_api svc_auth --pgpass-file secrets/pgpass_api
+  pgpass_api:
+    file: ./secrets/pgpass_api
+  # TOTP 비밀키 암호화 키 — 잃으면 2단계 재등록. 비밀번호 관리자에 따로 보관(scripts/gen_api_keys.sh)
+  api_mfa_key:
+    file: ./secrets/api_mfa_key
+  # 없는 아이디 HMAC·CSRF 키(scripts/gen_api_keys.sh)
+  api_hmac_key:
+    file: ./secrets/api_hmac_key
+  # HTTPS 서버 인증서(개발용 CA 로 발급, scripts/gen_api_keys.sh)
+  api_tls_crt:
+    file: ./deploy/certs/api.crt
+  api_tls_key:
+    file: ./deploy/certs/api.key
 
 volumes:
   pgdata:

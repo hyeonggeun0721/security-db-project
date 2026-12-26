@@ -1,0 +1,11 @@
+# API 서버(2-2B) 직접 의존성 — 고정·해시는 api/requirements.lock (uv pip compile --generate-hashes)
+# 워커 이미지의 torch·streamlit 등은 쓰지 않는다. 겹치는 패키지는 requirements.lock 과 같은 버전으로 맞춘다(-c).
+fastapi
+uvicorn
+psycopg[binary]
+psycopg-pool
+argon2-cffi
+cryptography
+jinja2
+python-multipart
+qrcode

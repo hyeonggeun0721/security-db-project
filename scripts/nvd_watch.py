@@ -113,10 +113,12 @@ def main():
     print(f"조회 구간: {start:%Y-%m-%d} ~ {end:%Y-%m-%d} ({args.days}일)")
     print(f"키워드 {len(KEYWORDS)}개: {', '.join(KEYWORDS)}\n")
 
+    # 대상만 읽고 닫는다 — NVD 를 기다리는 동안 트랜잭션을 열어 두면 idle_in_transaction 제한에 끊긴다(nvd_sync 와 같은 이유)
     conn = psycopg2.connect(dbname=DB_NAME, user=DB_USER)
-    cur = conn.cursor()
-    cur.execute("SELECT cve_id FROM vulnerabilities WHERE cve_id IS NOT NULL")
-    known = {row[0] for row in cur.fetchall()}
+    with conn, conn.cursor() as cur:
+        cur.execute("SELECT cve_id FROM vulnerabilities WHERE cve_id IS NOT NULL")
+        known = {row[0] for row in cur.fetchall()}
+    conn.close()
 
     merged = {}   # cve_id -> dict
     for i, kw in enumerate(KEYWORDS, 1):
@@ -147,6 +149,8 @@ def main():
         for cid, d in merged.items()
     ]
 
+    conn = psycopg2.connect(dbname=DB_NAME, user=DB_USER)
+    cur = conn.cursor()
     if rows:
         execute_values(cur, UPSERT_SQL, rows)
     conn.commit()

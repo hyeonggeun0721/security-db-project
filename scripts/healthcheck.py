@@ -82,6 +82,7 @@ JOB_PERIODS = {
     "refresh_risk": dt.timedelta(hours=1),
     "archive_audit": dt.timedelta(days=1),
     "purge_job_runs": dt.timedelta(days=1),
+    "purge_auth_events": dt.timedelta(days=1),   # 2-2B
     "backup": dt.timedelta(days=1),
     "auditverify": dt.timedelta(days=1),
     "nvd_sync": dt.timedelta(days=1),
