@@ -74,7 +74,7 @@ _최종 갱신: 2026-12-26 13:40 KST (2-2B API 서버 반영. 따로 적지 않�
 
 ### 5. 테스트 · CI
 - pytest **472개**(`run_tests.sh`) — 2-1 `tests/test_app_auth.py` 88개, 2-2A `tests/test_auth_db.py` 130개(V052 9개 포함), **2-2B `tests/test_api.py` 39개**(로그인·잠금·만료·세션 고정·2단계 우회·코드 재사용·역할 4종 × API 표·IDOR·IP·CSRF·Host·크기·SQL 주입·오류 내용·동시 요청·pg_stat_activity·첫 관리자 스크립트, API 전용 스크래치 DB `security_db_pytest_api`).
-- CI(`migrate-check.yml`, 매 push): 자체 DB 이미지 빌드 → 워커 이미지 빌드 + 점검(`ci_worker_smoke.sh`) → **API 이미지 빌드** → **pip-audit**(API lock 은 실패 처리, 워커 lock 은 경고) → 빈 DB 에 V001~최신 → `미적용 0 · drift 0` → **API 컨테이너 스모크(`ci_api_smoke.sh`)** → pytest. 최근 결과는 히스토리 맨 위 항목.
+- CI(`migrate-check.yml`, 매 push): 자체 DB 이미지 빌드 → 워커 이미지 빌드 + 점검(`ci_worker_smoke.sh`) → **API 이미지 빌드** → **pip-audit**(API lock 은 실패 처리, 워커 lock 은 경고) → 빈 DB 에 V001~최신 → `미적용 0 · drift 0` → **API 컨테이너 스모크(`ci_api_smoke.sh`)** → pytest. 최근 성공 run 51897042823(`707dc5d`, 2-2B) — 472 passed, 스모크 통과, pip-audit API 0건·워커 1건(pillow, 경고).
 - CI·pytest 가 대신하지 않는 검증: `RUN_ORDER.md` 「CI 에서 빠지는 검증」.
 
 ### 6. 완료된 기능 (누적)
@@ -225,6 +225,14 @@ security add-trusted-cert -r trustRoot -k ~/Library/Keychains/login.keychain-db 
 pbcopy < secrets/api_mfa_key        # 붙여 넣은 뒤 클립보드 비우기: pbcopy < /dev/null
 ```
 - 잠기거나 2단계 기기를 잃으면: `.venv/bin/python scripts/api_admin.py recover --login <아이디> --unlock` / `--reset-mfa` / `--password` (RUN_ORDER 「API 서버」).
+
+#### CI
+- `874928d`(2-2B) run 51896210911 **실패**(6분 46초) — 이미지 3개 빌드·pip-audit·마이그레이션 재현·**API 컨테이너 스모크는 통과**, pytest 471 passed / 1 failed:
+  `test_docker_watch.py::test_containers_all_running_and_healthy`. 감시 목록에 api 를 넣은 뒤 시험 도우미가 컨테이너 4개만 만들었다. docker_watch 변경을
+  api 기동 뒤로 미뤄 다시 붙이면서 그 시험을 로컬에서 다시 돌리지 않은 내 실수 — 운영 감시 코드는 맞았다(13:19 실제 감시 OK).
+- `707dc5d`(시험 도우미에 api 추가) run 51897042823 **성공**(6분 7초) — 적용됨 53 · 미적용 0 · drift 0, API 스모크 통과, pytest **472 passed**,
+  pip-audit: API lock "No known vulnerabilities found", 워커 lock "Found 1 known vulnerability"(pillow, 경고로 통과).
+- V052 커밋 `f75717f` 는 따로 push 하지 않고 이번 push 에 함께 올라가 위 두 run 에 포함됐다.
 
 ### 2026-12-26 KST — 2단계(2-2A 보완): 2단계 코드 무제한 시도 차단 + 잠금 시 기존 세션 유지 (V052)
 
