@@ -74,7 +74,7 @@ _최종 갱신: 2026-12-26 14:00 KST (2-2 수정: 브라우저 폼 403 반영. �
 
 ### 5. 테스트 · CI
 - pytest **474개**(`run_tests.sh`) — **실제 브라우저 `tests/test_api_browser.py` 2개**(Playwright Chromium, 2-2 수정), 2-1 `tests/test_app_auth.py` 88개, 2-2A `tests/test_auth_db.py` 130개(V052 9개 포함), **2-2B `tests/test_api.py` 39개**(로그인·잠금·만료·세션 고정·2단계 우회·코드 재사용·역할 4종 × API 표·IDOR·IP·CSRF·Host·크기·SQL 주입·오류 내용·동시 요청·pg_stat_activity·첫 관리자 스크립트, API 전용 스크래치 DB `security_db_pytest_api`).
-- CI(`migrate-check.yml`, 매 push): 자체 DB 이미지 빌드 → 워커 이미지 빌드 + 점검(`ci_worker_smoke.sh`) → **API 이미지 빌드** → **pip-audit**(API lock 은 실패 처리, 워커 lock 은 경고) → 빈 DB 에 V001~최신 → `미적용 0 · drift 0` → **API 컨테이너 스모크(`ci_api_smoke.sh`)** → pytest. 최근 성공 run 51897042823(`707dc5d`, 2-2B) — 472 passed, 스모크 통과, pip-audit API 0건·워커 1건(pillow, 경고).
+- CI(`migrate-check.yml`, 매 push): 자체 DB 이미지 빌드 → 워커 이미지 빌드 + 점검(`ci_worker_smoke.sh`) → **API 이미지 빌드** → **pip-audit**(API lock 은 실패 처리, 워커 lock 은 경고) → 빈 DB 에 V001~최신 → `미적용 0 · drift 0` → **API 컨테이너 스모크(`ci_api_smoke.sh`)** → pytest(브라우저 시험용 Chromium 설치 포함). 최근 성공 run 51899865035(`4f08a0a`, 2-2 수정) — 474 passed, 스모크 통과, pip-audit API 0건·워커 1건(pillow, 경고).
 - CI·pytest 가 대신하지 않는 검증: `RUN_ORDER.md` 「CI 에서 빠지는 검증」.
 
 ### 6. 완료된 기능 (누적)
@@ -168,6 +168,10 @@ DB 변경 없음. 운영 계정·세션·2단계는 건드리지 않았고, 운�
 #### 운영 적용
 - `docker compose build api` → `docker compose up -d --no-deps api`(13:57:33) → healthy. 다른 컨테이너·DB 그대로.
 - `https://localhost:8443/login` 200, 헤더 `referrer-policy: same-origin`, meta `same-origin` 확인. 운영에서 로그인·계정 조회는 하지 않음.
+
+#### CI
+- `4f08a0a` run 51899865035 **성공**(6분 19초) — 적용됨 53 · 미적용 0 · drift 0, API 컨테이너 스모크 통과(`referrer-policy: same-origin` 포함), pytest **474 passed**(브라우저 시험 2개 PASSED, 건너뜀 0).
+- 늘어난 시간: Chromium 설치 단계 **16초**, pytest 단계 31초 → 35초(+4초). 전체 6분 7초(직전 run 51897042823) → 6분 19초(+12초) — 크게 늘지 않음.
 
 ### 2026-12-26 KST — 2단계(2-2B): API 서버 컨테이너 + 로그인·2단계 인증·사용자 관리 (V053)
 
