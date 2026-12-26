@@ -27,7 +27,8 @@ def _c(name, status="running", health=None, exit_code=0):
 
 
 def _all_ok():
-    return [_c(NAMES[0], health="healthy"), _c(NAMES[1]), _c(NAMES[2]), _c(NAMES[3], health="healthy")]
+    return [_c(NAMES[0], health="healthy"), _c(NAMES[1]), _c(NAMES[2]), _c(NAMES[3], health="healthy"),
+            _c(NAMES[4], health="healthy")]
 
 
 # --- docker ---------------------------------------------------------------------------------
