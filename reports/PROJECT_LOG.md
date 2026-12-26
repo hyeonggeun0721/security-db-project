@@ -9,7 +9,7 @@
 
 ## 현재 상태
 
-_최종 갱신: 2026-12-26 13:40 KST (2-2B API 서버 반영. 따로 적지 않은 값은 2026-12-25 확인)_
+_최종 갱신: 2026-12-26 14:00 KST (2-2 수정: 브라우저 폼 403 반영. 따로 적지 않은 값은 2026-12-25 확인)_
 
 ### 1. 위치 · 환경
 - 경로 **`~/security_db_project/`**. GitHub **공개(PUBLIC)** 저장소 `origin` → `github.com/hyeonggeun0721/security-db-project`. 비밀번호·키·인증서·덤프는 절대 커밋 금지(`.gitignore`: `.env*`, `secrets/`, `deploy/certs/`, `db_backups/`, `logs/`, `*.dump` 등). 매 라운드 commit + push.
@@ -63,7 +63,7 @@ _최종 갱신: 2026-12-26 13:40 KST (2-2B API 서버 반영. 따로 적지 않�
   로그인·관리 기능은 전부 SECURITY DEFINER 함수(svc_auth / svc_api), 관리 함수는 유효한 ADMIN 세션을 DB 가 확인, 마지막 관리자 보호. 부서 DB role 3개는 NOLOGIN, `app.department` 우회 제거.
 - **API 서버(2-2B)**: 토큰은 서버 측 바인드 파라미터(`pg_stat_activity` 에 `$1` 만), 요청 하나 = 트랜잭션 하나, 풀 반납 때 신원 확인·롤백. 비밀번호 argon2id·12자 이상·흔한 것·아이디 포함 거부,
   없는 아이디도 같은 시간·문구. 쿠키 `__Host-sid`(Secure·HttpOnly·SameSite=Strict), 2단계·비밀번호 변경 때 새 토큰, 쓰기 요청 CSRF(HMAC + Origin). 허용 Host 하나, 본문 64 KiB,
-  CSP(JS 없음)·nosniff·frame-ancestors none·no-store, 요청 로그는 경로·상태만. API 문서는 ADMIN 로그인 뒤 자체 표(외부 CDN 없음). 비밀 파일 목록·복구는 `RUN_ORDER.md` 「API 서버」.
+  CSP(JS 없음)·nosniff·frame-ancestors none·no-store·`Referrer-Policy: same-origin`(2-2 수정 — `no-referrer` 는 모든 폼 403), 요청 로그는 경로·상태만, CSRF·Origin 거부는 종류만 기록. API 문서는 ADMIN 로그인 뒤 자체 표(외부 CDN 없음). 비밀 파일 목록·복구는 `RUN_ORDER.md` 「API 서버」.
 - **헬스체크**(container 모드, 30분): backup·jobs(17개 잡)·wal_archive·extension·fresh_sim·fresh_match·fresh_epss·audit_chain — **12-26 13:19 8개 전부 OK**(2-2B 배포 뒤). 알림은 하루 1회 + 복구 1회(`logs/healthcheck_state.json`, `alert_log` HEALTH).
   깨어난 직후 60분은 오래된 항목만 SKIP(재개 시각 = `job_runs` 15분 이상 공백 뒤 첫 실행). 실패·기록 없음은 유예 없이 FAIL.
 - **바깥 감시** dockerwatch(launchd 5분): docker·containers(**api 포함 5개**)·scheduler(alertpoll 10분)·disk — 12-26 13:19 4개 OK.
@@ -73,7 +73,7 @@ _최종 갱신: 2026-12-26 13:40 KST (2-2B API 서버 반영. 따로 적지 않�
 - **테스트 격리**: pytest 는 `scripts/run_tests.sh` → 일회용 `db-test` 에서만(conftest 가 `cluster_name` 확인).
 
 ### 5. 테스트 · CI
-- pytest **472개**(`run_tests.sh`) — 2-1 `tests/test_app_auth.py` 88개, 2-2A `tests/test_auth_db.py` 130개(V052 9개 포함), **2-2B `tests/test_api.py` 39개**(로그인·잠금·만료·세션 고정·2단계 우회·코드 재사용·역할 4종 × API 표·IDOR·IP·CSRF·Host·크기·SQL 주입·오류 내용·동시 요청·pg_stat_activity·첫 관리자 스크립트, API 전용 스크래치 DB `security_db_pytest_api`).
+- pytest **474개**(`run_tests.sh`) — **실제 브라우저 `tests/test_api_browser.py` 2개**(Playwright Chromium, 2-2 수정), 2-1 `tests/test_app_auth.py` 88개, 2-2A `tests/test_auth_db.py` 130개(V052 9개 포함), **2-2B `tests/test_api.py` 39개**(로그인·잠금·만료·세션 고정·2단계 우회·코드 재사용·역할 4종 × API 표·IDOR·IP·CSRF·Host·크기·SQL 주입·오류 내용·동시 요청·pg_stat_activity·첫 관리자 스크립트, API 전용 스크래치 DB `security_db_pytest_api`).
 - CI(`migrate-check.yml`, 매 push): 자체 DB 이미지 빌드 → 워커 이미지 빌드 + 점검(`ci_worker_smoke.sh`) → **API 이미지 빌드** → **pip-audit**(API lock 은 실패 처리, 워커 lock 은 경고) → 빈 DB 에 V001~최신 → `미적용 0 · drift 0` → **API 컨테이너 스모크(`ci_api_smoke.sh`)** → pytest. 최근 성공 run 51897042823(`707dc5d`, 2-2B) — 472 passed, 스모크 통과, pip-audit API 0건·워커 1건(pillow, 경고).
 - CI·pytest 가 대신하지 않는 검증: `RUN_ORDER.md` 「CI 에서 빠지는 검증」.
 
@@ -131,6 +131,43 @@ _최종 갱신: 2026-12-26 13:40 KST (2-2B API 서버 반영. 따로 적지 않�
 ---
 
 ## 히스토리
+
+### 2026-12-26 KST — 2단계(2-2 수정): 브라우저 폼 403(Referrer-Policy) + 실제 브라우저 시험
+
+지시서 `reports/prompts/2-2_수정_로그인403.md`. 사용자가 운영 `https://localhost:8443/login` 에서 맞는 아이디·비밀번호로 로그인했는데 403.
+**결과: Referrer-Policy 를 `same-origin` 으로 고치고, Playwright Chromium 시험 2개를 추가. db-test 에서 474 passed + 컨테이너 스모크 통과 → API 이미지 다시 빌드 → 운영 `api` 만 다시 띄움(13:57, healthy).
+DB 변경 없음. 운영 계정·세션·2단계는 건드리지 않았고, 운영에서 로그인하지 않았다.**
+
+#### 원인
+- 응답 헤더(`api/app/main.py`)와 `base.html` 의 meta 가 `Referrer-Policy: no-referrer`. 이 정책이면 Chromium 은 **같은 사이트 폼 POST 에도 `Origin: null`** 을 보낸다.
+  `deps._check()` 는 Origin 이 있으면 `https://localhost:8443` 과 정확히 같아야 해서 `bad_origin` 403. 로그인·2단계 등록·비밀번호 변경·로그아웃 **모든 HTML 폼**이 해당(JSON API 는 영향 없음).
+- 재현: 새 브라우저 시험을 옛 정책으로 돌림 → `로그인 폼 POST → 403, 브라우저가 보낸 Origin='null'`. 고친 뒤 같은 시험 통과.
+
+#### 놓친 이유
+- 2-2B 시험은 모두 httpx(TestClient)·curl 이었다. 이들은 브라우저가 스스로 붙이는 `Origin`·`Sec-Fetch-*`·`Referer` 를 만들지 않아, 시험에서는 Origin 이 없어 토큰 검사만 거쳤다.
+  화면 시험(`test_html_login_mfa_pages`)도 같은 이유로 통과. 보안 헤더를 고르면서 헤더와 CSRF 검사가 브라우저 안에서 어떻게 만나는지 확인하지 않았다.
+
+#### 수정
+| 무엇 | 내용 |
+|---|---|
+| `api/app/main.py`, `templates/base.html` | `Referrer-Policy` 헤더·meta 를 `same-origin` — 다른 사이트로는 여전히 아무 주소도 보내지 않는다 |
+| `api/app/deps.py` | 검사 강도는 그대로(`Origin: null` 허용하지 않음, `Sec-Fetch-Site: cross-site` 거부, 토큰 필수). 거부할 때 로그에 `거부 bad_origin|csrf 메서드 경로` 만(토큰·Origin 값 없음) |
+| `tests/test_api_browser.py` (새) | 같은 앱을 uvicorn TLS 로 테스트 프로세스 안에 띄우고(127.0.0.1 빈 포트, 일회용 자체 서명 인증서 — Chromium 은 `ignore_https_errors`), db-test 일회용 사용자로 진행. **Chromium 이 없으면 건너뛰지 않고 실패**(끄기 `SKIP_BROWSER_TESTS=1`) |
+| `scripts/ci_api_smoke.sh` | 실제 컨테이너 응답의 `referrer-policy: same-origin` 확인 추가 |
+| CI | `python -m playwright install --with-deps chromium` 단계 추가(시간은 아래 CI) |
+| 로컬 | 맥의 Playwright Chromium 이 lock 의 playwright 1.66.1 과 맞지 않아 시험이 뜨지 못했다 → `python -m playwright install chromium`(headless shell v1260, 103 MiB) |
+
+#### 브라우저 시험 (2개)
+| 시험 | 확인한 것 | 결과 |
+|---|---|---|
+| `test_browser_full_form_flow` | 로그인 → 2단계 등록 시작 → QR(SVG) → 코드 → 복구 코드 10개 → 계속 → 내 정보 → 비밀번호 변경(새 세션 토큰) → 로그아웃(쿠키 삭제) → 새 비밀번호로 로그인 → 2단계 확인 → 내 정보. **폼 POST 7개 모두 Origin = 우리 출처**, 4xx/5xx 0, 콘솔 오류·경고(CSP 위반 포함)·페이지 예외 0, `__Host-sid` Secure·HttpOnly·SameSite=Strict·Path=/·호스트 전용·8시간 이내, 응답 `referrer-policy: same-origin`, 거부 로그 0 | 통과 |
+| `test_browser_null_and_cross_origin_still_403` | 쿠키·CSRF 값은 맞고 `Origin: null` 만 → 403 / `Origin: https://evil.example` → 403 / **다른 사이트 페이지의 실제 폼 제출**(브라우저가 Origin·Sec-Fetch-Site 를 붙임) → 403 / Origin 맞고 토큰 틀림 → 403. 로그 `거부 bad_origin` 3·`거부 csrf` 1, 토큰·비밀번호 값 없음, LOGIN_OK 0 | 통과 |
+- 브라우저 시험에서 다른 문제는 나오지 않았다(우리 서버 응답 4xx/5xx 0, 콘솔·CSP 오류 0, 쿠키 속성 정상).
+- 전체 pytest 474 passed(29.6초, 이전 472 개 28.8~30.4초 — 브라우저 2개가 로컬 약 5초).
+
+#### 운영 적용
+- `docker compose build api` → `docker compose up -d --no-deps api`(13:57:33) → healthy. 다른 컨테이너·DB 그대로.
+- `https://localhost:8443/login` 200, 헤더 `referrer-policy: same-origin`, meta `same-origin` 확인. 운영에서 로그인·계정 조회는 하지 않음.
 
 ### 2026-12-26 KST — 2단계(2-2B): API 서버 컨테이너 + 로그인·2단계 인증·사용자 관리 (V053)
 

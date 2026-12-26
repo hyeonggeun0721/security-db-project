@@ -78,6 +78,11 @@ jobs:
           # API 서버(2-2B) 의존성 — 해시 검증. 워커 lock 과 겹치는 패키지는 같은 버전(api/requirements.lock 머리글)
           pip install --require-hashes -r api/requirements.lock
 
+      # 2-2 수정: 실제 브라우저 시험(tests/test_api_browser.py)용. 버전은 lock 의 playwright 에 맞춰 내려받는다.
+      #   Chromium 이 없으면 시험은 건너뛰지 않고 실패한다.
+      - name: Playwright Chromium 설치 (브라우저 시험용)
+        run: python -m playwright install --with-deps chromium
+
       - name: pip-audit (API lock 은 실패 처리, 워커 lock 은 기록만)
         run: |
           pipx run pip-audit --require-hashes --disable-pip -r api/requirements.lock --progress-spinner off

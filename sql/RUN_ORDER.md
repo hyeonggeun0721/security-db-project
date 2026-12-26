@@ -300,7 +300,7 @@ API 컨테이너에서는 모든 요청이 Docker 게이트웨이 주소 하나�
 - DB 연결: 토큰은 **서버 측 바인드 파라미터**(psycopg 3) — `pg_stat_activity.query` 에는 `$1` 만 보인다. 연결을 풀에 돌려줄 때
   `app.session` 이 비었는지 확인하고 롤백한다(신원이 다음 요청으로 넘어가지 않음). DB 오류 내용은 응답·로그에 넣지 않는다(SQLSTATE 만 로그).
 - 보안 헤더: CSP `default-src 'none'; style-src 'self'; img-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'`(JS 없음),
-  nosniff, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, COOP·CORP, `/static` 외 `Cache-Control: no-store`, `server` 헤더 없음.
+  nosniff, `X-Frame-Options: DENY`, `Referrer-Policy: same-origin`(**`no-referrer` 로 두지 말 것** — 브라우저가 같은 사이트 폼 POST 에도 `Origin: null` 을 보내 CSRF 검사가 모든 폼을 403. 2-2 수정), COOP·CORP, `/static` 외 `Cache-Control: no-store`, `server` 헤더 없음.
   **HSTS 는 보내지 않는다** — localhost 에 HSTS 를 걸면 http 로 여는 대시보드(8501)까지 브라우저가 https 로 바꿔 버린다.
 - 허용 Host 는 `localhost:8443` 하나(정확히 일치, 아니면 400). 요청 본문 64 KiB(넘으면 413), 페이지 크기 ≤100, page ≤10000.
   요청 로그는 메서드·경로·상태·시간만(쿠키·본문·쿼리 문자열·토큰 없음).
@@ -314,7 +314,7 @@ API 컨테이너에서는 모든 요청이 Docker 게이트웨이 주소 하나�
    완료하면 새 토큰(세션 고정 방지).
 4. 임시 비밀번호 계정은 `/password` 에서 바꾸기 전까지 다른 것을 못 한다. 바꾸면 그 사용자의 세션이 모두 끊기고 새 토큰 1개.
 5. 쓰기 요청(POST·PATCH)은 CSRF 필수: 헤더 `X-CSRF-Token` 또는 폼 `csrf` = HMAC(세션 토큰). `Origin` 이 있으면 `https://localhost:8443` 이어야 하고
-   `Sec-Fetch-Site: cross-site` 는 거부.
+   (`null` 도 거부) `Sec-Fetch-Site: cross-site` 는 거부. 거부하면 서버 로그에 종류만 `거부 bad_origin|csrf 메서드 경로`(토큰·Origin 값 없음).
 6. 로그아웃은 DB 에서 즉시 폐기. 내 세션 목록·다른 세션 끊기: `/api/v1/me/sessions`.
 - 비밀번호 정책(`api/app/passwords.py`): 12~128자, argon2id(t=3, m=64 MiB, p=4), 흔한 비밀번호(목록 + 연속 문자 제거 후 6자 미만) 거부,
   아이디·이름이 들어가면 거부, 공백·제어 문자 거부. 해시 계산은 동시에 4개까지(메모리 상한).
@@ -369,7 +369,7 @@ curl --cacert deploy/certs/ca.crt https://localhost:8443/healthz
 docker compose logs --tail 50 api             # 요청 로그: 메서드 경로 상태 ms
 ```
 - 바깥 감시(`docker_watch.py`)가 `security-db-api` 도 본다. 인증 기록 정리 잡 `purge_auth_events`(03:20, svc_maintenance).
-- 시험: `tests/test_api.py`(db-test 의 `security_db_pytest_api`), 컨테이너 스모크 `scripts/ci_api_smoke.sh`(db-test 의 일회용 DB,
+- 시험: `tests/test_api.py`(db-test 의 `security_db_pytest_api`), **실제 브라우저 `tests/test_api_browser.py`**(Playwright Chromium — 폼을 끝까지 눌러 봄, Chromium 없으면 실패: `python -m playwright install chromium`, 끄기 `SKIP_BROWSER_TESTS=1`), 컨테이너 스모크 `scripts/ci_api_smoke.sh`(db-test 의 일회용 DB,
   분리된 네트워크 — 운영 db 에 닿지 않음). 운영 DB 에는 시험 계정·세션을 만들지 않는다.
 
 ## 순서·의존성 표

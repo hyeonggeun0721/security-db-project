@@ -94,6 +94,7 @@ C=(curl -sS --cacert "$CA" --max-time 20)
 H="$("${C[@]}" -D - -o /dev/null "$B/login")"
 grep -qi "^content-security-policy:.*frame-ancestors 'none'" <<<"$H" || fail "CSP"
 grep -qi '^x-content-type-options: nosniff' <<<"$H" || fail "nosniff"
+grep -qi '^referrer-policy: same-origin' <<<"$H" || fail "Referrer-Policy same-origin(no-referrer 면 폼 POST 에 Origin: null)"
 grep -qi '^server:' <<<"$H" && fail "server 헤더"
 [ "$("${C[@]}" -o /dev/null -w '%{http_code}' -H 'Host: evil.example' "$B/healthz")" = 400 ] || fail "Host 거부"
 [ "$("${C[@]}" -o /dev/null -w '%{http_code}' "$B/api/v1/me")" = 401 ] || fail "미로그인 401"

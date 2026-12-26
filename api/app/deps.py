@@ -1,6 +1,8 @@
 """요청 의존성: 세션 확인, 권한 단계, CSRF·Origin 검사."""
 from __future__ import annotations
 
+import logging
+
 from fastapi import Form, Header, HTTPException, Request
 
 from . import security
@@ -31,6 +33,9 @@ def current_session(request: Request) -> Session | None:
     s = load_session(request.app.state.db, request.cookies.get(security.SESSION_COOKIE))
     request.state.session = s
     return s
+
+
+log = logging.getLogger("api")
 
 
 class ApiError(HTTPException):
@@ -76,14 +81,21 @@ def expected_csrf(request: Request) -> str | None:
     return pre if security.valid_token(pre) else None
 
 
+def _reject(request: Request, kind: str, message: str):
+    # 어떤 검사에서 거부했는지 종류만 남긴다(토큰·Origin 값·쿠키는 남기지 않음)
+    log.warning("거부 %s %s %s", kind, request.method, request.url.path[:200])
+    raise ApiError(403, kind, message)
+
+
 def _check(request: Request, supplied: str | None) -> None:
+    # Origin 이 있으면 정확히 같아야 한다("null" 포함 다른 값은 거부). 없으면(옛 브라우저·비브라우저) 토큰만으로 판단.
     origin = request.headers.get("origin")
     if origin is not None and origin != request.app.state.settings.origin:
-        raise ApiError(403, "bad_origin", "요청 출처가 올바르지 않습니다.")
+        _reject(request, "bad_origin", "요청 출처가 올바르지 않습니다.")
     if request.headers.get("sec-fetch-site") == "cross-site":
-        raise ApiError(403, "bad_origin", "요청 출처가 올바르지 않습니다.")
+        _reject(request, "bad_origin", "요청 출처가 올바르지 않습니다.")
     if not security.constant_eq(supplied, expected_csrf(request)):
-        raise ApiError(403, "csrf", "요청을 확인할 수 없습니다. 페이지를 새로 고친 뒤 다시 하세요.")
+        _reject(request, "csrf", "요청을 확인할 수 없습니다. 페이지를 새로 고친 뒤 다시 하세요.")
 
 
 def csrf_header(request: Request, x_csrf_token: str | None = Header(default=None, max_length=128)) -> None:
