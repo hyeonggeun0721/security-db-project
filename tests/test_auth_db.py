@@ -277,7 +277,9 @@ def test_v050_unknown_login_stored_only_as_hmac(su):
     assert cur.fetchone()[0] == 0
 
 
-def test_v050_five_failures_lock_15min_and_revoke_sessions(su):
+def test_v050_five_failures_lock_15min_keeps_authenticated_session(su):
+    # V052 에서 기대값 바뀜: V050 은 "잠기면 기존 세션도 끊김" 이었으나, 아이디만 아는 사람이 5번 틀려 로그인한 사용자를
+    # 쫓아낼 수 있어 사용자 결정(2026-12-26)으로 "새 로그인만 막고 인증을 끝낸 세션은 유지" 로 바꿈.
     cur = su.cursor()
     uid = new_user(cur, "MANAGER")
     live = login(cur, uid)
@@ -286,7 +288,7 @@ def test_v050_five_failures_lock_15min_and_revoke_sessions(su):
     assert locked is not None
     cur.execute("SELECT %s::timestamptz = now() + interval '15 minutes'", (locked,))
     assert cur.fetchone()[0]
-    assert whoami(cur, live) is None, "잠기면 기존 세션도 끊겨야 함"
+    assert whoami(cur, live) == (uid, "MANAGER"), "인증을 끝낸 기존 세션은 유지(V052)"
     with as_role(cur, "svc_auth"):
         cur.execute("SELECT locked_until IS NOT NULL FROM fn_auth_lookup((SELECT login_name FROM app_users WHERE user_id = %s))",
                     (uid,))
@@ -700,3 +702,184 @@ def test_v051_deactivate_reset_password_reset_mfa_unlock(su):
            psycopg2.errors.InsufficientPrivilege)
     assert events(cur, uid, {"UNLOCK", "MFA_RESET", "PASSWORD_RESET", "USER_DEACTIVATE"}) == \
         ["UNLOCK", "MFA_RESET", "PASSWORD_RESET", "USER_DEACTIVATE"]
+
+
+# ---------------------------------------------------------------------------
+# V052 잠금 규칙 보완 (2-2A 보완)
+#   1) 2단계가 필요한 사용자는 2단계까지 끝나야 실패 횟수가 0 — "코드 4번 틀림 → 다시 로그인" 반복으로 잠금을 피하지 못하게
+#   2) 잠기면 새 로그인만 막는다. 인증을 끝낸 기존 세션은 유지, 끝내지 않은 세션(2단계 대기·임시 비밀번호)과
+#      실패가 일어난 세션은 끊는다. 잠긴 동안 2단계 완료·복구 코드·비밀번호 변경 거부.
+# ---------------------------------------------------------------------------
+def mfa_fail(cur, tok, n=1):
+    out = None
+    with as_role(cur, "svc_auth"):
+        for _ in range(n):
+            cur.execute("SELECT fn_auth_mfa_failed(%s, NULL)", (tok,))
+            out = cur.fetchone()[0]
+    return out
+
+
+def locked(cur, uid):
+    cur.execute("SELECT coalesce(locked_until > now(), false) FROM app_users u "
+                "LEFT JOIN app_login_state l USING (user_id) WHERE u.user_id = %s", (uid,))
+    return cur.fetchone()[0]
+
+
+def can_login(cur, uid):
+    """새 로그인이 되는가. 되든 안 되든 세이브포인트로 되돌린다(SET LOCAL ROLE 도 함께 되돌아감)."""
+    cur.execute("SAVEPOINT cl")
+    cur.execute("SET LOCAL ROLE svc_auth")
+    try:
+        cur.execute("SELECT fn_auth_login_succeeded(%s, %s, NULL, 'pytest')", (uid, secrets.token_urlsafe(32)))
+        ok = True
+    except psycopg2.errors.InsufficientPrivilege:
+        ok = False
+    cur.execute("ROLLBACK TO SAVEPOINT cl")
+    return ok
+
+
+@pytest.mark.parametrize("role", ["ADMIN", "ANALYST", "MANAGER_MFA"])
+def test_v052_mfa_guessing_across_relogins_locks(su, role):
+    """재현: 비밀번호를 아는 공격자가 코드 4번 틀림 → 다시 로그인 → 4번 틀림 … (V050 에선 잠기지 않음)"""
+    cur = su.cursor()
+    uid = new_user(cur, "MANAGER" if role == "MANAGER_MFA" else role)
+    enroll_mfa(cur, login(cur, uid))
+    tok = login(cur, uid)
+    assert mfa_fail(cur, tok, 4) is None
+    tok = login(cur, uid)                                    # 비밀번호만 맞힘 — 횟수가 0 이 되면 안 됨
+    assert mfa_fail(cur, tok, 1) is not None, "5번째 코드 실패에서 잠겨야 함"
+    assert locked(cur, uid)
+    assert not can_login(cur, uid)
+    assert events(cur, uid, {"MFA_FAIL", "LOCKED"}) == ["MFA_FAIL"] * 5 + ["LOCKED"]
+
+
+def test_v052_mixed_failures_lock_within_15min(su):
+    """비밀번호·코드·재사용 코드·복구 코드·세션 안 비밀번호 확인 실패를 섞어도 5회면 잠김"""
+    cur = su.cursor()
+    uid = new_user(cur, "ANALYST")
+    full, _ = enroll_mfa(cur, login(cur, uid), step=7000)
+    assert failures(cur, uid, 1) is None                     # 비밀번호
+    tok = login(cur, uid)
+    assert mfa_fail(cur, tok) is None                        # 코드
+    assert mfa_complete(cur, tok, 7000) is None              # 재사용 코드
+    with as_role(cur, "svc_auth"):
+        cur.execute("SELECT fn_auth_recovery_complete(%s, 'wrong-code', %s, NULL)", (tok, secrets.token_urlsafe(32)))
+        assert cur.fetchone()[0] is None                     # 복구 코드
+    cur.execute("SELECT failed_count FROM app_login_state WHERE user_id = %s", (uid,))
+    assert cur.fetchone()[0] == 4
+    with as_role(cur, "svc_auth"):
+        cur.execute("SELECT fn_auth_reauth_failed(%s, NULL)", (full,))   # 세션 안 비밀번호 확인
+        assert cur.fetchone()[0] is not None
+    assert locked(cur, uid)
+    assert events(cur, uid, {"LOGIN_FAIL", "MFA_FAIL", "PASSWORD_CHECK_FAIL", "LOCKED"}) == \
+        ["LOGIN_FAIL", "MFA_FAIL", "MFA_FAIL", "MFA_FAIL", "PASSWORD_CHECK_FAIL", "LOCKED"]
+
+
+def test_v052_count_reset_only_after_full_authentication(su):
+    cur = su.cursor()
+    # 2단계가 필요 없는 사용자: 비밀번호 성공 때 0
+    mgr = new_user(cur, "MANAGER")
+    failures(cur, mgr, 4)
+    login(cur, mgr)
+    cur.execute("SELECT failed_count FROM app_login_state WHERE user_id = %s", (mgr,))
+    assert cur.fetchone()[0] == 0
+    # 2단계가 필요한 사용자: 비밀번호 성공으로는 그대로, 2단계 성공 때 0
+    ana = new_user(cur, "ANALYST")
+    enroll_mfa(cur, login(cur, ana), step=100)
+    failures(cur, ana, 4)
+    tok = login(cur, ana)
+    cur.execute("SELECT failed_count FROM app_login_state WHERE user_id = %s", (ana,))
+    assert cur.fetchone()[0] == 4
+    assert mfa_complete(cur, tok, 101) is not None
+    cur.execute("SELECT failed_count FROM app_login_state WHERE user_id = %s", (ana,))
+    assert cur.fetchone()[0] == 0
+    # 아직 2단계를 등록하지 않은 ADMIN 도 필요한 사용자 — 비밀번호 성공으로는 0 이 아님
+    adm = new_user(cur, "ADMIN")
+    failures(cur, adm, 4)
+    login(cur, adm)
+    cur.execute("SELECT failed_count FROM app_login_state WHERE user_id = %s", (adm,))
+    assert cur.fetchone()[0] == 4
+
+
+def test_v052_lock_keeps_authenticated_sessions_only(su):
+    """아이디만 아는 사람이 5번 틀려도 이미 로그인한 사용자를 쫓아내지 못함. 인증 미완료 세션은 끊김."""
+    cur = su.cursor()
+    mgr = new_user(cur, "MANAGER")
+    mgr_full = login(cur, mgr)
+    ana = new_user(cur, "ANALYST")
+    ana_full, _ = enroll_mfa(cur, login(cur, ana))
+    ana_pending = login(cur, ana)
+    tmp = new_user(cur, "MANAGER", must_change=True)
+    tmp_sess = login(cur, tmp)
+    for u in (mgr, ana, tmp):
+        assert failures(cur, u, 5) is not None
+        assert locked(cur, u) and not can_login(cur, u)
+    assert whoami(cur, mgr_full) == (mgr, "MANAGER")
+    assert whoami(cur, ana_full) == (ana, "ANALYST")
+    with as_role(cur, "svc_auth"):
+        cur.execute("SELECT fn_auth_touch(%s), fn_auth_touch(%s)", (ana_pending, tmp_sess))
+        assert cur.fetchone() == (False, False), "2단계 대기·임시 비밀번호 세션은 끊김"
+
+
+def test_v052_locked_refuses_mfa_and_recovery_completion(su):
+    cur = su.cursor()
+    uid = new_user(cur, "ADMIN")
+    full, codes = enroll_mfa(cur, login(cur, uid), step=300)
+    pending = login(cur, uid)
+    # 잠금과 동시에 막 생긴 대기 세션(경합)을 흉내: 세션을 남긴 채 잠금만 건다
+    cur.execute("INSERT INTO app_login_state (user_id, locked_until) VALUES (%s, now() + interval '15 minutes') "
+                "ON CONFLICT (user_id) DO UPDATE SET locked_until = EXCLUDED.locked_until", (uid,))
+    for tok in (pending, full):
+        assert mfa_complete(cur, tok, 301) is None
+        with as_role(cur, "svc_auth"):
+            cur.execute("SELECT fn_auth_recovery_complete(%s, %s, %s, NULL)", (tok, codes[0], secrets.token_urlsafe(32)))
+            assert cur.fetchone()[0] is None
+    cur.execute("SELECT last_used_step FROM app_user_mfa WHERE user_id = %s", (uid,))
+    assert cur.fetchone()[0] == 300, "잠긴 동안 맞는 코드도 받지 않음"
+    cur.execute("SELECT count(*) FROM app_user_recovery_codes WHERE user_id = %s AND used_at IS NOT NULL", (uid,))
+    assert cur.fetchone()[0] == 0, "잠긴 동안 복구 코드도 쓰이지 않음"
+    assert whoami(cur, pending) is None
+    assert whoami(cur, full) == (uid, "ADMIN"), "기존 인증 세션은 유지"
+    # 잠긴 동안 시도는 기록만(잠금 연장 없음)
+    cur.execute("SELECT count(*) FROM auth_events WHERE user_id = %s AND event_type = 'MFA_FAIL' AND detail->>'locked' = 'true'",
+                (uid,))
+    assert cur.fetchone()[0] == 4
+
+
+def test_v052_reauth_failures_in_session_lock_and_kill_that_session(su):
+    """훔친 세션으로 현재 비밀번호를 맞혀 보는 경우: 5회째 잠금 + 그 세션 폐기. 잠긴 동안 비밀번호 변경 거부."""
+    cur = su.cursor()
+    uid = new_user(cur, "MANAGER")
+    stolen, mine = login(cur, uid), login(cur, uid)
+    with as_role(cur, "svc_auth"):
+        for i in range(4):
+            cur.execute("SELECT fn_auth_reauth_failed(%s, NULL)", (stolen,))
+            assert cur.fetchone()[0] is None
+    assert whoami(cur, stolen) == (uid, "MANAGER")
+    with as_role(cur, "svc_auth"):
+        cur.execute("SELECT fn_auth_reauth_failed(%s, NULL)", (stolen,))
+        assert cur.fetchone()[0] is not None
+    assert locked(cur, uid)
+    assert whoami(cur, stolen) is None, "실패가 일어난 세션은 끊김"
+    assert whoami(cur, mine) == (uid, "MANAGER"), "다른 인증 세션은 유지"
+    raises(cur, "svc_auth", "SELECT fn_auth_change_password(%s, %s, %s, NULL)", (mine, PHC2, secrets.token_urlsafe(32)),
+           psycopg2.errors.InsufficientPrivilege)
+    cur.execute("SELECT password_hash = %s FROM app_users WHERE user_id = %s", (PHC, uid))
+    assert cur.fetchone()[0]
+    # 잠금이 풀리면 비밀번호 변경 가능, 성공하면 횟수 0
+    cur.execute("UPDATE app_login_state SET locked_until = now() - interval '1 second' WHERE user_id = %s", (uid,))
+    with as_role(cur, "svc_auth"):
+        cur.execute("SELECT fn_auth_reauth_failed(%s, NULL)", (mine,))
+        cur.execute("SELECT fn_auth_change_password(%s, %s, %s, NULL)", (mine, PHC2, secrets.token_urlsafe(32)))
+    cur.execute("SELECT failed_count FROM app_login_state WHERE user_id = %s", (uid,))
+    assert cur.fetchone()[0] == 0
+
+
+def test_v052_reauth_failed_needs_live_session_and_only_svc_auth(su):
+    cur = su.cursor()
+    with as_role(cur, "svc_auth"):
+        cur.execute("SELECT fn_auth_reauth_failed(%s, NULL)", ("no-such-session-token-xxxxxxxxxxxxxxxxxxxxxxx",))
+        assert cur.fetchone()[0] is None
+    for role in ("svc_api", "security_admin"):
+        cur.execute("SELECT has_function_privilege(%s, 'fn_auth_reauth_failed(text, inet)', 'EXECUTE')", (role,))
+        assert cur.fetchone()[0] is False

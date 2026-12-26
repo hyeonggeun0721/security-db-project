@@ -225,7 +225,7 @@ awk '/^-- @migrate:verify/{f=1} f' sql/V014__audit_log_hardening.sql | psql -X -
 
 **알려진 문제** — `fn_current_dept()` 의 `app.department` 우회는 **V048 에서 막음**(아래).
 
-### 로그인 DB (2-2A) — V048~V051, 2026-12-26
+### 로그인 DB (2-2A) — V048~V052, 2026-12-26
 
 **부서 DB role (V048)**: `fn_current_dept()`·`p_assets_dept_scope` 는 `rls_role_department` 매핑만 본다(`app.department` 무시).
 `dept_infra`·`dept_dev`·`dept_sales` 는 `NOLOGIN` — role 과 권한은 남아 `SET ROLE` 점검은 된다. 부서 담당자는 API(DEPT_USER)로 들어온다.
@@ -254,12 +254,17 @@ awk '/^-- @migrate:verify/{f=1} f' sql/V014__audit_log_hardening.sql | psql -X -
 - 재사용 차단: API 가 맞춘 시간 단계를 넘기면 `last_used_step` 보다 **클 때만** 받는다 — 같은 코드·이전 코드 거부(실패 1회로 셈).
 - 복구 코드: `sha256` 만(`app_user_recovery_codes`), 한 번 쓰면 `used_at`.
 
-**잠금**: 계정별 15분 안의 실패 5회(비밀번호·2단계·복구 코드 실패 합산) → 15분 잠금 + 그 사용자 세션 전부 폐기. 잠긴 동안의 시도는 기록만(잠금 연장 없음).
-저절로 풀리고 관리자가 `fn_admin_unlock` 으로 먼저 풀 수 있다. **접속 주소별은 기록만**(`fn_auth_addr_failures(주소)`) —
+**잠금 (V052 에서 규칙 보완)**: 계정별 15분 안의 실패 5회 → 15분 잠금. 저절로 풀리고 관리자가 `fn_admin_unlock` 으로 먼저 풀 수 있다.
+- 세는 실패: 비밀번호 틀림·2단계 코드 틀림·재사용 코드·복구 코드 틀림·**세션 안 현재 비밀번호 확인 틀림**(`fn_auth_reauth_failed(토큰, 주소)`, 기록 `PASSWORD_CHECK_FAIL`) 을 한 횟수로 합산.
+- 횟수가 0 이 되는 때: 2단계가 **필요 없는** 사용자는 비밀번호 성공, **필요한** 사용자(ADMIN·ANALYST·켠 사람)는 **2단계 완료(코드·복구 코드)** 때만, 그리고 비밀번호 변경 성공.
+  (V050 은 비밀번호만 맞아도 0 이라 "코드 4번 틀림 → 다시 로그인" 반복으로 코드를 무제한 맞혀 볼 수 있었다 — V052 에서 막음)
+- 잠기면 **새 로그인만** 막는다. 인증을 끝낸 기존 세션은 유지(아이디만 아는 사람이 남을 쫓아내지 못하게, 사용자 결정 2026-12-26).
+  끊는 것: 인증을 끝내지 않은 세션(2단계 대기, 임시 비밀번호 상태)과 **실패가 일어난 그 세션**(훔친 세션으로 현재 비밀번호를 5번 틀린 경우).
+- 잠긴 동안 거부: 새 로그인, 2단계 완료·복구 코드(기록만 하고 NULL — 맞는 코드도 받지 않음), 비밀번호 변경(insufficient_privilege). 잠긴 동안의 시도는 기록만(잠금 연장 없음). **접속 주소별은 기록만**(`fn_auth_addr_failures(주소)`) —
 API 컨테이너에서는 모든 요청이 Docker 게이트웨이 주소 하나로 보여 주소 잠금 = 전원 잠금(사용자 결정 2026-12-26).
 
 **인증 기록 `auth_events`** (추가만 — UPDATE·DELETE·TRUNCATE 는 소유자도 트리거가 거부)
-- 종류: LOGIN_OK·LOGIN_FAIL·LOCKED·LOGOUT·SESSION_REVOKE·MFA_ENROLL_BEGIN·MFA_ENROLL·MFA_OK·MFA_FAIL·RECOVERY_USED·PASSWORD_CHANGE·
+- 종류: LOGIN_OK·LOGIN_FAIL·LOCKED·LOGOUT·SESSION_REVOKE·MFA_ENROLL_BEGIN·MFA_ENROLL·MFA_OK·MFA_FAIL·RECOVERY_USED·PASSWORD_CHANGE·PASSWORD_CHECK_FAIL(V052)·
   USER_CREATE·USER_UPDATE·USER_DEACTIVATE·USER_ACTIVATE·PASSWORD_RESET·MFA_RESET·UNLOCK.
 - **없는 아이디는 원문을 저장하지 않는다** — API 가 `secrets/` 의 키로 만든 HMAC-SHA256(소문자 아이디) 32바이트만 `login_hmac`.
 - 보존 1년: `fn_purge_auth_events()`(svc_maintenance) 가 1년 지난 기록과 만료·폐기 30일 지난 세션을 지운다. **잡 연결은 2-2B**(그 전엔 쌓이기만, 첫 대상 2027-12).

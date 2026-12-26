@@ -28,7 +28,7 @@ _최종 갱신: 2026-12-26 01:10 KST (2-2A 로그인 DB 반영. 따로 적지 �
 - 맥 디스크 여유 97.3 GB(00:00, GB=10^9).
 
 ### 2. 스키마
-- `migrate.py status`(컨테이너 5434) → **적용됨 51 · 미적용 0 · drift 0**. 최신 **`V051__admin_user_management.sql`**(2-1: V045~V047 사용자·세션·RLS·감사 보강 / 2-2A: V048 부서 role 차단, V049 app_users 조회 제한, V050 세션 만료·2단계·잠금·인증 기록, V051 사용자 관리). 새 마이그레이션은 **컨테이너에만** 적용한다. `sql/schema_dump.sql` 은 컨테이너 기준(`pg_dump --schema-only --no-owner`, 12-26 01:00).
+- `migrate.py status`(컨테이너 5434) → **적용됨 52 · 미적용 0 · drift 0**. 최신 **`V052__auth_lockout_rules.sql`**(2-1: V045~V047 사용자·세션·RLS·감사 보강 / 2-2A: V048 부서 role 차단, V049 app_users 조회 제한, V050 세션 만료·2단계·잠금·인증 기록, V051 사용자 관리 / 2-2A 보완: V052 잠금 규칙). 새 마이그레이션은 **컨테이너에만** 적용한다. `sql/schema_dump.sql` 은 컨테이너 기준(`pg_dump --schema-only --no-owner`, 12-26 01:00).
 - **forward-only**: 적용된 `V###` 는 불변(sha256 drift), 변경은 새 `V###` 로만. 새 테이블·시퀀스는 필요한 role 에만 명시적으로 GRANT(V044 이후 자동 권한 없음 — `RUN_ORDER.md` 「마이그레이션 작성 방법」).
 - 구조(1-5B 기준): 테이블 19 · 뷰 8 · 매트뷰 1 · 함수 12 · 트리거 5 · 인덱스 43 · RLS 정책 15(RLS 테이블 3) · FK 17 · CHECK 26 · 시퀀스 11 · HNSW 2(valid).
   2-1 추가: 테이블 `app_users`·`app_sessions`, RLS 테이블 4(asset_vulnerabilities 추가), svc_api 정책 4 · asset_vulnerabilities 기존 role 정책 5, 함수 `fn_app_session_user` 등 9, 감사 체인 잠금·archive 보호 트리거. 구조는 `RUN_ORDER.md` 「사용자·권한 구조」.
@@ -122,6 +122,54 @@ _최종 갱신: 2026-12-26 01:10 KST (2-2A 로그인 DB 반영. 따로 적지 �
 ---
 
 ## 히스토리
+
+### 2026-12-26 KST — 2단계(2-2A 보완): 2단계 코드 무제한 시도 차단 + 잠금 시 기존 세션 유지 (V052)
+
+지시서 `reports/prompts/2-2_API서버_로그인.md` 「A 보완. 잠금 규칙 (V052)」. 운영 앱 사용자 0명이라 피해는 없었다.
+**결과: 재현 시험 → V052 → db-test pytest 433개 통과 + 운영 덤프 복원본 예행연습 → 운영 백업 → 운영(5434) 적용 12:44:54. 적용 52 · 미적용 0 · drift 0.**
+
+#### 재현 (V051 스키마, db-test)
+- 새 시험 9개를 먼저 만들어 V051 스키마에서 돌림 → 9개 모두 실패. 핵심 두 가지:
+  - `test_v052_mfa_guessing_across_relogins_locks`(ADMIN·ANALYST·2단계 켠 MANAGER): 코드 4번 틀림 → 다시 로그인 → 5번째 코드 실패에서 **잠기지 않음**(`fn_auth_login_succeeded` 가 횟수를 0 으로).
+  - `test_v052_locked_refuses_mfa_and_recovery_completion`: 잠긴 상태에서 맞는 코드로 **2단계 완료가 됨**.
+
+#### V052 (V050 은 고치지 않고 함수를 바꿈)
+| 바뀐 것 | 내용 |
+|---|---|
+| `fn_auth_login_succeeded` | 2단계가 필요 없는 사용자만 횟수 0. 필요한 사용자(ADMIN·ANALYST·켠 사람, 아직 등록 안 한 ADMIN 포함)는 2단계 완료 때만 |
+| `fn_auth_register_failure`(내부) | 5회째 잠금 때 폐기 대상: 인증 미완료 세션(2단계 대기·임시 비밀번호) + 실패가 일어난 세션. 인증을 끝낸 세션은 유지. LOCKED 기록에 `revoked_sessions` 수 |
+| `fn_auth_mfa_complete`·`fn_auth_recovery_complete` | 잠겨 있으면 실패 기록만(잠금 연장 없음) 하고 NULL — 맞는 코드·복구 코드도 받지 않음(복구 코드는 소모되지 않음) |
+| `fn_auth_change_password` | 잠겨 있으면 거부(insufficient_privilege). 성공하면 횟수 0 |
+| 새 `fn_auth_reauth_failed(토큰, 주소)` | 세션 안 현재 비밀번호 확인 실패(API 가 argon2 로 확인 후 호출). svc_auth 만. 기록 `PASSWORD_CHECK_FAIL`(CHECK 에 추가), 주소별 실패 수·인덱스에도 포함 |
+| 새 `fn_auth_lock_held`(내부, EXECUTE 없음) | 잠금 행을 `FOR UPDATE` 로 잡고 잠김 여부 — 같은 사용자의 실패·성공을 한 줄로 세움(실패 5회째와 맞는 코드가 동시에 와도 한쪽 결과만) |
+
+#### 시험 (pytest 433 = 424 + 새 9)
+| 시험 | 확인한 것 |
+|---|---|
+| mfa_guessing ×3 | 코드 4회 → 재로그인 → 1회 = 잠김, 새 로그인 거부, 기록 MFA_FAIL×5 + LOCKED |
+| mixed_failures | 비밀번호 1 + 코드 1 + 재사용 1 + 복구 코드 1 + 세션 안 비밀번호 확인 1 = 5 → 잠김 |
+| count_reset | MANAGER 는 비밀번호 성공 때 0 / ANALYST 는 비밀번호 성공 뒤 4 그대로 → 2단계 성공 때 0 / 미등록 ADMIN 도 4 그대로 |
+| lock_keeps_authenticated | 잠겨도 MANAGER·ANALYST 의 인증 세션 유지, 2단계 대기·임시 비밀번호 세션은 끊김 |
+| locked_refuses | 잠긴 동안 대기 세션·인증 세션 모두 코드·복구 코드 거부, last_used_step·복구 코드 그대로, 기록 4건(locked) |
+| reauth_failures | 같은 세션에서 4회까지 유지 → 5회째 잠금 + 그 세션만 끊김, 다른 인증 세션 유지, 잠긴 동안 비밀번호 변경 거부, 풀린 뒤 변경 성공 → 횟수 0 |
+| reauth_failed 권한 | 없는 토큰 NULL, svc_api·security_admin EXECUTE 없음 |
+- **기대값이 바뀐 기존 시험 1개**: `test_v050_five_failures_lock_15min_and_revoke_sessions` → `…_keeps_authenticated_session`. V050 의 기대("잠기면 기존 세션도 끊김")가
+  사용자 결정(아이디만 아는 사람이 5번 틀려 다른 사용자를 쫓아낼 수 있음 → 새 로그인만 막음)으로 반대가 됨. 나머지 V050·V051 시험은 그대로 통과.
+- 시험 도우미 `can_login` 첫 판은 실패한 트랜잭션에서 `RESET ROLE` 을 불러 다른 오류를 냈다 — 세이브포인트 안에서 `SET LOCAL ROLE` 하고 되돌리게 고침(시험 결함).
+
+#### 예행연습 · 운영 적용
+- 적용 전 백업(12:43): pgBackRest diff `20261225-000759F_20261226-124323D` · pg_dump `security_db_20261226_124324.dump`(30,215,370 B), 둘 다 exit 0(`-u postgres backup` / `-u app scheduler`).
+- 예행연습(db-test): 시드 DB 로 role 생성 → 위 덤프 복원 → 51·1·0 → `migrate up` 0.04초, 검증절 기대값 → 52·0·0, 체인 0. db-test 정지·삭제.
+  첫 예행연습에서 검증절의 재현 결과(NOTICE)가 migrate 발췌(stdout 만)에 안 보여 SELECT 로 바꿈 — 운영 적용 전이라 파일을 고침.
+- 운영 `migrate.py up`(5434, postgres) 12:44:54 V052 0.047초. 검증절: reauth EXECUTE svc_auth t / svc_api f / security_admin f, 내부 도우미 EXECUTE 0행,
+  재현 `locked t / full_alive t / pending_revoked t`(ROLLBACK). 운영 사용자·세션·인증 기록·잠금·2단계 행 **0**, 체인 0행. `schema_dump.sql` 재생성.
+- 적용 뒤 auditverify exit 0. healthcheck 12:45 `jobs` FAIL — **V052 와 무관**(아래).
+
+#### 적용 뒤 확인하다 찾은 것 (V052 와 무관, 적용 전부터)
+- 맥이 01:30~07:15, 08:20~12:25 잠듦. 밀린 잡 catchup 의 **`nvd_sync` 가 07:15·12:25 두 번 실패**: `SSL connection has been closed unexpectedly`.
+  DB 로그 12:38:05 `terminating connection due to idle-in-transaction timeout` — `nvd_sync.py` 가 첫 SELECT 로 트랜잭션을 연 채 NVD API 를 기다리다(이번엔 13분, 평소 2분) 끊김.
+  고치는 법: SELECT 직후 커밋하고 HTTP 를 기다림. 스케줄러 이미지를 다시 만드는 2-2B 에서 함께 고친다.
+- `refresh_risk`·`pgbackrest_check` "마지막 성공 11시간 전"은 잠든 동안 못 돈 것 — 다음 정시에 돈다.
 
 ### 2026-12-26 KST — 2단계(2-2A): 로그인·2단계 인증 DB + 부서 role 차단 (V048~V051)
 

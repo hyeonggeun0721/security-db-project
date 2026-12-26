@@ -2,7 +2,7 @@
 -- PostgreSQL database dump
 --
 
-\restrict MArOq8HC62VyB74qdJK3ux0iGcuBOzIEcamMU2b1jrfqWwXPtaEpZvnMIeJ5ihg
+\restrict cmQvn5bmQZEAvJqRoCrcK97znTzpUVcAjyQP1EecMhoCbYyUEYpL6SrOggtMeVr
 
 -- Dumped from database version 15.20 (Debian 15.20-1.pgdg12+1)
 -- Dumped by pg_dump version 15.20 (Homebrew)
@@ -601,7 +601,8 @@ CREATE FUNCTION public.fn_auth_addr_failures(p_addr inet, p_window interval DEFA
     SET search_path TO 'pg_catalog', 'public', 'pg_temp'
     AS $$
     SELECT count(*) FROM auth_events
-    WHERE client_addr = p_addr AND event_type IN ('LOGIN_FAIL', 'MFA_FAIL') AND occurred_at > now() - p_window
+    WHERE client_addr = p_addr AND event_type IN ('LOGIN_FAIL', 'MFA_FAIL', 'PASSWORD_CHECK_FAIL')
+      AND occurred_at > now() - p_window
 $$;
 
 
@@ -621,9 +622,13 @@ BEGIN
     IF s.session_id IS NULL OR (s.mfa_verified_at IS NULL AND fn_auth_mfa_required(s.user_id)) THEN
         RAISE EXCEPTION '세션이 없습니다' USING ERRCODE = 'insufficient_privilege';
     END IF;
+    IF fn_auth_lock_held(s.user_id) THEN
+        RAISE EXCEPTION '잠긴 계정은 비밀번호를 바꿀 수 없습니다' USING ERRCODE = 'insufficient_privilege';
+    END IF;
     UPDATE app_users SET password_hash = p_new_hash, must_change_password = false WHERE user_id = s.user_id;
     UPDATE app_sessions SET revoked_at = now() WHERE user_id = s.user_id AND revoked_at IS NULL;
     v_new := fn_auth_issue_session(s.user_id, p_new_token, s.expires_at, s.mfa_verified_at, p_addr, s.user_agent);
+    UPDATE app_login_state SET failed_count = 0, window_started_at = NULL WHERE user_id = s.user_id;
     PERFORM fn_auth_event('PASSWORD_CHANGE', s.user_id, s.user_id, p_addr, v_new, NULL);
     RETURN v_new;
 END $$;
@@ -734,6 +739,22 @@ $$;
 
 
 --
+-- Name: fn_auth_lock_held(bigint); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.fn_auth_lock_held(p_user_id bigint) RETURNS boolean
+    LANGUAGE plpgsql
+    SET search_path TO 'pg_catalog', 'public', 'pg_temp'
+    AS $$
+DECLARE v timestamptz;
+BEGIN
+    INSERT INTO app_login_state (user_id) VALUES (p_user_id) ON CONFLICT (user_id) DO NOTHING;
+    SELECT locked_until INTO v FROM app_login_state WHERE user_id = p_user_id FOR UPDATE;
+    RETURN v IS NOT NULL AND v > now();
+END $$;
+
+
+--
 -- Name: fn_auth_login_failed(bigint, bytea, inet); Type: FUNCTION; Schema: public; Owner: -
 --
 
@@ -763,10 +784,12 @@ BEGIN
     IF NOT EXISTS (SELECT 1 FROM app_users WHERE user_id = p_user_id AND is_active) THEN
         RAISE EXCEPTION '로그인할 수 없습니다' USING ERRCODE = 'insufficient_privilege';
     END IF;
-    IF EXISTS (SELECT 1 FROM app_login_state WHERE user_id = p_user_id AND locked_until > now()) THEN
+    IF fn_auth_lock_held(p_user_id) THEN
         RAISE EXCEPTION '로그인할 수 없습니다' USING ERRCODE = 'insufficient_privilege';
     END IF;
-    UPDATE app_login_state SET failed_count = 0, window_started_at = NULL, locked_until = NULL WHERE user_id = p_user_id;
+    IF NOT fn_auth_mfa_required(p_user_id) THEN
+        UPDATE app_login_state SET failed_count = 0, window_started_at = NULL, locked_until = NULL WHERE user_id = p_user_id;
+    END IF;
     v_id := fn_auth_issue_session(p_user_id, p_token, now() + interval '8 hours', NULL, p_addr, p_ua);
     PERFORM fn_auth_event('LOGIN_OK', p_user_id, NULL, p_addr, v_id, NULL);
     RETURN v_id;
@@ -850,12 +873,15 @@ BEGIN
     IF s.session_id IS NULL THEN
         RAISE EXCEPTION '세션이 없습니다' USING ERRCODE = 'insufficient_privilege';
     END IF;
+    IF fn_auth_lock_held(s.user_id) THEN
+        PERFORM fn_auth_register_failure(s.user_id, 'MFA_FAIL', p_addr, s.session_id);   -- 잠긴 동안: 기록만
+        RETURN NULL;
+    END IF;
     SELECT * INTO m FROM app_user_mfa WHERE user_id = s.user_id FOR UPDATE;
     IF m.user_id IS NULL THEN
         RAISE EXCEPTION '2단계 인증이 등록되지 않았습니다' USING ERRCODE = 'no_data_found';
     END IF;
     IF p_step IS NULL OR p_step < 0 OR (m.last_used_step IS NOT NULL AND p_step <= m.last_used_step) THEN
-        -- 같은 코드·이전 코드 재사용 → 실패 1회(기록·잠금 판정). 예외 대신 NULL — 기록이 롤백되지 않게
         PERFORM fn_auth_register_failure(s.user_id, 'MFA_FAIL', p_addr, s.session_id);
         RETURN NULL;
     END IF;
@@ -941,6 +967,24 @@ $$;
 
 
 --
+-- Name: fn_auth_reauth_failed(text, inet); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.fn_auth_reauth_failed(p_token text, p_addr inet) RETURNS timestamp with time zone
+    LANGUAGE plpgsql SECURITY DEFINER
+    SET search_path TO 'pg_catalog', 'public', 'pg_temp'
+    AS $$
+DECLARE s app_sessions;
+BEGIN
+    s := fn_auth_live_session(p_token);
+    IF s.session_id IS NULL THEN
+        RETURN NULL;
+    END IF;
+    RETURN fn_auth_register_failure(s.user_id, 'PASSWORD_CHECK_FAIL', p_addr, s.session_id);
+END $$;
+
+
+--
 -- Name: fn_auth_recovery_complete(text, text, text, inet); Type: FUNCTION; Schema: public; Owner: -
 --
 
@@ -956,6 +1000,10 @@ BEGIN
     s := fn_auth_live_session(p_token);
     IF s.session_id IS NULL THEN
         RAISE EXCEPTION '세션이 없습니다' USING ERRCODE = 'insufficient_privilege';
+    END IF;
+    IF fn_auth_lock_held(s.user_id) THEN
+        PERFORM fn_auth_register_failure(s.user_id, 'MFA_FAIL', p_addr, s.session_id);   -- 잠긴 동안: 기록만
+        RETURN NULL;
     END IF;
     UPDATE app_user_recovery_codes SET used_at = now()
     WHERE user_id = s.user_id AND used_at IS NULL AND code_hash = sha256(convert_to(coalesce(p_code, ''), 'UTF8'))
@@ -985,6 +1033,7 @@ CREATE FUNCTION public.fn_auth_register_failure(p_user_id bigint, p_type text, p
     AS $$
 DECLARE
     st app_login_state;
+    n  integer;
 BEGIN
     INSERT INTO app_login_state (user_id) VALUES (p_user_id) ON CONFLICT (user_id) DO NOTHING;
     SELECT * INTO st FROM app_login_state WHERE user_id = p_user_id FOR UPDATE;
@@ -1005,8 +1054,15 @@ BEGIN
     IF st.failed_count >= 5 THEN
         UPDATE app_login_state SET failed_count = 0, window_started_at = NULL, locked_until = now() + interval '15 minutes'
         WHERE user_id = p_user_id;
-        UPDATE app_sessions SET revoked_at = now() WHERE user_id = p_user_id AND revoked_at IS NULL;
-        PERFORM fn_auth_event('LOCKED', p_user_id, NULL, p_addr, p_session, jsonb_build_object('minutes', 15));
+        UPDATE app_sessions s SET revoked_at = now()
+        FROM app_users u
+        WHERE u.user_id = s.user_id AND s.user_id = p_user_id AND s.revoked_at IS NULL
+          AND (s.session_id = p_session                                         -- 실패가 일어난 세션
+               OR u.must_change_password                                        -- 임시 비밀번호 상태
+               OR (s.mfa_verified_at IS NULL AND fn_auth_mfa_required(p_user_id)));   -- 2단계 대기
+        GET DIAGNOSTICS n = ROW_COUNT;
+        PERFORM fn_auth_event('LOCKED', p_user_id, NULL, p_addr, p_session,
+                              jsonb_build_object('minutes', 15, 'revoked_sessions', n));
         RETURN now() + interval '15 minutes';
     END IF;
 
@@ -1715,7 +1771,7 @@ CREATE TABLE public.auth_events (
     detail jsonb,
     CONSTRAINT auth_events_detail_len CHECK (((detail IS NULL) OR (octet_length((detail)::text) <= 2000))),
     CONSTRAINT auth_events_login_hmac_len CHECK (((login_hmac IS NULL) OR (octet_length(login_hmac) = 32))),
-    CONSTRAINT auth_events_type_check CHECK ((event_type = ANY (ARRAY['LOGIN_OK'::text, 'LOGIN_FAIL'::text, 'LOCKED'::text, 'LOGOUT'::text, 'SESSION_REVOKE'::text, 'MFA_ENROLL_BEGIN'::text, 'MFA_ENROLL'::text, 'MFA_OK'::text, 'MFA_FAIL'::text, 'RECOVERY_USED'::text, 'PASSWORD_CHANGE'::text, 'USER_CREATE'::text, 'USER_UPDATE'::text, 'USER_DEACTIVATE'::text, 'USER_ACTIVATE'::text, 'PASSWORD_RESET'::text, 'MFA_RESET'::text, 'UNLOCK'::text])))
+    CONSTRAINT auth_events_type_check CHECK ((event_type = ANY (ARRAY['LOGIN_OK'::text, 'LOGIN_FAIL'::text, 'LOCKED'::text, 'LOGOUT'::text, 'SESSION_REVOKE'::text, 'MFA_ENROLL_BEGIN'::text, 'MFA_ENROLL'::text, 'MFA_OK'::text, 'MFA_FAIL'::text, 'RECOVERY_USED'::text, 'PASSWORD_CHANGE'::text, 'PASSWORD_CHECK_FAIL'::text, 'USER_CREATE'::text, 'USER_UPDATE'::text, 'USER_DEACTIVATE'::text, 'USER_ACTIVATE'::text, 'PASSWORD_RESET'::text, 'MFA_RESET'::text, 'UNLOCK'::text])))
 );
 
 
@@ -2955,7 +3011,7 @@ CREATE INDEX idx_audit_log_table_time ON public.audit_log USING btree (table_nam
 -- Name: idx_auth_events_addr_fail; Type: INDEX; Schema: public; Owner: -
 --
 
-CREATE INDEX idx_auth_events_addr_fail ON public.auth_events USING btree (client_addr, occurred_at) WHERE (event_type = ANY (ARRAY['LOGIN_FAIL'::text, 'MFA_FAIL'::text]));
+CREATE INDEX idx_auth_events_addr_fail ON public.auth_events USING btree (client_addr, occurred_at) WHERE (event_type = ANY (ARRAY['LOGIN_FAIL'::text, 'MFA_FAIL'::text, 'PASSWORD_CHECK_FAIL'::text]));
 
 
 --
@@ -4204,6 +4260,13 @@ REVOKE ALL ON FUNCTION public.fn_auth_live_session(p_token text) FROM PUBLIC;
 
 
 --
+-- Name: FUNCTION fn_auth_lock_held(p_user_id bigint); Type: ACL; Schema: public; Owner: -
+--
+
+REVOKE ALL ON FUNCTION public.fn_auth_lock_held(p_user_id bigint) FROM PUBLIC;
+
+
+--
 -- Name: FUNCTION fn_auth_login_failed(p_user_id bigint, p_login_hmac bytea, p_addr inet); Type: ACL; Schema: public; Owner: -
 --
 
@@ -4280,6 +4343,14 @@ GRANT ALL ON FUNCTION public.fn_auth_mfa_state(p_token text) TO svc_auth;
 
 REVOKE ALL ON FUNCTION public.fn_auth_my_sessions(p_token text) FROM PUBLIC;
 GRANT ALL ON FUNCTION public.fn_auth_my_sessions(p_token text) TO svc_auth;
+
+
+--
+-- Name: FUNCTION fn_auth_reauth_failed(p_token text, p_addr inet); Type: ACL; Schema: public; Owner: -
+--
+
+REVOKE ALL ON FUNCTION public.fn_auth_reauth_failed(p_token text, p_addr inet) FROM PUBLIC;
+GRANT ALL ON FUNCTION public.fn_auth_reauth_failed(p_token text, p_addr inet) TO svc_auth;
 
 
 --
@@ -6245,5 +6316,5 @@ GRANT SELECT ON TABLE public.vw_priority_vulnerabilities TO svc_dashboard;
 -- PostgreSQL database dump complete
 --
 
-\unrestrict MArOq8HC62VyB74qdJK3ux0iGcuBOzIEcamMU2b1jrfqWwXPtaEpZvnMIeJ5ihg
+\unrestrict cmQvn5bmQZEAvJqRoCrcK97znTzpUVcAjyQP1EecMhoCbYyUEYpL6SrOggtMeVr
 
