@@ -9,7 +9,7 @@
 
 ## 현재 상태
 
-_최종 갱신: 2026-12-26 14:00 KST (2-2 수정: 브라우저 폼 403 반영. 따로 적지 않은 값은 2026-12-25 확인)_
+_최종 갱신: 2026-12-27 23:55 KST (2-3: 이벤트 처리 흐름 V054 반영. 따로 적지 않은 값은 2026-12-25 확인)_
 
 ### 1. 위치 · 환경
 - 경로 **`~/security_db_project/`**. GitHub **공개(PUBLIC)** 저장소 `origin` → `github.com/hyeonggeun0721/security-db-project`. 비밀번호·키·인증서·덤프는 절대 커밋 금지(`.gitignore`: `.env*`, `secrets/`, `deploy/certs/`, `db_backups/`, `logs/`, `*.dump` 등). 매 라운드 commit + push.
@@ -20,18 +20,19 @@ _최종 갱신: 2026-12-26 14:00 KST (2-2 수정: 브라우저 폼 403 반영. �
   | `scheduler` | `security-db/worker:2-2` (python 3.11, supercronic) | 잡 13개 + 밀린 잡 확인, 비root(uid 10001) |
   | `backup` | DB 이미지와 같음 | pgBackRest, 네트워크 없음, pgdata 읽기 전용 |
   | `dashboard` | `security-db/worker:2-2` | Streamlit, `127.0.0.1:8501`, 읽기 전용 FS, 로그인 비밀번호 설정됨(12-25 22:48) |
-  | `api` (`security-db-api`) | `security-db/api:2-2` (python 3.11-slim, 64 MB, 해시 검증 lock) | FastAPI — 로그인·2단계·사용자 관리·조회, **`https://localhost:8443`(127.0.0.1 만)**, uid 10001·읽기 전용 FS·cap_drop ALL. 2026-12-26 13:16 기동, **앱 사용자 0명**(첫 관리자는 사용자가 만든다) |
+  | `api` (`security-db-api`) | `security-db/api:2-2` (python 3.11-slim, 64 MB, 해시 검증 lock) | FastAPI — 로그인·2단계·사용자 관리·조회, **`https://localhost:8443`(127.0.0.1 만)**, uid 10001·읽기 전용 FS·cap_drop ALL. 2026-12-26 13:16 기동, 12-27 23:42 2-3 배포로 재시작. **앱 사용자 1명**(사용자가 만든 관리자 — 손대지 않음) |
 - 맥 launchd 에는 **바깥 감시 `com.security-db.dockerwatch` 하나**만(5분, 알림만). 옛 launchd 7종은 `~/Library/LaunchAgents/disabled_security_db/` 로 옮김(지우지 않음).
 - **Homebrew PostgreSQL 15.20(5432)**: 같은 서버에 다른 DB(`secdb_course`·`security_db_fds` 등)가 있어 계속 돈다. 이 프로젝트의 `security_db` 는 **`default_transaction_read_only=on` 으로 잠금**(전환 직전 00:06 상태, 되돌리기용). 스키마 44 · 미적용 0 · drift 0.
 - 포트: 5434 운영 · 8443 API(HTTPS) · 8501 대시보드 · 5432 Homebrew(잠금) · 5435 `db-test`(pytest 전용) · 5433 다른 프로젝트(aegis-postgres, 접속 금지). **설정 없이 스크립트를 돌리면 5432 로 붙는다** — 접속법은 `sql/RUN_ORDER.md` 맨 앞.
 - 호스트 도구: 프로젝트 전용 **`.venv`**(Homebrew `python@3.11`) + `requirements.lock` + `api/requirements.lock`(API·`api_admin.py`·시험용). `brew pin`: `postgresql@15`, `python@3.11`.
 - 임베딩 모델 `jhgan/ko-sroberta-multitask`(768차원) — 컨테이너는 `hfcache` 볼륨, `HF_HUB_OFFLINE=1`.
-- 맥 디스크 여유 82.3 GB(12-26 13:19, docker_watch).
+- 맥 디스크 여유 83.4 GB(12-27 23:43, docker_watch).
 
 ### 2. 스키마
-- `migrate.py status`(컨테이너 5434) → **적용됨 53 · 미적용 0 · drift 0**. 최신 **`V053__api_vulnerability_lookup.sql`**(2-2B, 13:18)(2-1: V045~V047 사용자·세션·RLS·감사 보강 / 2-2A: V048 부서 role 차단, V049 app_users 조회 제한, V050 세션 만료·2단계·잠금·인증 기록, V051 사용자 관리 / 2-2A 보완: V052 잠금 규칙 / 2-2B: V053 API 취약점 조회 함수). 새 마이그레이션은 **컨테이너에만** 적용한다. `sql/schema_dump.sql` 은 컨테이너 기준(`pg_dump --schema-only --no-owner`, 12-26 13:35).
+- `migrate.py status`(컨테이너 5434) → **적용됨 54 · 미적용 0 · drift 0**. 최신 **`V054__event_case_flow.sql`**(2-3, 12-27 23:43)(2-1: V045~V047 사용자·세션·RLS·감사 보강 / 2-2A: V048 부서 role 차단, V049 app_users 조회 제한, V050 세션 만료·2단계·잠금·인증 기록, V051 사용자 관리 / 2-2A 보완: V052 잠금 규칙 / 2-2B: V053 API 취약점 조회 함수 / 2-3: V054 이벤트 처리 흐름). 새 마이그레이션은 **컨테이너에만** 적용한다. `sql/schema_dump.sql` 은 컨테이너 기준(`pg_dump --schema-only --no-owner`, 12-27 23:50).
 - **forward-only**: 적용된 `V###` 는 불변(sha256 drift), 변경은 새 `V###` 로만. 새 테이블·시퀀스는 필요한 role 에만 명시적으로 GRANT(V044 이후 자동 권한 없음 — `RUN_ORDER.md` 「마이그레이션 작성 방법」).
 - 구조(1-5B 기준): 테이블 19 · 뷰 8 · 매트뷰 1 · 함수 12 · 트리거 5 · 인덱스 43 · RLS 정책 15(RLS 테이블 3) · FK 17 · CHECK 26 · 시퀀스 11 · HNSW 2(valid).
+  2-3 추가: 테이블 `event_cases`(이벤트당 1행, 처리 상태)·`event_case_history`(덧붙이기만), `responses.app_user_id`·`client_request_id`(staff_id NULL 허용, 둘 중 하나 필수), 동작 함수 `fn_case_*`(svc_api 만 EXECUTE), 상태 동기화·담당자 자격 트리거. 구조는 `RUN_ORDER.md` 「이벤트 처리 흐름 (2-3)」.
   2-1 추가: 테이블 `app_users`·`app_sessions`, RLS 테이블 4(asset_vulnerabilities 추가), svc_api 정책 4 · asset_vulnerabilities 기존 role 정책 5, 함수 `fn_app_session_user` 등 9, 감사 체인 잠금·archive 보호 트리거. 구조는 `RUN_ORDER.md` 「사용자·권한 구조」.
 - 데이터(전환 직후 = Homebrew 최종 덤프): `security_events` 3,759(`[SIM]` 3,717 / 실제 42) · `responses` 1,137 · `event_threat_matches` PAST_EVENT 11,245 / THREAT_REPORT 98 · `audit_log` 8,768(해시체인 0행) · `vulnerabilities` NVD 12 / SCAN 14 / MANUAL 2 · `job_runs` 1,649행(그림자 운영 기록을 옮김).
 
@@ -64,17 +65,20 @@ _최종 갱신: 2026-12-26 14:00 KST (2-2 수정: 브라우저 폼 403 반영. �
 - **API 서버(2-2B)**: 토큰은 서버 측 바인드 파라미터(`pg_stat_activity` 에 `$1` 만), 요청 하나 = 트랜잭션 하나, 풀 반납 때 신원 확인·롤백. 비밀번호 argon2id·12자 이상·흔한 것·아이디 포함 거부,
   없는 아이디도 같은 시간·문구. 쿠키 `__Host-sid`(Secure·HttpOnly·SameSite=Strict), 2단계·비밀번호 변경 때 새 토큰, 쓰기 요청 CSRF(HMAC + Origin). 허용 Host 하나, 본문 64 KiB,
   CSP(JS 없음)·nosniff·frame-ancestors none·no-store·`Referrer-Policy: same-origin`(2-2 수정 — `no-referrer` 는 모든 폼 403), 요청 로그는 경로·상태만, CSRF·Origin 거부는 종류만 기록. API 문서는 ADMIN 로그인 뒤 자체 표(외부 CDN 없음). 비밀 파일 목록·복구는 `RUN_ORDER.md` 「API 서버」.
-- **헬스체크**(container 모드, 30분): backup·jobs(17개 잡)·wal_archive·extension·fresh_sim·fresh_match·fresh_epss·audit_chain — **12-26 13:19 8개 전부 OK**(2-2B 배포 뒤). 알림은 하루 1회 + 복구 1회(`logs/healthcheck_state.json`, `alert_log` HEALTH).
+- **헬스체크**(container 모드, 30분): backup·jobs(17개 잡)·wal_archive·extension·fresh_sim·fresh_match·fresh_epss·audit_chain — **12-27 23:42 8개 전부 OK**(2-3 배포 뒤).
+  맥에서 접속 설정 없이(또는 잠긴 옛 DB 로) 돌리면 헬스체크·바깥 감시 모두 점검·알림 전에 거부(`db_target_guard.py`, 2-3). 알림은 하루 1회 + 복구 1회(`logs/healthcheck_state.json`, `alert_log` HEALTH).
   깨어난 직후 60분은 오래된 항목만 SKIP(재개 시각 = `job_runs` 15분 이상 공백 뒤 첫 실행). 실패·기록 없음은 유예 없이 FAIL.
-- **바깥 감시** dockerwatch(launchd 5분): docker·containers(**api 포함 5개**)·scheduler(alertpoll 10분)·disk — 12-26 13:19 4개 OK.
+- **바깥 감시** dockerwatch(launchd 5분): docker·containers(**api 포함 5개**)·scheduler(alertpoll 10분)·disk — 12-27 23:43 4개 OK.
 - **백업 2중**: pgBackRest(WAL 연속 보관 + full `20261225-000759F` 전환 직후, aes-256-cbc) / pg_dump 사본 `db_backups/container/`(700·600, 00:10 29,977,729 B). 전환 원본 `db_backups/cutover_20261225/`(덤프 + 지문 + SHA256SUMS, 400) 영구 보관.
-- **PITR 드릴**: 전환 직후 최신 시점 복원으로 새 DB 내용 확인 — RTO 2.0초, RPO≈3초, 해시체인·vector·HNSW·마이그레이션 OK. 주간 정기(일 01:20).
+- **PITR 드릴**: 전환 직후 최신 시점 복원으로 새 DB 내용 확인 — RTO 2.0초, RPO≈3초, 해시체인·vector·HNSW·마이그레이션 OK. 주간 정기(일 01:20). 12-27 23:44(2-3 배포 뒤) OK, RTO 2.0초.
 - **해시체인**: `fn_verify_audit_chain()` 0행 — 매일 auditverify + 30분 헬스체크. 2-1 부터: 보관 테이블까지 하나의 체인, 새 행(v2)에 앱 사용자 포함, 동시 쓰기는 체인 잠금으로 직렬화, 사람용 role 의 `audit_log`·`audit_log_archive` 직접 쓰기 권한 없음, archive 는 보관 함수만 쓸 수 있음.
+- **이벤트 처리(2-3)**: 처리 상태는 DB 함수로만 바뀌고(svc_api 는 표·상태 직접 쓰기 없음) 함수가 세션 사용자·역할·담당 여부·상태·버전을 확인한다. HIGH·CRITICAL 은 조치·제안한 사람이 아닌 다른 ADMIN·ANALYST 가 종료, 위험 수용은 ADMIN 만, 부서 담당자 조치 건은 반드시 확인 절차.
+  `security_events.status` 는 처리 상태와 다르게 바꿀 수 없다(트리거). 이력은 덧붙이기만, 변경은 감사 로그에 실제 사용자로.
 - **테스트 격리**: pytest 는 `scripts/run_tests.sh` → 일회용 `db-test` 에서만(conftest 가 `cluster_name` 확인).
 
 ### 5. 테스트 · CI
-- pytest **474개**(`run_tests.sh`) — **실제 브라우저 `tests/test_api_browser.py` 2개**(Playwright Chromium, 2-2 수정), 2-1 `tests/test_app_auth.py` 88개, 2-2A `tests/test_auth_db.py` 130개(V052 9개 포함), **2-2B `tests/test_api.py` 39개**(로그인·잠금·만료·세션 고정·2단계 우회·코드 재사용·역할 4종 × API 표·IDOR·IP·CSRF·Host·크기·SQL 주입·오류 내용·동시 요청·pg_stat_activity·첫 관리자 스크립트, API 전용 스크래치 DB `security_db_pytest_api`).
-- CI(`migrate-check.yml`, 매 push): 자체 DB 이미지 빌드 → 워커 이미지 빌드 + 점검(`ci_worker_smoke.sh`) → **API 이미지 빌드** → **pip-audit**(API lock 은 실패 처리, 워커 lock 은 경고) → 빈 DB 에 V001~최신 → `미적용 0 · drift 0` → **API 컨테이너 스모크(`ci_api_smoke.sh`)** → pytest(브라우저 시험용 Chromium 설치 포함). 최근 성공 run 51899865035(`4f08a0a`, 2-2 수정) — 474 passed, 스모크 통과, pip-audit API 0건·워커 1건(pillow, 경고).
+- pytest **523개**(`run_tests.sh`) — **2-3 `tests/test_event_cases_db.py` 35개**(4역할 × 10동작 × 5상태 표·HIGH 규칙·재배정 우회·동시·재전송·담당자 변경·중복 순환·상태 동기화·합성 생성 회귀·감사)·**`tests/test_api_cases.py` 9개**·`tests/test_db_target_guard.py` 5개, **실제 브라우저 `tests/test_api_browser.py` 2개**(Playwright Chromium, 2-2 수정), 2-1 `tests/test_app_auth.py` 88개, 2-2A `tests/test_auth_db.py` 130개(V052 9개 포함), **2-2B `tests/test_api.py` 39개**(로그인·잠금·만료·세션 고정·2단계 우회·코드 재사용·역할 4종 × API 표·IDOR·IP·CSRF·Host·크기·SQL 주입·오류 내용·동시 요청·pg_stat_activity·첫 관리자 스크립트, API 전용 스크래치 DB `security_db_pytest_api`).
+- CI(`migrate-check.yml`, 매 push): 자체 DB 이미지 빌드 → 워커 이미지 빌드 + 점검(`ci_worker_smoke.sh`) → **API 이미지 빌드** → **pip-audit**(API lock 은 실패 처리, 워커 lock 은 경고) → 빈 DB 에 V001~최신 → `미적용 0 · drift 0` → **API 컨테이너 스모크(`ci_api_smoke.sh`)** → pytest(브라우저 시험용 Chromium 설치 포함). 최근 성공 run 51899865035(`4f08a0a`, 2-2 수정) — 474 passed, 스모크 통과, pip-audit API 0건·워커 1건(pillow, 경고). 2-3 의 CI 결과는 히스토리 2-3 항목.
 - CI·pytest 가 대신하지 않는 검증: `RUN_ORDER.md` 「CI 에서 빠지는 검증」.
 
 ### 6. 완료된 기능 (누적)
@@ -90,6 +94,7 @@ _최종 갱신: 2026-12-26 14:00 KST (2-2 수정: 브라우저 폼 403 반영. �
 - **2단계 API·사용자(진행 중)**:
   - **2-1 사용자·권한 DB**(2026-12-26): 사용자·세션 테이블, 세션 토큰 → 사용자 → svc_api RLS, asset_vulnerabilities RLS, 감사 로그 앱 사용자·동시성·보관 체인·직접 쓰기 제거.
   - **2-2A 로그인 DB**(2026-12-26): 부서 role 우회 제거·NOLOGIN, app_users 조회 제한, 세션 만료(30분·8시간), 2단계(암호문·재사용 차단·복구 코드 해시), 계정 잠금, 인증 기록, 사용자 관리 함수. 보완 V052: 2단계 코드 무제한 시도 차단, 잠겨도 인증 세션 유지.
+  - **2-3 이벤트 처리**(2026-12-27): 배정·스스로 맡기·조치 시작·조치 등록·완료 요청·종료 제안·종료·바로 종료·돌려보내기·다시 열기(V054 + JSON API), 상세에 처리 상태·이력·지금 할 수 있는 동작, 목록 필터. 헬스체크·바깥 감시 엉뚱한 DB 거부, `api_admin.py` 대소문자 겹침 안내.
   - **2-2B API 서버**(2026-12-26): `api` 컨테이너(로그인·2단계 QR·복구 코드·비밀번호 변경·내 세션·사용자 관리·자산/이벤트/취약점 조회·관리자 전용 문서), 첫 관리자·복구 스크립트 `api_admin.py`, 인증 기록 정리 잡, V053.
 
 ### 7. 알려진 한계
@@ -107,13 +112,13 @@ _최종 갱신: 2026-12-26 14:00 KST (2-2 수정: 브라우저 폼 403 반영. �
   - Docker 로그인 항목: 12-25 23:20 무렵 `osascript` 목록에 Docker 있음(12-25 00:00 에는 없었음). `sfltool` 로 활성 여부는 다시 확인 못 함 — 다음 재시동 뒤 확인.
 - **백업이 같은 맥에 있음** — pgBackRest 저장소·pg_dump 사본·DB 가 같은 디스크. 맥이 고장 나면 함께 잃는다. 암호 키 `secrets/pgbackrest_cipher` 도 같은 맥(비밀번호 관리자 보관 필요). → 원격 저장소(repo2).
 - **실제 데이터 수집 없음** — 실제 이벤트 42건은 마이그레이션으로 넣은 것, 나머지는 합성(`[SIM]` 3,717). KISA 스캐너는 수동. → **3단계**
-- **첫 관리자가 아직 없음** — API 는 떠 있지만 앱 사용자 0명. 사용자가 `scripts/api_admin.py create-admin` 으로 만들고 2단계를 등록해야 쓸 수 있다(히스토리 2-2B 「사용자가 할 일」).
+- **이벤트 처리는 JSON API 만** — 화면은 2-5. 지금은 `/docs` 를 보고 API 로 부른다. 기존 이벤트 1,173건(조치 중 579·종료 594)은 담당자·종료 사유 없이 `legacy` 로 옮겼다(지어내지 않음).
   대시보드는 아직 공유 비밀번호 1개(bcrypt 해시) + `svc_dashboard` 고정 — API 로그인과 연결은 2-3 이후.
 - **API 비밀 파일이 DB 와 같은 맥** — `secrets/api_mfa_key`(TOTP 비밀키 암호화 키)를 잃으면 전원 2단계 재등록, DB 와 키를 함께 잃으면 암호문만 남는다. 사용자가 비밀번호 관리자에 사본을 둬야 한다.
 - **주소별 로그인 제한 없음** — 컨테이너 안에서는 모든 요청이 Docker 게이트웨이 주소로 보여 계정별 잠금만 건다(주소별은 기록만). 127.0.0.1 에만 열려 있어 지금은 맥 안의 프로그램만 시도할 수 있다.
   비밀번호 해시는 동시 4개·연결 64개로 묶었지만 요청을 많이 보내 CPU 를 쓰게 하는 것은 막지 못한다.
 - **개발용 CA 신뢰** — 브라우저 경고를 없애려면 사용자가 `deploy/certs/ca.crt` 를 키체인에 넣어야 한다(자동으로 하지 않음). 그러면 `ca.key` 가 이 맥이 믿는 인증서를 만들 수 있게 된다.
-- **워커 lock 의 알려진 취약점 1개** — pip-audit(12-26): `pillow 13.0.0` GHSA-rr9w-vmjp-9cg9(워커 이미지, API 이미지에는 없음). 고치지 않고 기록만 — 업그레이드는 다음 라운드에서 결정.
+- **워커 lock 의 알려진 취약점 1개** — pip-audit: `pillow 13.0.0` GHSA-rr9w-vmjp-9cg9(워커 이미지, API 이미지에는 없음). **고친 판이 아직 없다**(12-27 PyPI 최신 13.0.0, pip-audit 수정 판 없음) → CI 의 워커 검사는 경고로 둔다. 판이 나오면 올리고 대시보드 9개 화면 확인 뒤 실패 처리로.
 - **감사 v1 해시가 세션 TimeZone 에 의존** — 옛 행(8,791)은 서버 기본 TimeZone(Asia/Seoul) 세션에서만 검증이 맞는다. 새 행(v2)은 무관.
 - **스케줄러 컨테이너 하나가 모든 서비스 role 비밀번호를 가짐** — 잡별로 role 은 나뉘었지만 같은 컨테이너의 `secrets/pgpass_container` 에 함께 있다. 컨테이너가 뚫리면 전부 노출.
 - 개발용 자체 서명 인증서(장비를 옮길 때 정식 CA 로 교체), Homebrew `security_db` 잠금은 세션에서 풀 수 있음(실수 방지용).
@@ -124,13 +129,63 @@ _최종 갱신: 2026-12-26 14:00 KST (2-2 수정: 브라우저 폼 403 반영. �
 | 단계 | 내용 |
 |---|---|
 | 1. 운영 기반 | ✅ 완료(2026-12-25) — 7일 뒤 정리 후보는 `RUN_ORDER.md` 「최종 전환 (1-5B)」 |
-| 2. API·사용자 | 진행 중 — 2-1 사용자·권한 DB ✅ · 2-2A 로그인 DB ✅ · 2-2B API 서버 ✅(2026-12-26). 다음 2-3(지시 대기). 계획 `reports/prompts/2-0_2단계_계획.md`, `2-2_API서버_로그인.md` |
+| 2. API·사용자 | 진행 중 — 2-1 사용자·권한 DB ✅ · 2-2A 로그인 DB ✅ · 2-2B API 서버 ✅(2026-12-26) · 2-3 이벤트 처리 ✅(2026-12-27). 다음 2-4 취약점 처리·기한(지시 대기). 계획 `reports/prompts/2-0_2단계_계획.md`, `2-3_이벤트처리.md` |
 | 3. 실제 데이터 수집 | edr-agent 연동, 스캐너 결과 수집, 표준 스키마 정규화·중복 제거 |
 | 4. 규모·품질 | 대용량 부하 테스트, 파티셔닝 재설계, RLS 성능, 테스트 확대, 의존성 취약점 검사, 위협 모델링 |
 
 ---
 
 ## 히스토리
+
+### 2026-12-27 KST — 2단계(2-3): 이벤트 배정·조치·확인·종료 흐름 (V054)
+지시: `reports/prompts/2-3_이벤트처리.md`(사용자 결정 2026-12-26). 범위는 DB·JSON API 만(화면 2-5, 취약점·기한 2-4).
+중간에 사용량 한도로 한 번 끊겼고, 남아 있던 파일을 그대로 이어서 완성했다(V054 는 그때 운영 미적용이라 고쳐 씀).
+
+#### 만든 것
+- **V054 `event_case_flow`**: `event_cases`(이벤트당 1행: 상태·담당자·확인 종류·제안 사유·종료 사유·중복 원본·버전·legacy) + `event_case_history`(덧붙이기만).
+  - `security_events.status` 3값은 그대로. 신규=OPEN, 배정됨·조치 중·확인 대기=IN_PROGRESS, 종료=RESOLVED 를 트리거가 맞추고, 다르게 바꾸려는 UPDATE 는 거부(같은 값 UPDATE 는 됨 — 기존 시험·잡 영향 없음). 새 이벤트(합성 포함)는 트리거가 처리 건을 만든다.
+  - 동작 10개 = SECURITY DEFINER 함수 `fn_case_assign/claim/start/respond/request_review/propose_close/close/close_now/send_back/reopen`(svc_api 만 EXECUTE). 모두 내부 `fn_case_apply` 한 곳을 지나며 세션 사용자·역할·볼 수 있는지·담당 여부·상태·버전을 확인. 규칙 판단은 `fn_case_rule` 하나 — `fn_case_actions`(지금 할 수 있는 동작)도 같은 함수를 써서 화면과 실제가 어긋나지 않는다.
+  - 오류: 볼 수 없음 P0002 · 권한 42501 · 상태 55000 · 입력 22023 · 충돌 `EV409`(메시지는 코드 문자열, API 가 문구로 바꿈).
+  - `responses`: `app_user_id`·`client_request_id` 추가, `staff_id` NULL 허용 + "둘 중 하나는 있어야" CHECK, 앱 조치 2000자, (이벤트, 요청 번호) 유일. 가짜 직원 행은 만들지 않았다.
+  - 담당자 자격이 사라지면(비활성화·역할·부서 변경, 자산 부서 변경, 이벤트 자산 변경) 배정됨·조치 중 → 신규 + 이력 `AUTO_UNASSIGN`(사유 코드, 행위자 없음).
+  - 감사: `event_cases` UPDATE·DELETE 를 감사 체인에(`fn_audit_row_change` 에 행 번호 한 줄 추가, 나머지 V047 그대로). 상태 동기화로 바뀐 `security_events` 도 같은 실제 사용자로 남는다.
+  - RLS: svc_api 는 볼 수 있는 이벤트의 처리 건·이력만. 이력의 `actor_role` 은 svc_api 에 주지 않음. `fn_case_user_names` 는 DEPT_USER 에게 자기 부서 건에 나오는 사람의 **표시 이름만**.
+- **API** `api/app/routes_cases.py`: `POST /api/v1/events/{id}/{assign,claim,start,responses,request-review,propose-close,close,close-now,send-back,reopen}`, `GET /events/{id}/assignees`. `/events` 에 `case_state`·`assignee=me|none|<id>`·`pending_review` 필터와 처리 상태·담당자, `/events/{id}` 에 `case`·`history`·`responses`(앱 사용자 이름)·`allowed_actions`. 404/403/409 invalid_state/409 version_conflict/400 구분. `/docs` 는 자동 반영.
+- **C**: `scripts/db_target_guard.py` — `healthcheck.py`·`docker_watch.py` 가 PGHOST·PGPORT 둘 다 없거나 붙은 DB 가 `default_transaction_read_only=on` 이면 점검·알림 전에 거부(exit 2). 접속 실패는 거부가 아니라 진짜 장애로 FAIL. `api_admin.py create-admin`: 대소문자만 다른 아이디가 있으면 "대소문자만 다른 'x' 와 겹칩니다" 안내(사이에 생긴 UniqueViolation 도 문구로).
+- 문서: `RUN_ORDER.md` 「이벤트 처리 흐름 (2-3)」(상태 흐름·권한 표·오류·이전 데이터) + 맨 앞 접속 안내에 거부 규칙. `sql/schema_dump.sql` 갱신.
+
+#### 정한 것 · 지시서와 다르게 한 것 · 이유
+- **이전 데이터**: OPEN→신규, IN_PROGRESS→조치 중, RESOLVED→종료로 옮기고 `legacy=true`. 담당자·종료 사유는 비워 둠(지어내지 않음 — CHECK 가 legacy 일 때만 비어 있는 것을 허용). 흐름 동작을 한 번 하면 false. 조치 중 legacy 건은 담당자가 없어 "스스로 맡기"(신규 전용)는 안 되고 배정으로 이어 간다.
+- **HIGH·CRITICAL "조치했거나 제안한 사람"** = 그 건에서 지금까지 조치 등록·완료 요청·종료 제안을 한 적이 있는 사람 전부(이번 회차만이 아님). 재배정·돌려보내기·다시 열기로 기록을 씻어 내는 길을 막기 위해서.
+- **"DEPT_USER 가 조치한 건"** = 조치 등록 당시 역할이 DEPT_USER 인 이력이 한 번이라도 있으면. 이후 분석가가 담당을 가져가도 바로 종료 불가.
+- **완료 요청 조건** "조치 1건 이상" = 이번 조치 시작 뒤 본인이 등록한 조치 1건 이상(돌려받은 뒤 옛 조치로 다시 요청하지 못하게).
+- **확인 대기 중 담당자 자격 상실**: 확인 대기는 그대로 두고(이미 일을 넘긴 상태), 돌려보낼 때 신규로. 지시의 "진행 중 건"을 배정됨·조치 중으로 읽었다.
+- **흐름으로 등록한 조치**는 `responses.status='COMPLETED'`(등록 = 한 일). 재전송은 같은 사용자·같은 요청 번호면 버전 검사 전에 처음 결과를 돌려준다(`replayed: true`). 다른 사람이 같은 번호를 쓰면 400.
+- **DEPT_USER 가 보는 이름**: 담당자만이 아니라 자기 부서 건의 이력·조치에 나오는 사람의 표시 이름까지(이력 화면에 "누가"가 필요). 아이디·역할·부서는 여전히 안 보인다.
+- **중복 순환**: 확정된 종료뿐 아니라 제안 중인 원본까지 따라가 검사, 종료 때 한 번 더 검사.
+- **pillow**: 고친 판이 없다(PyPI 최신 13.0.0, pip-audit fix_versions 없음). 지시대로 기록하고 넘어감 — 워커 pip-audit 은 계속 경고, 올리지 않았으니 대시보드 화면 확인은 하지 않았다.
+
+#### 시험에서 찾아 고친 것
+- **교착(deadlock)**: 처음엔 이벤트 행을 공유 잠금(FOR SHARE)한 뒤 처리 건을 잠갔는데, 상태 동기화가 이벤트 행을 고치면서 동시에 두 요청이 서로 기다렸다(동시 `claim` 3개 → 503 두 개, 40P01). 이벤트 행을 `FOR NO KEY UPDATE` 로 먼저 잡고 처리 건을 잡는 순서로 통일(자격 상실 처리도 같은 순서). 이후 5번 반복해 매번 1개 성공·나머지 409.
+- 시험 쪽 실수 3건(합성 조치 문구의 `[SIM]` 접두어, 페이지 크기 상한 100, 날짜 형식) — 코드 문제 아님.
+
+#### 시험 — db-test 523 passed(기존 474 + 49)
+- `test_event_cases_db.py` 35: 역할 4 × 동작 10 × 상태 5(담당자 본인/남) 허용 표 — 표 밖은 전부 42501/55000, 허용되면 목표 상태·두 상태 값 일치. `fn_case_actions` 가 표와 같음. HIGH·CRITICAL 본인 종료 거부·재배정 우회·다시 열기 뒤에도 기록 유지, 종료 순간 등급, svc_api 직접 쓰기 5종 거부, 위험 수용 ADMIN 만, 부서 담당자 조치 → 확인 절차, 남의 건·다른 부서(404), 옛 버전 충돌, 재전송 1건, 입력 길이·사유, 중복 자기·없음·순환, 자격 상실 5가지, 상태 값을 어떤 순서로 바꿔도 불일치 0·처리 건 누락 0, 합성 생성기 role 로 OPEN·IN_PROGRESS·RESOLVED 넣기, 기존 잡 role, 가짜 직원 없음, 이력 덧붙이기만, 감사 체인 0행·실제 사용자, 표시 이름만.
+- `test_api_cases.py` 9: 전체 흐름(재전송 포함), 오류 종류별 상태 코드·문구, CSRF·로그인, 목록 필터, 배정 후보, **동시 claim 3개 → 200 1개·409 2개·이력 1줄**, 저장된 `<script>`·`onerror` 글자가 원문 그대로 JSON(+nosniff·CSP)으로만 나감(2-5 화면용 이벤트), `/openapi.json`·`/docs` 에 새 경로, `api_admin.py` 대소문자 겹침.
+- `test_db_target_guard.py` 5: 설정 없음 → 두 스크립트 모두 점검·알림·상태 파일 없이 2, 읽기 전용 DB 거부, 접속 실패는 거부 아님, 정상 DB 통과.
+- 기존 시험(브라우저 2개 포함) 전부 통과.
+
+#### 운영 적용 (5434) — 12-27 23:41~23:45
+1. 백업: pgBackRest diff exit 0, pg_dump `security_db_20261227_234150.dump`(30,999,860 B).
+2. 예행연습: 그 덤프를 db-test 에 복원 → V054 0.074초, 불일치 0·누락 0, 분포 신규 2,699 / 조치 중 579(legacy) / 종료 594(legacy), EXECUTE·직접 쓰기 기대값, 해시체인 0, 사용자 1·인증 기록 그대로. db-test 정리.
+3. 운영 `migrate.py up` → 적용 54 · 미적용 0 · drift 0, 검증절 같은 값, 해시체인 0, 사용자 1(관리자 계정·세션·2단계는 건드리지 않음, 로그인하지 않음).
+4. 이미지 다시 빌드(api, worker) → `api`·`scheduler`·`dashboard` 만 재시작, 모두 healthy.
+5. 확인: 헬스체크 8개 OK · 바깥 감시(launchd 와 같은 설정) 4개 OK · 설정 없이 실행 → 거부 exit 2 · 5432(잠긴 옛 DB) → 거부 exit 2 · synth(OPEN 1건 생성 → 처리 건 자동 생성)·threatlink·alertpoll exit 0 · pitr_drill OK(RPO≈193초, RTO 2.0초) · 대시보드 200 · API healthz 200 · 상태 불일치 0 · 처리 건 누락 0 · 처리 이력 0행(운영 이벤트로 시험하지 않음).
+
+#### 남은 것
+- 화면(2-5): `allowed_actions` 로 버튼을 그리고, 조치·사유 글자는 반드시 이스케이프(`test_stored_text_is_not_executed` 의 이벤트로 확인).
+- 등급 변경 기능은 이번에 없음 — 생길 때 "종료 순간 등급" 규칙과 함께 시험해야 한다.
+- pillow 고친 판이 나오면 올리고 워커 pip-audit 을 실패 처리로.
 
 ### 2026-12-26 KST — 2단계(2-2 수정): 브라우저 폼 403(Referrer-Policy) + 실제 브라우저 시험
 

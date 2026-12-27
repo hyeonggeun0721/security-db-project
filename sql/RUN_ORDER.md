@@ -29,6 +29,8 @@ PGHOST=localhost PGPORT=5434 PGSSLMODE=verify-full PGSSLROOTCERT=deploy/certs/ca
 # 잡은 스케줄러 컨테이너 안에서 (결과는 job_runs)
 docker compose exec -u app scheduler /app/scripts/run_job.sh <잡>
 ```
+- `healthcheck.py`·`docker_watch.py` 는 PGHOST·PGPORT 가 둘 다 없거나 붙은 DB 가 `default_transaction_read_only=on`(잠가 둔 옛 DB)이면
+  **점검·알림 없이 거부**(종료코드 2)한다 — `scripts/db_target_guard.py`, 2-3. launchd plist·컨테이너는 늘 설정을 넣으므로 영향 없음.
 - **새 마이그레이션(V045~)은 컨테이너에만 적용한다.** Homebrew `security_db` 에는 적용하지 않는다(잠겨 있고, 되돌리기용 시점 사본이다).
 ```
 PGHOST=localhost PGPORT=5434 PGUSER=postgres PGSSLMODE=verify-full PGSSLROOTCERT=deploy/certs/ca.crt python scripts/migrate.py up
@@ -323,7 +325,7 @@ API 컨테이너에서는 모든 요청이 Docker 게이트웨이 주소 하나�
 | 경로 | 누가 |
 |---|---|
 | `/api/v1/auth/*`, `/api/v1/me`, `/api/v1/me/password`, `/api/v1/me/sessions` | 로그인한 사람 전부 |
-| `/api/v1/departments`, `/assets`, `/assets/{id}`, `/assets/{id}/vulnerabilities`, `/events`, `/events/{id}`, `/vulnerabilities` | 4역할 — 보이는 범위는 DB(RLS)가 정한다. DEPT_USER 는 자기 부서만, IP 는 NULL |
+| `/api/v1/departments`, `/assets`, `/assets/{id}`, `/assets/{id}/vulnerabilities`, `/events`, `/events/{id}`, `/vulnerabilities`, 이벤트 처리 동작(아래 2-3) | 4역할 — 보이는 범위는 DB(RLS)가 정한다. DEPT_USER 는 자기 부서만, IP 는 NULL |
 | `/api/v1/admin/users` (목록·생성·수정·비활성화·활성화·비밀번호 초기화·2단계 초기화·잠금 해제), `/docs`, `/openapi.json` | ADMIN |
 - `vulnerabilities` 는 svc_api 에 테이블 권한이 없다 → **V053 `fn_api_vulnerabilities()`**(SECURITY DEFINER): ADMIN·ANALYST·MANAGER 는 전체,
   DEPT_USER 는 자기 부서 자산에 걸린 취약점(asset_vulnerabilities·이벤트)만, 세션이 없으면 0행.
@@ -371,6 +373,48 @@ docker compose logs --tail 50 api             # 요청 로그: 메서드 경로 
 - 바깥 감시(`docker_watch.py`)가 `security-db-api` 도 본다. 인증 기록 정리 잡 `purge_auth_events`(03:20, svc_maintenance).
 - 시험: `tests/test_api.py`(db-test 의 `security_db_pytest_api`), **실제 브라우저 `tests/test_api_browser.py`**(Playwright Chromium — 폼을 끝까지 눌러 봄, Chromium 없으면 실패: `python -m playwright install chromium`, 끄기 `SKIP_BROWSER_TESTS=1`), 컨테이너 스모크 `scripts/ci_api_smoke.sh`(db-test 의 일회용 DB,
   분리된 네트워크 — 운영 db 에 닿지 않음). 운영 DB 에는 시험 계정·세션을 만들지 않는다.
+
+## 이벤트 처리 흐름 (2-3) — V054, `api/app/routes_cases.py`, 2026-12-27
+
+**상태** (`event_cases.state`, 이벤트당 1행) — `security_events.status` 는 3값 그대로 두고 DB 가 맞춰 둔다
+| 처리 상태 | 뜻 | `security_events.status` |
+|---|---|---|
+| `NEW` 신규 | 담당자 없음 | OPEN |
+| `ASSIGNED` 배정됨 | 담당자 있음, 아직 손대지 않음 | IN_PROGRESS |
+| `IN_PROGRESS` 조치 중 | 담당자가 조치 시작 | IN_PROGRESS |
+| `PENDING_REVIEW` 확인 대기 | 완료 요청(COMPLETION) 또는 종료 제안(CLOSE_PROPOSAL) | IN_PROGRESS |
+| `CLOSED` 종료 | 사유 FIXED·FALSE_POSITIVE·DUPLICATE·RISK_ACCEPTED | RESOLVED |
+
+```
+신규 ─배정/맡기→ 배정됨 ─조치 시작→ 조치 중 ─(조치 등록 ≥1)완료 요청→ 확인 대기 ─종료→ 종료
+  └──────────────┴─────────────┴─종료 제안(오탐·중복·위험 수용)──↗     │돌려보내기→ 조치 중(담당자 없으면 신규)
+  └──────────────┴─────────────┴─바로 종료(LOW·MEDIUM)────────────────────────→ 종료 ─다시 열기→ 신규·배정됨
+```
+
+**누가 무엇을** (DB 함수가 세션 사용자로 판단. 표에 없는 조합은 모두 거부. MANAGER 는 조회만)
+| 동작 · API (`POST /api/v1/events/{id}/…`) | 상태 | 할 수 있는 사람 |
+|---|---|---|
+| 배정·재배정 `assign` | 신규·배정됨·조치 중 → 배정됨 | ADMIN, ANALYST. 대상은 활성 ADMIN·ANALYST 또는 그 자산 부서의 활성 DEPT_USER |
+| 스스로 맡기 `claim` | 신규 → 배정됨 | ADMIN, ANALYST |
+| 조치 시작 `start` | 배정됨 → 조치 중 | 담당자 |
+| 조치 등록 `responses` | 조치 중(유지) | 담당자. `request_id`(uuid) 필수 — 같은 값으로 다시 보내면 한 번만 등록 |
+| 완료 요청 `request-review` | 조치 중 → 확인 대기 | 담당자, 이번 조치 시작 뒤 조치 1건 이상 |
+| 종료 제안 `propose-close` | 신규·배정됨·조치 중 → 확인 대기 | ADMIN, ANALYST. 사유 오탐·중복(원본 번호)·위험 수용 + 설명 |
+| 종료 `close` | 확인 대기 → 종료 | ADMIN, ANALYST. **HIGH·CRITICAL 은 이 건에 조치·완료 요청·종료 제안을 한 적이 있는 사람이 아니어야 함**. 위험 수용은 ADMIN 만 |
+| 바로 종료 `close-now` | 신규·배정됨·조치 중 → 종료 | ADMIN, ANALYST. LOW·MEDIUM 만, DEPT_USER 가 조치한 적 없는 건만. 위험 수용은 ADMIN 만 |
+| 돌려보내기 `send-back` | 확인 대기 → 조치 중(담당자가 더는 맡을 수 없으면 신규) | ADMIN, ANALYST, 사유 필수 |
+| 다시 열기 `reopen` | 종료 → 신규(또는 담당자를 주면 배정됨) | ADMIN, ANALYST, 사유 필수 |
+- 등급은 **종료하는 순간의 값**으로 본다. svc_api 는 등급·상태·처리 건·이력·조치를 직접 쓸 권한이 없다(함수 `fn_case_*` 만).
+- 모든 쓰기는 `version` 을 받는다(상세의 `case.version`). 그새 바뀌었으면 409 `version_conflict`.
+- 응답: 볼 수 없음 404 · 권한 403 `forbidden` · 상태 409 `invalid_state` · 충돌 409 `version_conflict` · 입력 400 `invalid_input`/422. 사유·조치 ≤2000자.
+- 중복: 원본은 있는 이벤트, 자기 자신 아님, 원본을 따라가 이 이벤트로 돌아오면(순환) 거부.
+- 조회: `GET /events?case_state=…&assignee=me|none|<id>&pending_review=true`, `GET /events/{id}` 에 `case`·`history`·`responses`·`allowed_actions`(지금 이 사람이 할 수 있는 동작),
+  `GET /events/{id}/assignees`(ADMIN·ANALYST). DEPT_USER 는 자기 부서 건만, 사람은 **표시 이름만**(아이디·역할·부서 없음).
+- 담당자가 비활성화·역할 변경·부서 이동되거나 자산 부서·이벤트 자산이 바뀌어 더는 맡을 수 없으면 배정됨·조치 중 건은 신규로 돌아가고 이력에 `AUTO_UNASSIGN`(사유 코드)이 남는다. 확인 대기 건은 그대로 두고 돌려보낼 때 신규로.
+- 이력 `event_case_history` 는 덧붙이기만(UPDATE·DELETE·TRUNCATE 거부). 처리 건 변경은 `audit_log` 에도 실제 사용자(`app_user_id`)로.
+- V054 이전 이벤트: OPEN→신규, IN_PROGRESS→조치 중, RESOLVED→종료로 옮기고 `legacy=true`(담당자·종료 사유는 지어내지 않고 비워 둠). 흐름 동작을 한 번 하면 false.
+- `responses.staff_id` 는 이제 NULL 가능 — 직원(`staff_id`) 또는 앱 사용자(`app_user_id`) 중 하나는 있어야 한다. 합성 생성기는 예전처럼 직원으로 넣는다.
+- 시험: `tests/test_event_cases_db.py`(4역할 × 10동작 × 5상태 표 등), `tests/test_api_cases.py`.
 
 ## 순서·의존성 표
 

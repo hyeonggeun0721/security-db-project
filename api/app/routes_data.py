@@ -1,4 +1,4 @@
-"""JSON: 자산·이벤트·취약점 **조회**(쓰기는 2-3·2-4). 어떤 행이 보이는지는 DB 의 RLS(svc_api 정책)가 정한다 —
+"""JSON: 자산·이벤트·취약점 **조회**(이벤트 처리 쓰기는 routes_cases.py, 취약점은 2-4). 어떤 행이 보이는지는 DB 의 RLS(svc_api 정책)가 정한다 —
 여기서는 부서 조건을 붙이지 않는다. 자산 IP 는 fn_api_asset_ip()(부서 담당자에게는 NULL), 취약점 기준 정보는
 fn_api_vulnerabilities()(V053, 부서 담당자에게는 자기 자산과 연결된 것만).
 SQL 문장은 고정 조각만 이어 붙이고 값은 모두 바인드 파라미터로 넘긴다."""
@@ -9,7 +9,7 @@ from typing import Literal
 
 from fastapi import APIRouter, Depends, Query, Request
 
-from . import deps
+from . import deps, routes_cases
 from .deps import ApiError
 from .services import Session
 
@@ -85,8 +85,12 @@ def asset_vulnerabilities(asset_id: int, request: Request, s: Session = Depends(
         return {"items": cur.fetchall()}
 
 
+_EVENT_FROM = ("security_events e JOIN assets a ON a.asset_id = e.asset_id "
+               "LEFT JOIN event_cases c ON c.event_id = e.event_id")
 _EVENT_SELECT = ("SELECT e.event_id, e.asset_id, a.asset_name, a.department, e.vuln_id, e.event_type, e.severity, "
-                 "e.detected_at, e.status, e.description FROM security_events e JOIN assets a ON a.asset_id = e.asset_id")
+                 "e.detected_at, e.status, e.description, c.state AS case_state, c.assignee_user_id, c.version AS case_version "
+                 "FROM " + _EVENT_FROM)
+CaseState = Literal["NEW", "ASSIGNED", "IN_PROGRESS", "PENDING_REVIEW", "CLOSED"]
 
 
 @router.get("/events", summary="이벤트 목록(최신순)")
@@ -97,8 +101,27 @@ def events(request: Request, s: Session = Depends(deps.require_user),
            event_type: str | None = Query(None, max_length=30),
            since: datetime | None = None, until: datetime | None = None,
            sim: Literal["all", "exclude", "only"] = "all",
+           case_state: CaseState | None = None,
+           assignee: str | None = Query(None, pattern=r"^(me|none|[1-9][0-9]{0,17})$",
+                                        description="me(나) · none(담당자 없음) · 사용자 번호"),
+           pending_review: bool = False,
            page: int = Query(1, ge=1, le=10_000), page_size: int = Query(50, ge=1, le=MAX_PAGE_SIZE)):
     where, args = [], []
+    if pending_review:
+        case_state = "PENDING_REVIEW" if case_state in (None, "PENDING_REVIEW") else "__none__"
+    if case_state == "__none__":
+        where.append("false")
+    elif case_state is not None:
+        where.append("c.state = %s")
+        args.append(case_state)
+    if assignee == "me":
+        where.append("c.assignee_user_id = %s")
+        args.append(s.user_id)
+    elif assignee == "none":
+        where.append("c.assignee_user_id IS NULL")
+    elif assignee is not None:
+        where.append("c.assignee_user_id = %s")
+        args.append(int(assignee))
     for col, val in (("e.severity", severity), ("e.status", status), ("e.asset_id", asset_id), ("e.event_type", event_type)):
         if val is not None:
             where.append(f"{col} = %s")
@@ -113,20 +136,25 @@ def events(request: Request, s: Session = Depends(deps.require_user),
         where.append("coalesce(e.description, '') NOT LIKE '[SIM]%%'")
     elif sim == "only":
         where.append("e.description LIKE '[SIM]%%'")
-    return _list(request, s, _EVENT_SELECT, "security_events e JOIN assets a ON a.asset_id = e.asset_id",
-                 where, args, "e.detected_at DESC, e.event_id DESC", page, page_size)
+    out = _list(request, s, _EVENT_SELECT, _EVENT_FROM, where, args, "e.detected_at DESC, e.event_id DESC", page, page_size)
+    if out["items"]:
+        with request.app.state.db.api_tx(s.token) as cur:
+            n = routes_cases.names(cur, [i["assignee_user_id"] for i in out["items"]])
+        for i in out["items"]:
+            i["assignee"] = routes_cases.person(n, i.pop("assignee_user_id"))
+    return out
 
 
-@router.get("/events/{event_id}", summary="이벤트 하나 + 조치 기록")
+@router.get("/events/{event_id}", summary="이벤트 하나 + 처리 상태·담당자·조치·이력·지금 할 수 있는 동작")
 def event(event_id: int, request: Request, s: Session = Depends(deps.require_user)):
     with request.app.state.db.api_tx(s.token) as cur:
         cur.execute(_EVENT_SELECT + " WHERE e.event_id = %s", (event_id,))
         row = cur.fetchone()
         if row is None:
             raise ApiError(404, "not_found", "이벤트가 없습니다.")
-        cur.execute("SELECT response_id, staff_id, action_taken, action_date, status FROM responses "
-                    "WHERE event_id = %s ORDER BY action_date, response_id", (event_id,))
-        row["responses"] = cur.fetchall()
+        for k in ("case_state", "assignee_user_id", "case_version"):
+            row.pop(k)
+        row.update(routes_cases.case_detail(cur, event_id))
     return row
 
 

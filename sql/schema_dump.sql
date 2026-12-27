@@ -2,7 +2,7 @@
 -- PostgreSQL database dump
 --
 
-\restrict dfgTFecaRwJGREJec8hJVyEsRWHKaEoDtkL4SAOff7MdeV94mA1dbnqTVrbdZ5V
+\restrict 7w0PdnH1Uzak0TNZqroGnRknQHetZmimldcG2FIt7snpgrGkxWDQoTwODsdRqAq
 
 -- Dumped from database version 15.20 (Debian 15.20-1.pgdg12+1)
 -- Dumped by pg_dump version 15.20 (Homebrew)
@@ -586,6 +586,7 @@ BEGIN
         WHEN 'security_events' THEN COALESCE(v_new ->> 'event_id',    v_old ->> 'event_id')
         WHEN 'responses'       THEN COALESCE(v_new ->> 'response_id', v_old ->> 'response_id')
         WHEN 'app_users'       THEN COALESCE(v_new ->> 'user_id',     v_old ->> 'user_id')
+        WHEN 'event_cases'     THEN COALESCE(v_new ->> 'event_id',    v_old ->> 'event_id')     -- V054
         ELSE NULL
     END;
 
@@ -1175,6 +1176,721 @@ BEGIN
     END IF;
     RETURN true;
 END $$;
+
+
+--
+-- Name: fn_case_actions(integer); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.fn_case_actions(p_event integer) RETURNS text[]
+    LANGUAGE plpgsql STABLE SECURITY DEFINER
+    SET search_path TO 'pg_catalog', 'public', 'pg_temp'
+    AS $$
+DECLARE u record; c event_cases; v_sev text; a text; out text[] := '{}';
+BEGIN
+    SELECT s.user_id, s.role INTO u FROM fn_app_session_user() s;
+    IF u.user_id IS NULL THEN RETURN out; END IF;
+    SELECT e.severity INTO v_sev FROM security_events e
+    WHERE e.event_id = p_event AND e.asset_id IN (SELECT fn_app_visible_asset_ids());
+    IF v_sev IS NULL THEN RETURN out; END IF;
+    SELECT * INTO c FROM event_cases WHERE event_id = p_event;
+    FOREACH a IN ARRAY ARRAY['ASSIGN', 'CLAIM', 'START', 'RESPOND', 'REQUEST_REVIEW', 'PROPOSE_CLOSE', 'CLOSE',
+                             'CLOSE_NOW', 'SEND_BACK', 'REOPEN'] LOOP
+        IF fn_case_rule(a, c, v_sev, u.user_id, u.role) IS NULL THEN out := out || a; END IF;
+    END LOOP;
+    RETURN out;
+END $$;
+
+
+--
+-- Name: fn_case_apply(text, integer, integer, bigint, text, text, integer, text, uuid); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.fn_case_apply(p_action text, p_event integer, p_version integer, p_assignee bigint DEFAULT NULL::bigint, p_reason text DEFAULT NULL::text, p_note text DEFAULT NULL::text, p_duplicate_of integer DEFAULT NULL::integer, p_text text DEFAULT NULL::text, p_request_id uuid DEFAULT NULL::uuid) RETURNS jsonb
+    LANGUAGE plpgsql SECURITY DEFINER
+    SET search_path TO 'pg_catalog', 'public', 'pg_temp'
+    AS $$
+DECLARE
+    u        record;
+    c        event_cases;
+    n        event_cases;
+    v_sev    text;
+    v_rule   text;
+    v_note   text;
+    v_resp   integer;
+    v_dup    text;
+    v_reason text;
+    v_ext    jsonb := '{}';
+BEGIN
+    SELECT s.user_id, s.role, s.department INTO u FROM fn_app_session_user() s;
+    IF u.user_id IS NULL THEN
+        RAISE EXCEPTION USING ERRCODE = 'no_data_found', MESSAGE = 'not_found';
+    END IF;
+    -- 볼 수 없는 이벤트는 없는 것과 같다
+    SELECT e.severity INTO v_sev FROM security_events e
+    WHERE e.event_id = p_event AND e.asset_id IN (SELECT fn_app_visible_asset_ids())
+    FOR NO KEY UPDATE OF e;            -- 이벤트 → 처리 건 순서로 잠근다(상태 동기화가 이벤트 행을 고치므로 공유 잠금이면 교착)
+    IF v_sev IS NULL THEN
+        RAISE EXCEPTION USING ERRCODE = 'no_data_found', MESSAGE = 'not_found';
+    END IF;
+    SELECT * INTO c FROM event_cases WHERE event_id = p_event FOR UPDATE;
+
+    -- 재전송: 같은 요청 번호의 조치가 이미 있으면 그대로 돌려준다(버전 검사 전)
+    IF p_action = 'RESPOND' AND p_request_id IS NOT NULL THEN
+        SELECT r.response_id INTO v_resp FROM responses r
+        WHERE r.event_id = p_event AND r.client_request_id = p_request_id;
+        IF v_resp IS NOT NULL THEN
+            IF NOT EXISTS (SELECT 1 FROM responses r WHERE r.response_id = v_resp AND r.app_user_id = u.user_id) THEN
+                PERFORM fn_case_bad_input('request_id_reused');
+            END IF;
+            RETURN jsonb_build_object('version', c.version, 'state', c.state, 'response_id', v_resp, 'replayed', true);
+        END IF;
+    END IF;
+
+    v_rule := fn_case_rule(p_action, c, v_sev, u.user_id, u.role);
+    IF v_rule IS NOT NULL THEN PERFORM fn_case_raise(v_rule); END IF;
+    IF p_version IS NULL OR p_version <> c.version THEN
+        RAISE EXCEPTION USING ERRCODE = 'EV409', MESSAGE = 'version_conflict';
+    END IF;
+
+    n := c;
+    n.version := c.version + 1;
+    n.updated_at := now();
+    n.legacy := false;
+
+    CASE p_action
+    WHEN 'ASSIGN' THEN
+        IF p_assignee IS NULL OR NOT fn_case_eligible(p_assignee, p_event) THEN PERFORM fn_case_bad_input('assignee_ineligible'); END IF;
+        IF p_assignee = c.assignee_user_id AND c.state = 'ASSIGNED' THEN PERFORM fn_case_bad_input('already_assigned'); END IF;
+        v_note := fn_case_note(p_note, false);
+        n.state := 'ASSIGNED'; n.assignee_user_id := p_assignee; n.work_started_at := NULL;
+    WHEN 'CLAIM' THEN
+        n.state := 'ASSIGNED'; n.assignee_user_id := u.user_id; n.work_started_at := NULL;
+    WHEN 'START' THEN
+        n.state := 'IN_PROGRESS'; n.work_started_at := now();
+    WHEN 'RESPOND' THEN
+        IF p_request_id IS NULL THEN PERFORM fn_case_bad_input('request_id_required'); END IF;
+        IF nullif(btrim(coalesce(p_text, '')), '') IS NULL THEN PERFORM fn_case_bad_input('action_required'); END IF;
+        IF char_length(btrim(p_text)) > 2000 THEN PERFORM fn_case_bad_input('action_too_long'); END IF;
+        INSERT INTO responses (event_id, staff_id, app_user_id, action_taken, action_date, status, client_request_id)
+        VALUES (p_event, NULL, u.user_id, btrim(p_text), now(), 'COMPLETED', p_request_id)
+        RETURNING response_id INTO v_resp;
+        v_ext := jsonb_build_object('response_id', v_resp);
+    WHEN 'REQUEST_REVIEW' THEN
+        v_note := fn_case_note(p_note, false);
+        n.state := 'PENDING_REVIEW'; n.review_kind := 'COMPLETION';
+    WHEN 'PROPOSE_CLOSE', 'CLOSE_NOW' THEN
+        IF p_action = 'PROPOSE_CLOSE' AND p_reason NOT IN ('FALSE_POSITIVE', 'DUPLICATE', 'RISK_ACCEPTED') OR p_reason IS NULL THEN
+            PERFORM fn_case_bad_input('reason_invalid');
+        END IF;
+        IF p_reason NOT IN ('FIXED', 'FALSE_POSITIVE', 'DUPLICATE', 'RISK_ACCEPTED') THEN PERFORM fn_case_bad_input('reason_invalid'); END IF;
+        IF p_action = 'CLOSE_NOW' AND p_reason = 'RISK_ACCEPTED' AND u.role <> 'ADMIN' THEN
+            PERFORM fn_case_raise('F:risk_accept_admin_only');
+        END IF;
+        IF p_reason = 'DUPLICATE' THEN
+            v_dup := fn_case_duplicate_ok(p_event, p_duplicate_of);
+            IF v_dup IS NOT NULL THEN PERFORM fn_case_bad_input(v_dup); END IF;
+        ELSIF p_duplicate_of IS NOT NULL THEN
+            PERFORM fn_case_bad_input('duplicate_of_unexpected');
+        END IF;
+        v_note := fn_case_note(p_note, true);
+        n.duplicate_of := CASE WHEN p_reason = 'DUPLICATE' THEN p_duplicate_of END;
+        IF p_action = 'PROPOSE_CLOSE' THEN
+            n.state := 'PENDING_REVIEW'; n.review_kind := 'CLOSE_PROPOSAL'; n.proposed_reason := p_reason; n.proposed_by := u.user_id;
+        ELSE
+            n.state := 'CLOSED'; n.close_reason := p_reason; n.closed_by := u.user_id; n.closed_at := now();
+        END IF;
+        v_reason := p_reason;
+    WHEN 'CLOSE' THEN
+        v_reason := CASE c.review_kind WHEN 'COMPLETION' THEN 'FIXED' ELSE c.proposed_reason END;
+        IF v_reason = 'DUPLICATE' THEN                      -- 제안 뒤 원본 쪽이 바뀌었을 수 있다
+            v_dup := fn_case_duplicate_ok(p_event, c.duplicate_of);
+            IF v_dup IS NOT NULL THEN PERFORM fn_case_bad_input(v_dup); END IF;
+        END IF;
+        v_note := fn_case_note(p_note, false);
+        n.state := 'CLOSED'; n.close_reason := v_reason; n.closed_by := u.user_id; n.closed_at := now();
+        n.review_kind := NULL; n.proposed_reason := NULL; n.proposed_by := NULL;
+    WHEN 'SEND_BACK' THEN
+        v_note := fn_case_note(p_note, true);
+        n.review_kind := NULL; n.proposed_reason := NULL; n.proposed_by := NULL; n.duplicate_of := NULL;
+        IF c.assignee_user_id IS NOT NULL AND fn_case_eligible(c.assignee_user_id, p_event) THEN
+            n.state := 'IN_PROGRESS'; n.work_started_at := now();
+        ELSE
+            n.state := 'NEW'; n.assignee_user_id := NULL; n.work_started_at := NULL;
+        END IF;
+    WHEN 'REOPEN' THEN
+        v_note := fn_case_note(p_note, true);
+        IF p_assignee IS NOT NULL AND NOT fn_case_eligible(p_assignee, p_event) THEN PERFORM fn_case_bad_input('assignee_ineligible'); END IF;
+        n.close_reason := NULL; n.closed_by := NULL; n.closed_at := NULL; n.duplicate_of := NULL; n.work_started_at := NULL;
+        n.assignee_user_id := p_assignee;
+        n.state := CASE WHEN p_assignee IS NULL THEN 'NEW' ELSE 'ASSIGNED' END;
+    END CASE;
+
+    UPDATE event_cases SET state = n.state, assignee_user_id = n.assignee_user_id, review_kind = n.review_kind,
+           proposed_reason = n.proposed_reason, proposed_by = n.proposed_by, close_reason = n.close_reason,
+           duplicate_of = n.duplicate_of, closed_by = n.closed_by, closed_at = n.closed_at,
+           work_started_at = n.work_started_at, legacy = n.legacy, version = n.version, updated_at = n.updated_at
+    WHERE event_id = p_event;
+
+    INSERT INTO event_case_history (event_id, actor_user_id, actor_role, action, from_state, to_state,
+                                    from_assignee, to_assignee, reason_code, note, duplicate_of, response_id, severity)
+    VALUES (p_event, u.user_id, u.role, p_action, c.state, n.state, c.assignee_user_id, n.assignee_user_id,
+            v_reason, v_note, CASE WHEN v_reason = 'DUPLICATE' THEN n.duplicate_of END, v_resp, v_sev);
+
+    RETURN jsonb_build_object('version', n.version, 'state', n.state) || v_ext;
+END $$;
+
+
+--
+-- Name: fn_case_assign(integer, bigint, integer, text); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.fn_case_assign(p_event integer, p_assignee bigint, p_version integer, p_note text DEFAULT NULL::text) RETURNS jsonb
+    LANGUAGE sql SECURITY DEFINER
+    SET search_path TO 'pg_catalog', 'public', 'pg_temp'
+    AS $$ SELECT fn_case_apply('ASSIGN', p_event, p_version, p_assignee => p_assignee, p_note => p_note) $$;
+
+
+--
+-- Name: fn_case_assignable_users(integer); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.fn_case_assignable_users(p_event integer) RETURNS TABLE(user_id bigint, display_name text, role text)
+    LANGUAGE plpgsql STABLE SECURITY DEFINER
+    SET search_path TO 'pg_catalog', 'public', 'pg_temp'
+    AS $$
+DECLARE v_role text := fn_app_role();
+BEGIN
+    IF v_role IS NULL OR NOT EXISTS (SELECT 1 FROM security_events e WHERE e.event_id = p_event
+                                     AND e.asset_id IN (SELECT fn_app_visible_asset_ids())) THEN
+        RAISE EXCEPTION USING ERRCODE = 'no_data_found', MESSAGE = 'not_found';
+    END IF;
+    IF v_role NOT IN ('ADMIN', 'ANALYST') THEN
+        RAISE EXCEPTION USING ERRCODE = 'insufficient_privilege', MESSAGE = 'reviewer_only';
+    END IF;
+    RETURN QUERY
+    SELECT u.user_id, u.display_name, u.role FROM app_users u
+    WHERE fn_case_eligible(u.user_id, p_event) ORDER BY u.role, u.display_name, u.user_id;
+END $$;
+
+
+--
+-- Name: fn_case_bad_input(text); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.fn_case_bad_input(p_code text) RETURNS void
+    LANGUAGE plpgsql
+    SET search_path TO 'pg_catalog', 'public', 'pg_temp'
+    AS $$ BEGIN RAISE EXCEPTION USING ERRCODE = 'invalid_parameter_value', MESSAGE = p_code; END $$;
+
+
+--
+-- Name: fn_case_block_delete(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.fn_case_block_delete() RETURNS trigger
+    LANGUAGE plpgsql
+    SET search_path TO 'pg_catalog', 'public', 'pg_temp'
+    AS $$
+BEGIN
+    IF EXISTS (SELECT 1 FROM security_events WHERE event_id = OLD.event_id) THEN
+        RAISE EXCEPTION 'event_cases 는 이벤트가 있는 동안 지울 수 없습니다' USING ERRCODE = 'insufficient_privilege';
+    END IF;
+    RETURN OLD;
+END $$;
+
+
+--
+-- Name: fn_case_claim(integer, integer); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.fn_case_claim(p_event integer, p_version integer) RETURNS jsonb
+    LANGUAGE sql SECURITY DEFINER
+    SET search_path TO 'pg_catalog', 'public', 'pg_temp'
+    AS $$ SELECT fn_case_apply('CLAIM', p_event, p_version) $$;
+
+
+--
+-- Name: fn_case_close(integer, integer, text); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.fn_case_close(p_event integer, p_version integer, p_note text DEFAULT NULL::text) RETURNS jsonb
+    LANGUAGE sql SECURITY DEFINER
+    SET search_path TO 'pg_catalog', 'public', 'pg_temp'
+    AS $$ SELECT fn_case_apply('CLOSE', p_event, p_version, p_note => p_note) $$;
+
+
+--
+-- Name: fn_case_close_now(integer, text, text, integer, integer); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.fn_case_close_now(p_event integer, p_reason text, p_note text, p_duplicate_of integer, p_version integer) RETURNS jsonb
+    LANGUAGE sql SECURITY DEFINER
+    SET search_path TO 'pg_catalog', 'public', 'pg_temp'
+    AS $$ SELECT fn_case_apply('CLOSE_NOW', p_event, p_version, p_reason => p_reason, p_note => p_note,
+                           p_duplicate_of => p_duplicate_of) $$;
+
+
+--
+-- Name: fn_case_dept_responded(integer); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.fn_case_dept_responded(p_event integer) RETURNS boolean
+    LANGUAGE sql STABLE
+    SET search_path TO 'pg_catalog', 'public', 'pg_temp'
+    AS $$
+    SELECT EXISTS (SELECT 1 FROM event_case_history h
+                   WHERE h.event_id = p_event AND h.action = 'RESPOND' AND h.actor_role = 'DEPT_USER')
+$$;
+
+
+--
+-- Name: fn_case_duplicate_ok(integer, integer); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.fn_case_duplicate_ok(p_event integer, p_original integer) RETURNS text
+    LANGUAGE plpgsql STABLE
+    SET search_path TO 'pg_catalog', 'public', 'pg_temp'
+    AS $$
+DECLARE v_cur integer := p_original; v_n integer := 0;
+BEGIN
+    IF p_original IS NULL THEN RETURN 'duplicate_of_required'; END IF;
+    IF p_original = p_event THEN RETURN 'duplicate_self'; END IF;
+    IF NOT EXISTS (SELECT 1 FROM security_events WHERE event_id = p_original) THEN RETURN 'duplicate_not_found'; END IF;
+    LOOP
+        SELECT duplicate_of INTO v_cur FROM event_cases WHERE event_id = v_cur;
+        EXIT WHEN v_cur IS NULL;
+        IF v_cur = p_event THEN RETURN 'duplicate_cycle'; END IF;
+        v_n := v_n + 1;
+        IF v_n > 1000 THEN RETURN 'duplicate_cycle'; END IF;
+    END LOOP;
+    RETURN NULL;
+END $$;
+
+
+--
+-- Name: fn_case_eligible(bigint, integer); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.fn_case_eligible(p_user bigint, p_event integer) RETURNS boolean
+    LANGUAGE sql STABLE
+    SET search_path TO 'pg_catalog', 'public', 'pg_temp'
+    AS $$
+    SELECT EXISTS (
+        SELECT 1 FROM app_users u, security_events e JOIN assets a ON a.asset_id = e.asset_id
+        WHERE u.user_id = p_user AND e.event_id = p_event AND u.is_active
+          AND (u.role IN ('ADMIN', 'ANALYST') OR (u.role = 'DEPT_USER' AND u.department = a.department::text)))
+$$;
+
+
+--
+-- Name: fn_case_event_status(text); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.fn_case_event_status(p_state text) RETURNS text
+    LANGUAGE sql IMMUTABLE
+    SET search_path TO 'pg_catalog'
+    AS $$ SELECT CASE p_state WHEN 'NEW' THEN 'OPEN' WHEN 'CLOSED' THEN 'RESOLVED' ELSE 'IN_PROGRESS' END $$;
+
+
+--
+-- Name: fn_case_guard_event_status(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.fn_case_guard_event_status() RETURNS trigger
+    LANGUAGE plpgsql SECURITY DEFINER
+    SET search_path TO 'pg_catalog', 'public', 'pg_temp'
+    AS $$
+DECLARE v_state text;
+BEGIN
+    IF NEW.status IS NOT DISTINCT FROM OLD.status THEN
+        RETURN NEW;
+    END IF;
+    SELECT state INTO v_state FROM event_cases WHERE event_id = NEW.event_id;
+    IF v_state IS NULL OR fn_case_event_status(v_state) <> NEW.status THEN
+        RAISE EXCEPTION 'security_events.status 는 처리 상태(event_cases.state=%)를 따릅니다 — 상태는 fn_case_* 로 바꾸세요', v_state
+            USING ERRCODE = 'object_not_in_prerequisite_state';
+    END IF;
+    RETURN NEW;
+END $$;
+
+
+--
+-- Name: fn_case_history_block_mutation(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.fn_case_history_block_mutation() RETURNS trigger
+    LANGUAGE plpgsql
+    SET search_path TO 'pg_catalog', 'public', 'pg_temp'
+    AS $$
+BEGIN
+    RAISE EXCEPTION 'event_case_history 는 추가만 가능합니다: % 불가', TG_OP USING ERRCODE = 'insufficient_privilege';
+END $$;
+
+
+--
+-- Name: fn_case_is_actor(bigint, integer); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.fn_case_is_actor(p_user bigint, p_event integer) RETURNS boolean
+    LANGUAGE sql STABLE
+    SET search_path TO 'pg_catalog', 'public', 'pg_temp'
+    AS $$
+    SELECT EXISTS (SELECT 1 FROM event_case_history h
+                   WHERE h.event_id = p_event AND h.actor_user_id = p_user
+                     AND h.action IN ('RESPOND', 'REQUEST_REVIEW', 'PROPOSE_CLOSE'))
+        OR EXISTS (SELECT 1 FROM responses r WHERE r.event_id = p_event AND r.app_user_id = p_user)
+$$;
+
+
+--
+-- Name: fn_case_note(text, boolean); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.fn_case_note(p_note text, p_required boolean) RETURNS text
+    LANGUAGE plpgsql
+    SET search_path TO 'pg_catalog', 'public', 'pg_temp'
+    AS $$
+DECLARE v text := nullif(btrim(coalesce(p_note, '')), '');
+BEGIN
+    IF v IS NULL AND p_required THEN PERFORM fn_case_bad_input('note_required'); END IF;
+    IF v IS NOT NULL AND char_length(v) > 2000 THEN PERFORM fn_case_bad_input('note_too_long'); END IF;
+    RETURN v;
+END $$;
+
+
+--
+-- Name: fn_case_on_asset_change(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.fn_case_on_asset_change() RETURNS trigger
+    LANGUAGE plpgsql SECURITY DEFINER
+    SET search_path TO 'pg_catalog', 'public', 'pg_temp'
+    AS $$
+BEGIN
+    IF NEW.department IS DISTINCT FROM OLD.department THEN
+        PERFORM fn_case_release_ineligible(
+            ARRAY(SELECT c.event_id FROM event_cases c JOIN security_events e USING (event_id)
+                  WHERE e.asset_id = NEW.asset_id AND c.assignee_user_id IS NOT NULL),
+            'asset_department_changed');
+    END IF;
+    RETURN NULL;
+END $$;
+
+
+--
+-- Name: fn_case_on_event_asset_change(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.fn_case_on_event_asset_change() RETURNS trigger
+    LANGUAGE plpgsql SECURITY DEFINER
+    SET search_path TO 'pg_catalog', 'public', 'pg_temp'
+    AS $$
+BEGIN
+    IF NEW.asset_id IS DISTINCT FROM OLD.asset_id THEN
+        PERFORM fn_case_release_ineligible(ARRAY[NEW.event_id], 'event_asset_changed');
+    END IF;
+    RETURN NULL;
+END $$;
+
+
+--
+-- Name: fn_case_on_event_insert(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.fn_case_on_event_insert() RETURNS trigger
+    LANGUAGE plpgsql SECURITY DEFINER
+    SET search_path TO 'pg_catalog', 'public', 'pg_temp'
+    AS $$
+BEGIN
+    INSERT INTO event_cases (event_id, state, legacy)
+    VALUES (NEW.event_id,
+            CASE NEW.status WHEN 'OPEN' THEN 'NEW' WHEN 'IN_PROGRESS' THEN 'IN_PROGRESS' ELSE 'CLOSED' END,
+            NEW.status <> 'OPEN');
+    RETURN NULL;
+END $$;
+
+
+--
+-- Name: fn_case_on_user_change(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.fn_case_on_user_change() RETURNS trigger
+    LANGUAGE plpgsql SECURITY DEFINER
+    SET search_path TO 'pg_catalog', 'public', 'pg_temp'
+    AS $$
+BEGIN
+    IF NEW.is_active IS DISTINCT FROM OLD.is_active OR NEW.role IS DISTINCT FROM OLD.role
+       OR NEW.department IS DISTINCT FROM OLD.department THEN
+        PERFORM fn_case_release_ineligible(
+            ARRAY(SELECT event_id FROM event_cases WHERE assignee_user_id = NEW.user_id),
+            CASE WHEN NOT NEW.is_active THEN 'assignee_deactivated'
+                 WHEN NEW.role IS DISTINCT FROM OLD.role THEN 'assignee_role_changed'
+                 ELSE 'assignee_department_changed' END);
+    END IF;
+    RETURN NULL;
+END $$;
+
+
+--
+-- Name: fn_case_propose_close(integer, text, text, integer, integer); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.fn_case_propose_close(p_event integer, p_reason text, p_note text, p_duplicate_of integer, p_version integer) RETURNS jsonb
+    LANGUAGE sql SECURITY DEFINER
+    SET search_path TO 'pg_catalog', 'public', 'pg_temp'
+    AS $$ SELECT fn_case_apply('PROPOSE_CLOSE', p_event, p_version, p_reason => p_reason, p_note => p_note,
+                           p_duplicate_of => p_duplicate_of) $$;
+
+
+--
+-- Name: fn_case_raise(text); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.fn_case_raise(p_rule text) RETURNS void
+    LANGUAGE plpgsql
+    SET search_path TO 'pg_catalog', 'public', 'pg_temp'
+    AS $$
+BEGIN
+    IF p_rule LIKE 'F:%' THEN
+        RAISE EXCEPTION USING ERRCODE = 'insufficient_privilege', MESSAGE = substr(p_rule, 3);
+    END IF;
+    RAISE EXCEPTION USING ERRCODE = 'object_not_in_prerequisite_state', MESSAGE = substr(p_rule, 3);
+END $$;
+
+
+--
+-- Name: fn_case_release_ineligible(integer[], text); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.fn_case_release_ineligible(p_events integer[], p_reason text) RETURNS integer
+    LANGUAGE plpgsql SECURITY DEFINER
+    SET search_path TO 'pg_catalog', 'public', 'pg_temp'
+    AS $$
+DECLARE r record; n integer := 0;
+BEGIN
+    -- fn_case_apply 와 같은 순서(이벤트 → 처리 건)로 잠근다
+    PERFORM 1 FROM security_events WHERE event_id = ANY (p_events) ORDER BY event_id FOR NO KEY UPDATE;
+    PERFORM 1 FROM event_cases WHERE event_id = ANY (p_events) ORDER BY event_id FOR UPDATE;
+    FOR r IN SELECT c.event_id, c.state, c.assignee_user_id, e.severity
+             FROM event_cases c JOIN security_events e USING (event_id)
+             WHERE c.event_id = ANY (p_events) AND c.state IN ('ASSIGNED', 'IN_PROGRESS')
+               AND c.assignee_user_id IS NOT NULL AND NOT fn_case_eligible(c.assignee_user_id, c.event_id)
+             ORDER BY c.event_id
+             FOR UPDATE OF c
+    LOOP
+        UPDATE event_cases SET state = 'NEW', assignee_user_id = NULL, work_started_at = NULL,
+               version = version + 1, updated_at = now()
+        WHERE event_id = r.event_id;
+        INSERT INTO event_case_history (event_id, actor_user_id, actor_role, action, from_state, to_state,
+                                        from_assignee, to_assignee, reason_code, severity)
+        VALUES (r.event_id, NULL, NULL, 'AUTO_UNASSIGN', r.state, 'NEW', r.assignee_user_id, NULL, p_reason, r.severity);
+        n := n + 1;
+    END LOOP;
+    RETURN n;
+END $$;
+
+
+--
+-- Name: fn_case_reopen(integer, text, bigint, integer); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.fn_case_reopen(p_event integer, p_note text, p_assignee bigint, p_version integer) RETURNS jsonb
+    LANGUAGE sql SECURITY DEFINER
+    SET search_path TO 'pg_catalog', 'public', 'pg_temp'
+    AS $$ SELECT fn_case_apply('REOPEN', p_event, p_version, p_assignee => p_assignee, p_note => p_note) $$;
+
+
+--
+-- Name: fn_case_request_review(integer, integer, text); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.fn_case_request_review(p_event integer, p_version integer, p_note text DEFAULT NULL::text) RETURNS jsonb
+    LANGUAGE sql SECURITY DEFINER
+    SET search_path TO 'pg_catalog', 'public', 'pg_temp'
+    AS $$ SELECT fn_case_apply('REQUEST_REVIEW', p_event, p_version, p_note => p_note) $$;
+
+
+--
+-- Name: fn_case_respond(integer, text, uuid, integer); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.fn_case_respond(p_event integer, p_action text, p_request_id uuid, p_version integer) RETURNS jsonb
+    LANGUAGE sql SECURITY DEFINER
+    SET search_path TO 'pg_catalog', 'public', 'pg_temp'
+    AS $$ SELECT fn_case_apply('RESPOND', p_event, p_version, p_text => p_action, p_request_id => p_request_id) $$;
+
+
+--
+-- Name: event_cases; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.event_cases (
+    event_id integer NOT NULL,
+    state text NOT NULL,
+    assignee_user_id bigint,
+    review_kind text,
+    proposed_reason text,
+    proposed_by bigint,
+    close_reason text,
+    duplicate_of integer,
+    closed_by bigint,
+    closed_at timestamp with time zone,
+    work_started_at timestamp with time zone,
+    legacy boolean DEFAULT false NOT NULL,
+    version integer DEFAULT 1 NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT event_cases_assigned_has_assignee CHECK (((state <> 'ASSIGNED'::text) OR (assignee_user_id IS NOT NULL))),
+    CONSTRAINT event_cases_closed_shape CHECK ((((state = 'CLOSED'::text) AND (((close_reason IS NOT NULL) AND (closed_by IS NOT NULL) AND (closed_at IS NOT NULL)) OR legacy)) OR ((state <> 'CLOSED'::text) AND (close_reason IS NULL) AND (closed_by IS NULL) AND (closed_at IS NULL)))),
+    CONSTRAINT event_cases_duplicate_not_self CHECK (((duplicate_of IS NULL) OR (duplicate_of <> event_id))),
+    CONSTRAINT event_cases_duplicate_shape CHECK (((duplicate_of IS NOT NULL) = (('DUPLICATE'::text = COALESCE(close_reason, ''::text)) OR ('DUPLICATE'::text = COALESCE(proposed_reason, ''::text))))),
+    CONSTRAINT event_cases_legacy_shape CHECK (((NOT legacy) OR ((state = ANY (ARRAY['IN_PROGRESS'::text, 'CLOSED'::text])) AND (assignee_user_id IS NULL)))),
+    CONSTRAINT event_cases_new_no_assignee CHECK (((state <> 'NEW'::text) OR (assignee_user_id IS NULL))),
+    CONSTRAINT event_cases_proposed_reason_check CHECK ((proposed_reason = ANY (ARRAY['FALSE_POSITIVE'::text, 'DUPLICATE'::text, 'RISK_ACCEPTED'::text]))),
+    CONSTRAINT event_cases_reason_check CHECK ((close_reason = ANY (ARRAY['FIXED'::text, 'FALSE_POSITIVE'::text, 'DUPLICATE'::text, 'RISK_ACCEPTED'::text]))),
+    CONSTRAINT event_cases_review_kind_check CHECK ((review_kind = ANY (ARRAY['COMPLETION'::text, 'CLOSE_PROPOSAL'::text]))),
+    CONSTRAINT event_cases_review_shape CHECK ((((state = 'PENDING_REVIEW'::text) AND (review_kind IS NOT NULL) AND ((review_kind = 'COMPLETION'::text) = (proposed_reason IS NULL)) AND ((review_kind = 'COMPLETION'::text) OR (proposed_by IS NOT NULL))) OR ((state <> 'PENDING_REVIEW'::text) AND (review_kind IS NULL) AND (proposed_reason IS NULL) AND (proposed_by IS NULL)))),
+    CONSTRAINT event_cases_state_check CHECK ((state = ANY (ARRAY['NEW'::text, 'ASSIGNED'::text, 'IN_PROGRESS'::text, 'PENDING_REVIEW'::text, 'CLOSED'::text]))),
+    CONSTRAINT event_cases_version_pos CHECK ((version >= 1)),
+    CONSTRAINT event_cases_working_has_assignee CHECK (((state <> 'IN_PROGRESS'::text) OR (assignee_user_id IS NOT NULL) OR legacy))
+);
+
+
+--
+-- Name: TABLE event_cases; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.event_cases IS 'V054 이벤트 처리 상태(이벤트당 한 건). 바꾸는 것은 fn_case_* 함수만. security_events.status 는 이 표를 따른다';
+
+
+--
+-- Name: COLUMN event_cases.legacy; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.event_cases.legacy IS 'V054 흐름 밖에서 정해진 상태(기존 이벤트·스크립트 입력) — 담당자·종료 사유를 지어내지 않고 비워 둠';
+
+
+--
+-- Name: fn_case_rule(text, public.event_cases, text, bigint, text); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.fn_case_rule(p_action text, c public.event_cases, p_severity text, p_user bigint, p_role text) RETURNS text
+    LANGUAGE plpgsql STABLE
+    SET search_path TO 'pg_catalog', 'public', 'pg_temp'
+    AS $$
+DECLARE
+    v_reviewer boolean := p_role IN ('ADMIN', 'ANALYST');
+    v_assignee boolean := c.assignee_user_id IS NOT NULL AND c.assignee_user_id = p_user;
+    v_reason   text;
+BEGIN
+    IF p_role = 'MANAGER' THEN RETURN 'F:read_only'; END IF;
+    CASE p_action
+    WHEN 'ASSIGN' THEN
+        IF NOT v_reviewer THEN RETURN 'F:reviewer_only'; END IF;
+        IF c.state NOT IN ('NEW', 'ASSIGNED', 'IN_PROGRESS') THEN RETURN 'S:state'; END IF;
+    WHEN 'CLAIM' THEN
+        IF NOT v_reviewer THEN RETURN 'F:reviewer_only'; END IF;
+        IF c.state <> 'NEW' THEN RETURN 'S:state'; END IF;
+    WHEN 'START' THEN
+        IF c.state <> 'ASSIGNED' THEN RETURN CASE WHEN v_assignee THEN 'S:state' ELSE 'F:not_assignee' END; END IF;
+        IF NOT v_assignee THEN RETURN 'F:not_assignee'; END IF;
+    WHEN 'RESPOND', 'REQUEST_REVIEW' THEN
+        IF c.state <> 'IN_PROGRESS' THEN RETURN CASE WHEN v_assignee THEN 'S:state' ELSE 'F:not_assignee' END; END IF;
+        IF NOT v_assignee THEN RETURN 'F:not_assignee'; END IF;
+        IF p_action = 'REQUEST_REVIEW' AND NOT EXISTS (
+               SELECT 1 FROM responses r WHERE r.event_id = c.event_id AND r.app_user_id = p_user
+                 AND r.action_date >= coalesce(c.work_started_at, '-infinity')) THEN
+            RETURN 'S:no_response';
+        END IF;
+    WHEN 'PROPOSE_CLOSE' THEN
+        IF NOT v_reviewer THEN RETURN 'F:reviewer_only'; END IF;
+        IF c.state NOT IN ('NEW', 'ASSIGNED', 'IN_PROGRESS') THEN RETURN 'S:state'; END IF;
+    WHEN 'CLOSE' THEN
+        IF NOT v_reviewer THEN RETURN 'F:reviewer_only'; END IF;
+        IF c.state <> 'PENDING_REVIEW' THEN RETURN 'S:state'; END IF;
+        v_reason := CASE c.review_kind WHEN 'COMPLETION' THEN 'FIXED' ELSE c.proposed_reason END;
+        IF v_reason = 'RISK_ACCEPTED' AND p_role <> 'ADMIN' THEN RETURN 'F:risk_accept_admin_only'; END IF;
+        IF p_severity IN ('HIGH', 'CRITICAL') AND fn_case_is_actor(p_user, c.event_id) THEN
+            RETURN 'F:needs_other_reviewer';
+        END IF;
+    WHEN 'CLOSE_NOW' THEN
+        IF NOT v_reviewer THEN RETURN 'F:reviewer_only'; END IF;
+        IF c.state NOT IN ('NEW', 'ASSIGNED', 'IN_PROGRESS') THEN RETURN 'S:state'; END IF;
+        IF p_severity NOT IN ('LOW', 'MEDIUM') THEN RETURN 'S:high_needs_review'; END IF;
+        IF fn_case_dept_responded(c.event_id) THEN RETURN 'S:dept_response_needs_review'; END IF;
+    WHEN 'SEND_BACK' THEN
+        IF NOT v_reviewer THEN RETURN 'F:reviewer_only'; END IF;
+        IF c.state <> 'PENDING_REVIEW' THEN RETURN 'S:state'; END IF;
+    WHEN 'REOPEN' THEN
+        IF NOT v_reviewer THEN RETURN 'F:reviewer_only'; END IF;
+        IF c.state <> 'CLOSED' THEN RETURN 'S:state'; END IF;
+    ELSE
+        RETURN 'S:unknown_action';
+    END CASE;
+    RETURN NULL;
+END $$;
+
+
+--
+-- Name: fn_case_send_back(integer, text, integer); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.fn_case_send_back(p_event integer, p_note text, p_version integer) RETURNS jsonb
+    LANGUAGE sql SECURITY DEFINER
+    SET search_path TO 'pg_catalog', 'public', 'pg_temp'
+    AS $$ SELECT fn_case_apply('SEND_BACK', p_event, p_version, p_note => p_note) $$;
+
+
+--
+-- Name: fn_case_start(integer, integer); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.fn_case_start(p_event integer, p_version integer) RETURNS jsonb
+    LANGUAGE sql SECURITY DEFINER
+    SET search_path TO 'pg_catalog', 'public', 'pg_temp'
+    AS $$ SELECT fn_case_apply('START', p_event, p_version) $$;
+
+
+--
+-- Name: fn_case_sync_event_status(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.fn_case_sync_event_status() RETURNS trigger
+    LANGUAGE plpgsql SECURITY DEFINER
+    SET search_path TO 'pg_catalog', 'public', 'pg_temp'
+    AS $$
+BEGIN
+    IF fn_case_event_status(NEW.state) IS DISTINCT FROM fn_case_event_status(OLD.state)
+       OR EXISTS (SELECT 1 FROM security_events WHERE event_id = NEW.event_id
+                  AND status IS DISTINCT FROM fn_case_event_status(NEW.state)) THEN
+        UPDATE security_events SET status = fn_case_event_status(NEW.state)
+        WHERE event_id = NEW.event_id AND status IS DISTINCT FROM fn_case_event_status(NEW.state);
+    END IF;
+    RETURN NULL;
+END $$;
+
+
+--
+-- Name: fn_case_user_names(bigint[]); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.fn_case_user_names(p_ids bigint[]) RETURNS TABLE(user_id bigint, display_name text)
+    LANGUAGE sql STABLE SECURITY DEFINER
+    SET search_path TO 'pg_catalog', 'public', 'pg_temp'
+    AS $$
+    WITH me AS (SELECT s.user_id, s.role FROM fn_app_session_user() s),
+         vis AS (SELECT e.event_id FROM security_events e WHERE e.asset_id IN (SELECT fn_app_visible_asset_ids()))
+    SELECT u.user_id, u.display_name
+    FROM app_users u, me
+    WHERE u.user_id = ANY (p_ids)
+      AND (me.role IN ('ADMIN', 'ANALYST', 'MANAGER')
+           OR u.user_id = me.user_id
+           OR EXISTS (SELECT 1 FROM event_cases c JOIN vis USING (event_id)
+                      WHERE u.user_id IN (c.assignee_user_id, c.proposed_by, c.closed_by))
+           OR EXISTS (SELECT 1 FROM event_case_history h JOIN vis USING (event_id)
+                      WHERE u.user_id IN (h.actor_user_id, h.from_assignee, h.to_assignee))
+           OR EXISTS (SELECT 1 FROM responses r JOIN vis USING (event_id) WHERE r.app_user_id = u.user_id))
+$$;
 
 
 --
@@ -1844,6 +2560,52 @@ COMMENT ON TABLE public.departments IS '부서 마스터. assets/staff/rls_role_
 
 
 --
+-- Name: event_case_history; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.event_case_history (
+    history_id bigint NOT NULL,
+    event_id integer NOT NULL,
+    occurred_at timestamp with time zone DEFAULT now() NOT NULL,
+    actor_user_id bigint,
+    actor_role text,
+    action text NOT NULL,
+    from_state text,
+    to_state text NOT NULL,
+    from_assignee bigint,
+    to_assignee bigint,
+    reason_code text,
+    note text,
+    duplicate_of integer,
+    response_id integer,
+    severity text NOT NULL,
+    CONSTRAINT case_history_action_check CHECK ((action = ANY (ARRAY['ASSIGN'::text, 'CLAIM'::text, 'START'::text, 'RESPOND'::text, 'REQUEST_REVIEW'::text, 'PROPOSE_CLOSE'::text, 'CLOSE'::text, 'CLOSE_NOW'::text, 'SEND_BACK'::text, 'REOPEN'::text, 'AUTO_UNASSIGN'::text]))),
+    CONSTRAINT case_history_note_len CHECK (((note IS NULL) OR (char_length(note) <= 2000)))
+);
+
+
+--
+-- Name: TABLE event_case_history; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.event_case_history IS 'V054 처리 이력(추가만). 누가·언제·무엇을·왜. 부서 담당자도 자기 부서 건은 읽음';
+
+
+--
+-- Name: event_case_history_history_id_seq; Type: SEQUENCE; Schema: public; Owner: -
+--
+
+ALTER TABLE public.event_case_history ALTER COLUMN history_id ADD GENERATED ALWAYS AS IDENTITY (
+    SEQUENCE NAME public.event_case_history_history_id_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1
+);
+
+
+--
 -- Name: event_threat_matches; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -2179,12 +2941,30 @@ COMMENT ON TABLE public.nvd_watch_candidates IS 'NVD 키워드 검색으로 발�
 CREATE TABLE public.responses (
     response_id integer NOT NULL,
     event_id integer NOT NULL,
-    staff_id integer NOT NULL,
+    staff_id integer,
     action_taken text NOT NULL,
     action_date timestamp with time zone DEFAULT now() NOT NULL,
     status character varying(15) DEFAULT 'IN_PROGRESS'::character varying NOT NULL,
+    app_user_id bigint,
+    client_request_id uuid,
+    CONSTRAINT responses_actor_present CHECK (((staff_id IS NOT NULL) OR (app_user_id IS NOT NULL))),
+    CONSTRAINT responses_app_action_len CHECK (((app_user_id IS NULL) OR ((char_length(btrim(action_taken)) >= 1) AND (char_length(btrim(action_taken)) <= 2000)))),
     CONSTRAINT responses_status_check CHECK (((status)::text = ANY (ARRAY[('IN_PROGRESS'::character varying)::text, ('COMPLETED'::character varying)::text])))
 );
+
+
+--
+-- Name: COLUMN responses.app_user_id; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.responses.app_user_id IS 'V054 조치를 등록한 앱 사용자(staff_id 와 둘 중 하나는 필수)';
+
+
+--
+-- Name: COLUMN responses.client_request_id; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.responses.client_request_id IS 'V054 API 요청 번호 — 같은 이벤트에 같은 번호면 다시 넣지 않음(재전송)';
 
 
 --
@@ -2847,6 +3627,22 @@ ALTER TABLE ONLY public.departments
 
 
 --
+-- Name: event_case_history event_case_history_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.event_case_history
+    ADD CONSTRAINT event_case_history_pkey PRIMARY KEY (history_id);
+
+
+--
+-- Name: event_cases event_cases_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.event_cases
+    ADD CONSTRAINT event_cases_pkey PRIMARY KEY (event_id);
+
+
+--
 -- Name: event_threat_matches event_threat_matches_pkey; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -3059,6 +3855,20 @@ CREATE INDEX idx_auth_events_user_time ON public.auth_events USING btree (user_i
 
 
 --
+-- Name: idx_case_history_actor; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_case_history_actor ON public.event_case_history USING btree (event_id, actor_user_id);
+
+
+--
+-- Name: idx_case_history_event; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_case_history_event ON public.event_case_history USING btree (event_id, history_id);
+
+
+--
 -- Name: idx_etm_event_id; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -3073,10 +3883,31 @@ CREATE INDEX idx_etm_similarity ON public.event_threat_matches USING btree (simi
 
 
 --
+-- Name: idx_event_cases_assignee; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_event_cases_assignee ON public.event_cases USING btree (assignee_user_id) WHERE (assignee_user_id IS NOT NULL);
+
+
+--
+-- Name: idx_event_cases_state; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_event_cases_state ON public.event_cases USING btree (state);
+
+
+--
 -- Name: idx_job_runs_job_finished; Type: INDEX; Schema: public; Owner: -
 --
 
 CREATE INDEX idx_job_runs_job_finished ON public.job_runs USING btree (job, finished_at DESC);
+
+
+--
+-- Name: idx_responses_app_user; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_responses_app_user ON public.responses USING btree (app_user_id) WHERE (app_user_id IS NOT NULL);
 
 
 --
@@ -3157,6 +3988,13 @@ CREATE UNIQUE INDEX mv_asset_risk_score_pk ON public.mv_asset_risk_score USING b
 
 
 --
+-- Name: responses_client_request_uq; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX responses_client_request_uq ON public.responses USING btree (event_id, client_request_id) WHERE (client_request_id IS NOT NULL);
+
+
+--
 -- Name: threat_reports_embedding_idx; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -3206,10 +4044,24 @@ CREATE TRIGGER trg_audit_archive_no_truncate BEFORE TRUNCATE ON public.audit_log
 
 
 --
+-- Name: event_cases trg_audit_event_cases; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER trg_audit_event_cases AFTER DELETE OR UPDATE ON public.event_cases FOR EACH ROW EXECUTE FUNCTION public.fn_audit_row_change();
+
+
+--
 -- Name: app_users trg_audit_lock_app_users; Type: TRIGGER; Schema: public; Owner: -
 --
 
 CREATE TRIGGER trg_audit_lock_app_users BEFORE INSERT OR DELETE OR UPDATE ON public.app_users FOR EACH STATEMENT EXECUTE FUNCTION public.fn_audit_chain_lock();
+
+
+--
+-- Name: event_cases trg_audit_lock_event_cases; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER trg_audit_lock_event_cases BEFORE DELETE OR UPDATE ON public.event_cases FOR EACH STATEMENT EXECUTE FUNCTION public.fn_audit_chain_lock();
 
 
 --
@@ -3266,6 +4118,69 @@ CREATE TRIGGER trg_auth_events_no_truncate BEFORE TRUNCATE ON public.auth_events
 --
 
 CREATE TRIGGER trg_auth_events_no_update BEFORE DELETE OR UPDATE ON public.auth_events FOR EACH ROW EXECUTE FUNCTION public.fn_auth_events_block_mutation();
+
+
+--
+-- Name: event_cases trg_case_block_delete; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER trg_case_block_delete BEFORE DELETE ON public.event_cases FOR EACH ROW EXECUTE FUNCTION public.fn_case_block_delete();
+
+
+--
+-- Name: security_events trg_case_guard_event_status; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER trg_case_guard_event_status BEFORE UPDATE OF status ON public.security_events FOR EACH ROW EXECUTE FUNCTION public.fn_case_guard_event_status();
+
+
+--
+-- Name: event_case_history trg_case_history_no_truncate; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER trg_case_history_no_truncate BEFORE TRUNCATE ON public.event_case_history FOR EACH STATEMENT EXECUTE FUNCTION public.fn_case_history_block_mutation();
+
+
+--
+-- Name: event_case_history trg_case_history_no_update; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER trg_case_history_no_update BEFORE DELETE OR UPDATE ON public.event_case_history FOR EACH ROW EXECUTE FUNCTION public.fn_case_history_block_mutation();
+
+
+--
+-- Name: assets trg_case_on_asset_change; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER trg_case_on_asset_change AFTER UPDATE OF department ON public.assets FOR EACH ROW EXECUTE FUNCTION public.fn_case_on_asset_change();
+
+
+--
+-- Name: security_events trg_case_on_event_asset_change; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER trg_case_on_event_asset_change AFTER UPDATE OF asset_id ON public.security_events FOR EACH ROW EXECUTE FUNCTION public.fn_case_on_event_asset_change();
+
+
+--
+-- Name: security_events trg_case_on_event_insert; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER trg_case_on_event_insert AFTER INSERT ON public.security_events FOR EACH ROW EXECUTE FUNCTION public.fn_case_on_event_insert();
+
+
+--
+-- Name: app_users trg_case_on_user_change; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER trg_case_on_user_change AFTER UPDATE OF is_active, role, department ON public.app_users FOR EACH ROW EXECUTE FUNCTION public.fn_case_on_user_change();
+
+
+--
+-- Name: event_cases trg_case_sync_event_status; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER trg_case_sync_event_status AFTER UPDATE OF state ON public.event_cases FOR EACH ROW EXECUTE FUNCTION public.fn_case_sync_event_status();
 
 
 --
@@ -3412,6 +4327,70 @@ ALTER TABLE ONLY public.auth_events
 
 
 --
+-- Name: event_case_history fk_case_history_actor; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.event_case_history
+    ADD CONSTRAINT fk_case_history_actor FOREIGN KEY (actor_user_id) REFERENCES public.app_users(user_id) ON DELETE RESTRICT;
+
+
+--
+-- Name: event_case_history fk_case_history_event; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.event_case_history
+    ADD CONSTRAINT fk_case_history_event FOREIGN KEY (event_id) REFERENCES public.security_events(event_id) ON UPDATE CASCADE ON DELETE RESTRICT;
+
+
+--
+-- Name: event_cases fk_event_cases_assignee; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.event_cases
+    ADD CONSTRAINT fk_event_cases_assignee FOREIGN KEY (assignee_user_id) REFERENCES public.app_users(user_id) ON DELETE RESTRICT;
+
+
+--
+-- Name: event_cases fk_event_cases_closed_by; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.event_cases
+    ADD CONSTRAINT fk_event_cases_closed_by FOREIGN KEY (closed_by) REFERENCES public.app_users(user_id) ON DELETE RESTRICT;
+
+
+--
+-- Name: event_cases fk_event_cases_duplicate_of; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.event_cases
+    ADD CONSTRAINT fk_event_cases_duplicate_of FOREIGN KEY (duplicate_of) REFERENCES public.security_events(event_id) ON UPDATE CASCADE ON DELETE RESTRICT;
+
+
+--
+-- Name: event_cases fk_event_cases_event; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.event_cases
+    ADD CONSTRAINT fk_event_cases_event FOREIGN KEY (event_id) REFERENCES public.security_events(event_id) ON UPDATE CASCADE ON DELETE CASCADE;
+
+
+--
+-- Name: event_cases fk_event_cases_proposed_by; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.event_cases
+    ADD CONSTRAINT fk_event_cases_proposed_by FOREIGN KEY (proposed_by) REFERENCES public.app_users(user_id) ON DELETE RESTRICT;
+
+
+--
+-- Name: responses fk_responses_app_user; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.responses
+    ADD CONSTRAINT fk_responses_app_user FOREIGN KEY (app_user_id) REFERENCES public.app_users(user_id) ON UPDATE RESTRICT ON DELETE RESTRICT;
+
+
+--
 -- Name: rls_role_department fk_rls_role_department_department; Type: FK CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -3510,6 +4489,18 @@ ALTER TABLE public.asset_vulnerabilities ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.assets ENABLE ROW LEVEL SECURITY;
 
 --
+-- Name: event_case_history; Type: ROW SECURITY; Schema: public; Owner: -
+--
+
+ALTER TABLE public.event_case_history ENABLE ROW LEVEL SECURITY;
+
+--
+-- Name: event_cases; Type: ROW SECURITY; Schema: public; Owner: -
+--
+
+ALTER TABLE public.event_cases ENABLE ROW LEVEL SECURITY;
+
+--
 -- Name: app_users p_app_users_svc_api; Type: POLICY; Schema: public; Owner: -
 --
 
@@ -3605,6 +4596,36 @@ CREATE POLICY p_assets_svc_kisa_insert ON public.assets FOR INSERT TO svc_kisa_i
 --
 
 CREATE POLICY p_assets_svc_readers ON public.assets FOR SELECT TO svc_kisa_import, svc_alertpoll USING (true);
+
+
+--
+-- Name: event_case_history p_case_history_rbac; Type: POLICY; Schema: public; Owner: -
+--
+
+CREATE POLICY p_case_history_rbac ON public.event_case_history FOR SELECT TO security_analyst, security_admin, security_manager USING (true);
+
+
+--
+-- Name: event_case_history p_case_history_svc_api; Type: POLICY; Schema: public; Owner: -
+--
+
+CREATE POLICY p_case_history_svc_api ON public.event_case_history FOR SELECT TO svc_api USING ((event_id IN ( SELECT e.event_id
+   FROM public.security_events e)));
+
+
+--
+-- Name: event_cases p_event_cases_rbac; Type: POLICY; Schema: public; Owner: -
+--
+
+CREATE POLICY p_event_cases_rbac ON public.event_cases FOR SELECT TO security_analyst, security_admin, security_manager USING (true);
+
+
+--
+-- Name: event_cases p_event_cases_svc_api; Type: POLICY; Schema: public; Owner: -
+--
+
+CREATE POLICY p_event_cases_svc_api ON public.event_cases FOR SELECT TO svc_api USING ((event_id IN ( SELECT e.event_id
+   FROM public.security_events e)));
 
 
 --
@@ -4435,6 +5456,232 @@ REVOKE ALL ON FUNCTION public.fn_auth_token_hash(p_token text) FROM PUBLIC;
 
 REVOKE ALL ON FUNCTION public.fn_auth_touch(p_token text) FROM PUBLIC;
 GRANT ALL ON FUNCTION public.fn_auth_touch(p_token text) TO svc_auth;
+
+
+--
+-- Name: FUNCTION fn_case_actions(p_event integer); Type: ACL; Schema: public; Owner: -
+--
+
+REVOKE ALL ON FUNCTION public.fn_case_actions(p_event integer) FROM PUBLIC;
+GRANT ALL ON FUNCTION public.fn_case_actions(p_event integer) TO svc_api;
+
+
+--
+-- Name: FUNCTION fn_case_apply(p_action text, p_event integer, p_version integer, p_assignee bigint, p_reason text, p_note text, p_duplicate_of integer, p_text text, p_request_id uuid); Type: ACL; Schema: public; Owner: -
+--
+
+REVOKE ALL ON FUNCTION public.fn_case_apply(p_action text, p_event integer, p_version integer, p_assignee bigint, p_reason text, p_note text, p_duplicate_of integer, p_text text, p_request_id uuid) FROM PUBLIC;
+
+
+--
+-- Name: FUNCTION fn_case_assign(p_event integer, p_assignee bigint, p_version integer, p_note text); Type: ACL; Schema: public; Owner: -
+--
+
+REVOKE ALL ON FUNCTION public.fn_case_assign(p_event integer, p_assignee bigint, p_version integer, p_note text) FROM PUBLIC;
+GRANT ALL ON FUNCTION public.fn_case_assign(p_event integer, p_assignee bigint, p_version integer, p_note text) TO svc_api;
+
+
+--
+-- Name: FUNCTION fn_case_assignable_users(p_event integer); Type: ACL; Schema: public; Owner: -
+--
+
+REVOKE ALL ON FUNCTION public.fn_case_assignable_users(p_event integer) FROM PUBLIC;
+GRANT ALL ON FUNCTION public.fn_case_assignable_users(p_event integer) TO svc_api;
+
+
+--
+-- Name: FUNCTION fn_case_bad_input(p_code text); Type: ACL; Schema: public; Owner: -
+--
+
+REVOKE ALL ON FUNCTION public.fn_case_bad_input(p_code text) FROM PUBLIC;
+
+
+--
+-- Name: FUNCTION fn_case_claim(p_event integer, p_version integer); Type: ACL; Schema: public; Owner: -
+--
+
+REVOKE ALL ON FUNCTION public.fn_case_claim(p_event integer, p_version integer) FROM PUBLIC;
+GRANT ALL ON FUNCTION public.fn_case_claim(p_event integer, p_version integer) TO svc_api;
+
+
+--
+-- Name: FUNCTION fn_case_close(p_event integer, p_version integer, p_note text); Type: ACL; Schema: public; Owner: -
+--
+
+REVOKE ALL ON FUNCTION public.fn_case_close(p_event integer, p_version integer, p_note text) FROM PUBLIC;
+GRANT ALL ON FUNCTION public.fn_case_close(p_event integer, p_version integer, p_note text) TO svc_api;
+
+
+--
+-- Name: FUNCTION fn_case_close_now(p_event integer, p_reason text, p_note text, p_duplicate_of integer, p_version integer); Type: ACL; Schema: public; Owner: -
+--
+
+REVOKE ALL ON FUNCTION public.fn_case_close_now(p_event integer, p_reason text, p_note text, p_duplicate_of integer, p_version integer) FROM PUBLIC;
+GRANT ALL ON FUNCTION public.fn_case_close_now(p_event integer, p_reason text, p_note text, p_duplicate_of integer, p_version integer) TO svc_api;
+
+
+--
+-- Name: FUNCTION fn_case_dept_responded(p_event integer); Type: ACL; Schema: public; Owner: -
+--
+
+REVOKE ALL ON FUNCTION public.fn_case_dept_responded(p_event integer) FROM PUBLIC;
+
+
+--
+-- Name: FUNCTION fn_case_duplicate_ok(p_event integer, p_original integer); Type: ACL; Schema: public; Owner: -
+--
+
+REVOKE ALL ON FUNCTION public.fn_case_duplicate_ok(p_event integer, p_original integer) FROM PUBLIC;
+
+
+--
+-- Name: FUNCTION fn_case_eligible(p_user bigint, p_event integer); Type: ACL; Schema: public; Owner: -
+--
+
+REVOKE ALL ON FUNCTION public.fn_case_eligible(p_user bigint, p_event integer) FROM PUBLIC;
+
+
+--
+-- Name: FUNCTION fn_case_guard_event_status(); Type: ACL; Schema: public; Owner: -
+--
+
+REVOKE ALL ON FUNCTION public.fn_case_guard_event_status() FROM PUBLIC;
+
+
+--
+-- Name: FUNCTION fn_case_is_actor(p_user bigint, p_event integer); Type: ACL; Schema: public; Owner: -
+--
+
+REVOKE ALL ON FUNCTION public.fn_case_is_actor(p_user bigint, p_event integer) FROM PUBLIC;
+
+
+--
+-- Name: FUNCTION fn_case_note(p_note text, p_required boolean); Type: ACL; Schema: public; Owner: -
+--
+
+REVOKE ALL ON FUNCTION public.fn_case_note(p_note text, p_required boolean) FROM PUBLIC;
+
+
+--
+-- Name: FUNCTION fn_case_on_asset_change(); Type: ACL; Schema: public; Owner: -
+--
+
+REVOKE ALL ON FUNCTION public.fn_case_on_asset_change() FROM PUBLIC;
+
+
+--
+-- Name: FUNCTION fn_case_on_event_asset_change(); Type: ACL; Schema: public; Owner: -
+--
+
+REVOKE ALL ON FUNCTION public.fn_case_on_event_asset_change() FROM PUBLIC;
+
+
+--
+-- Name: FUNCTION fn_case_on_event_insert(); Type: ACL; Schema: public; Owner: -
+--
+
+REVOKE ALL ON FUNCTION public.fn_case_on_event_insert() FROM PUBLIC;
+
+
+--
+-- Name: FUNCTION fn_case_on_user_change(); Type: ACL; Schema: public; Owner: -
+--
+
+REVOKE ALL ON FUNCTION public.fn_case_on_user_change() FROM PUBLIC;
+
+
+--
+-- Name: FUNCTION fn_case_propose_close(p_event integer, p_reason text, p_note text, p_duplicate_of integer, p_version integer); Type: ACL; Schema: public; Owner: -
+--
+
+REVOKE ALL ON FUNCTION public.fn_case_propose_close(p_event integer, p_reason text, p_note text, p_duplicate_of integer, p_version integer) FROM PUBLIC;
+GRANT ALL ON FUNCTION public.fn_case_propose_close(p_event integer, p_reason text, p_note text, p_duplicate_of integer, p_version integer) TO svc_api;
+
+
+--
+-- Name: FUNCTION fn_case_raise(p_rule text); Type: ACL; Schema: public; Owner: -
+--
+
+REVOKE ALL ON FUNCTION public.fn_case_raise(p_rule text) FROM PUBLIC;
+
+
+--
+-- Name: FUNCTION fn_case_release_ineligible(p_events integer[], p_reason text); Type: ACL; Schema: public; Owner: -
+--
+
+REVOKE ALL ON FUNCTION public.fn_case_release_ineligible(p_events integer[], p_reason text) FROM PUBLIC;
+
+
+--
+-- Name: FUNCTION fn_case_reopen(p_event integer, p_note text, p_assignee bigint, p_version integer); Type: ACL; Schema: public; Owner: -
+--
+
+REVOKE ALL ON FUNCTION public.fn_case_reopen(p_event integer, p_note text, p_assignee bigint, p_version integer) FROM PUBLIC;
+GRANT ALL ON FUNCTION public.fn_case_reopen(p_event integer, p_note text, p_assignee bigint, p_version integer) TO svc_api;
+
+
+--
+-- Name: FUNCTION fn_case_request_review(p_event integer, p_version integer, p_note text); Type: ACL; Schema: public; Owner: -
+--
+
+REVOKE ALL ON FUNCTION public.fn_case_request_review(p_event integer, p_version integer, p_note text) FROM PUBLIC;
+GRANT ALL ON FUNCTION public.fn_case_request_review(p_event integer, p_version integer, p_note text) TO svc_api;
+
+
+--
+-- Name: FUNCTION fn_case_respond(p_event integer, p_action text, p_request_id uuid, p_version integer); Type: ACL; Schema: public; Owner: -
+--
+
+REVOKE ALL ON FUNCTION public.fn_case_respond(p_event integer, p_action text, p_request_id uuid, p_version integer) FROM PUBLIC;
+GRANT ALL ON FUNCTION public.fn_case_respond(p_event integer, p_action text, p_request_id uuid, p_version integer) TO svc_api;
+
+
+--
+-- Name: TABLE event_cases; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT ON TABLE public.event_cases TO svc_api;
+GRANT SELECT ON TABLE public.event_cases TO security_admin;
+GRANT SELECT ON TABLE public.event_cases TO security_analyst;
+GRANT SELECT ON TABLE public.event_cases TO security_manager;
+
+
+--
+-- Name: FUNCTION fn_case_rule(p_action text, c public.event_cases, p_severity text, p_user bigint, p_role text); Type: ACL; Schema: public; Owner: -
+--
+
+REVOKE ALL ON FUNCTION public.fn_case_rule(p_action text, c public.event_cases, p_severity text, p_user bigint, p_role text) FROM PUBLIC;
+
+
+--
+-- Name: FUNCTION fn_case_send_back(p_event integer, p_note text, p_version integer); Type: ACL; Schema: public; Owner: -
+--
+
+REVOKE ALL ON FUNCTION public.fn_case_send_back(p_event integer, p_note text, p_version integer) FROM PUBLIC;
+GRANT ALL ON FUNCTION public.fn_case_send_back(p_event integer, p_note text, p_version integer) TO svc_api;
+
+
+--
+-- Name: FUNCTION fn_case_start(p_event integer, p_version integer); Type: ACL; Schema: public; Owner: -
+--
+
+REVOKE ALL ON FUNCTION public.fn_case_start(p_event integer, p_version integer) FROM PUBLIC;
+GRANT ALL ON FUNCTION public.fn_case_start(p_event integer, p_version integer) TO svc_api;
+
+
+--
+-- Name: FUNCTION fn_case_sync_event_status(); Type: ACL; Schema: public; Owner: -
+--
+
+REVOKE ALL ON FUNCTION public.fn_case_sync_event_status() FROM PUBLIC;
+
+
+--
+-- Name: FUNCTION fn_case_user_names(p_ids bigint[]); Type: ACL; Schema: public; Owner: -
+--
+
+REVOKE ALL ON FUNCTION public.fn_case_user_names(p_ids bigint[]) FROM PUBLIC;
+GRANT ALL ON FUNCTION public.fn_case_user_names(p_ids bigint[]) TO svc_api;
 
 
 --
@@ -5455,6 +6702,113 @@ GRANT SELECT(dept_description) ON TABLE public.departments TO svc_api;
 
 
 --
+-- Name: TABLE event_case_history; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT ON TABLE public.event_case_history TO security_admin;
+GRANT SELECT ON TABLE public.event_case_history TO security_analyst;
+GRANT SELECT ON TABLE public.event_case_history TO security_manager;
+
+
+--
+-- Name: COLUMN event_case_history.history_id; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(history_id) ON TABLE public.event_case_history TO svc_api;
+
+
+--
+-- Name: COLUMN event_case_history.event_id; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(event_id) ON TABLE public.event_case_history TO svc_api;
+
+
+--
+-- Name: COLUMN event_case_history.occurred_at; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(occurred_at) ON TABLE public.event_case_history TO svc_api;
+
+
+--
+-- Name: COLUMN event_case_history.actor_user_id; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(actor_user_id) ON TABLE public.event_case_history TO svc_api;
+
+
+--
+-- Name: COLUMN event_case_history.action; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(action) ON TABLE public.event_case_history TO svc_api;
+
+
+--
+-- Name: COLUMN event_case_history.from_state; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(from_state) ON TABLE public.event_case_history TO svc_api;
+
+
+--
+-- Name: COLUMN event_case_history.to_state; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(to_state) ON TABLE public.event_case_history TO svc_api;
+
+
+--
+-- Name: COLUMN event_case_history.from_assignee; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(from_assignee) ON TABLE public.event_case_history TO svc_api;
+
+
+--
+-- Name: COLUMN event_case_history.to_assignee; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(to_assignee) ON TABLE public.event_case_history TO svc_api;
+
+
+--
+-- Name: COLUMN event_case_history.reason_code; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(reason_code) ON TABLE public.event_case_history TO svc_api;
+
+
+--
+-- Name: COLUMN event_case_history.note; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(note) ON TABLE public.event_case_history TO svc_api;
+
+
+--
+-- Name: COLUMN event_case_history.duplicate_of; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(duplicate_of) ON TABLE public.event_case_history TO svc_api;
+
+
+--
+-- Name: COLUMN event_case_history.response_id; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(response_id) ON TABLE public.event_case_history TO svc_api;
+
+
+--
+-- Name: COLUMN event_case_history.severity; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(severity) ON TABLE public.event_case_history TO svc_api;
+
+
+--
 -- Name: TABLE event_threat_matches; Type: ACL; Schema: public; Owner: -
 --
 
@@ -5945,6 +7299,13 @@ GRANT SELECT(status) ON TABLE public.responses TO svc_api;
 
 
 --
+-- Name: COLUMN responses.app_user_id; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(app_user_id) ON TABLE public.responses TO svc_api;
+
+
+--
 -- Name: SEQUENCE responses_response_id_seq; Type: ACL; Schema: public; Owner: -
 --
 
@@ -6354,5 +7715,5 @@ GRANT SELECT ON TABLE public.vw_priority_vulnerabilities TO svc_dashboard;
 -- PostgreSQL database dump complete
 --
 
-\unrestrict dfgTFecaRwJGREJec8hJVyEsRWHKaEoDtkL4SAOff7MdeV94mA1dbnqTVrbdZ5V
+\unrestrict 7w0PdnH1Uzak0TNZqroGnRknQHetZmimldcG2FIt7snpgrGkxWDQoTwODsdRqAq
 

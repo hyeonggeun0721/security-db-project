@@ -124,14 +124,20 @@ def cmd_create_admin(conn, a):
         cur.execute("SELECT count(*) FROM app_users WHERE role = 'ADMIN' AND is_active")
         if cur.fetchone()[0] and not a.additional:
             sys.exit("이미 활성 관리자가 있습니다. 관리자를 더 만들려면 --additional (또는 API 의 사용자 관리)")
-        cur.execute("SELECT 1 FROM app_users WHERE login_name = %s", (login,))
-        if cur.fetchone():
+        cur.execute("SELECT login_name FROM app_users WHERE lower(login_name) = lower(%s)", (login,))
+        row = cur.fetchone()
+        if row and row[0] == login:
             sys.exit(f"'{login}' 은 이미 있습니다 — 복구는 recover")
+        if row:                                            # 아이디는 대소문자를 가리지 않고 하나만(V046)
+            sys.exit(f"'{login}' 은 대소문자만 다른 '{row[0]}' 와 겹칩니다 — 아이디는 대소문자를 가리지 않습니다. "
+                     "다른 아이디를 쓰거나, 그 계정이면 recover")
     phc = read_new_password(login, name, a.password_stdin)
     with conn, conn.cursor() as cur:
         try:
             cur.execute("INSERT INTO app_users (login_name, display_name, password_hash, role, department) "
                         "VALUES (%s, %s, %s, 'ADMIN', NULL) RETURNING user_id", (login, name, phc))
+        except psycopg2.errors.UniqueViolation:         # 확인과 넣기 사이에 누가 먼저 만든 경우
+            sys.exit(f"'{login}' (대소문자 무시)은 이미 있습니다 — 다른 아이디를 쓰거나 recover")
         except psycopg2.errors.CheckViolation:
             sys.exit("거부: 아이디·이름 형식이 맞지 않습니다(아이디는 영문·숫자·._@- 3~64자, 이름 1~100자)")
         uid = cur.fetchone()[0]

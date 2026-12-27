@@ -191,10 +191,11 @@ def create_app(settings: config.Settings | None = None, database: Database | Non
     app.state.settings, app.state.db, app.state.keys = settings, db, keys
     app.state.templates = Jinja2Templates(directory=str(HERE / "templates"))
 
-    from . import pages, routes_admin, routes_auth, routes_data
+    from . import pages, routes_admin, routes_auth, routes_cases, routes_data
     app.include_router(routes_auth.router)
     app.include_router(routes_admin.router)
     app.include_router(routes_data.router)
+    app.include_router(routes_cases.router)
     app.include_router(pages.router)
     app.mount("/static", StaticFiles(directory=str(HERE / "static")), name="static")
 

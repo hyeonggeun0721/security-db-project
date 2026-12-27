@@ -38,6 +38,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from alert_notifier import notify  # noqa: E402
+import db_target_guard  # noqa: E402
 from healthcheck import (CheckResult, _health_logger, awake_duration, fmt_td,  # noqa: E402
                          in_wake_grace, load_state, save_state)
 
@@ -198,6 +199,10 @@ def main():
     ap.add_argument("--log-file", default=str(DEFAULT_LOG_FILE))
     a = ap.parse_args()
 
+    why = db_target_guard.refusal(None, os.environ.get("DOCKER_WATCH_DB_USER", "svc_healthcheck"))
+    if why:
+        print(f"거부: {why}", file=sys.stderr)        # 점검·알림·상태 기록 없이 끝낸다
+        return 2
     containers = tuple(c.strip() for c in os.environ.get("DOCKER_WATCH_CONTAINERS", "").split(",") if c.strip()) \
         or DEFAULT_CONTAINERS
     now = dt.datetime.now().astimezone()

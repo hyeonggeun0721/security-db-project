@@ -59,6 +59,7 @@ import psycopg2
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from alert_notifier import notify  # noqa: E402
+import db_target_guard  # noqa: E402
 
 PROJ = Path(__file__).resolve().parent.parent
 DEFAULT_BACKUP_DIR = PROJ / "db_backups"
@@ -563,6 +564,10 @@ def main():
     ap.add_argument("--database", default=DB_NAME)
     a = ap.parse_args()
 
+    why = db_target_guard.refusal(a.database, DB_USER)
+    if why:
+        print(f"거부: {why}", file=sys.stderr)        # 점검·알림·상태 기록 없이 끝낸다
+        return 2
     now = dt.datetime.now().astimezone()
     results, conn = run_checks(a.backup_dir, a.database, now)
     try:
