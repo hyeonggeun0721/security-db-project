@@ -9,7 +9,7 @@
 
 ## 현재 상태
 
-_최종 갱신: 2026-12-27 23:55 KST (2-3: 이벤트 처리 흐름 V054 반영. 따로 적지 않은 값은 2026-12-25 확인)_
+_최종 갱신: 2026-12-28 00:45 KST (2-4: 취약점 처리 흐름 + 처리 기한 V055 반영. 따로 적지 않은 값은 2026-12-25 확인)_
 
 ### 1. 위치 · 환경
 - 경로 **`~/security_db_project/`**. GitHub **공개(PUBLIC)** 저장소 `origin` → `github.com/hyeonggeun0721/security-db-project`. 비밀번호·키·인증서·덤프는 절대 커밋 금지(`.gitignore`: `.env*`, `secrets/`, `deploy/certs/`, `db_backups/`, `logs/`, `*.dump` 등). 매 라운드 commit + push.
@@ -17,21 +17,22 @@ _최종 갱신: 2026-12-27 23:55 KST (2-3: 이벤트 처리 흐름 V054 반영. 
   | 서비스 | 이미지 | 하는 일 |
   |---|---|---|
   | `db` (`security-db-postgres`) | 자체 `security-db/postgres:15.20-pgvector0.8.0-pgbackrest2.60.2` | **PostgreSQL 15.20** (Debian 15.20-1.pgdg12+1) + **pgvector 0.8.0**, `127.0.0.1:5434`, WAL 보관 |
-  | `scheduler` | `security-db/worker:2-2` (python 3.11, supercronic) | 잡 13개 + 밀린 잡 확인, 비root(uid 10001) |
+  | `scheduler` | `security-db/worker:2-2` (python 3.11, supercronic) | 잡 15개 + 밀린 잡 확인, 비root(uid 10001). 12-28 00:29 2-4 배포로 다시 빌드·재시작 |
   | `backup` | DB 이미지와 같음 | pgBackRest, 네트워크 없음, pgdata 읽기 전용 |
   | `dashboard` | `security-db/worker:2-2` | Streamlit, `127.0.0.1:8501`, 읽기 전용 FS, 로그인 비밀번호 설정됨(12-25 22:48) |
-  | `api` (`security-db-api`) | `security-db/api:2-2` (python 3.11-slim, 64 MB, 해시 검증 lock) | FastAPI — 로그인·2단계·사용자 관리·조회, **`https://localhost:8443`(127.0.0.1 만)**, uid 10001·읽기 전용 FS·cap_drop ALL. 2026-12-26 13:16 기동, 12-27 23:42 2-3 배포로 재시작. **앱 사용자 1명**(사용자가 만든 관리자 — 손대지 않음) |
+  | `api` (`security-db-api`) | `security-db/api:2-2` (python 3.11-slim, 64 MB, 해시 검증 lock) | FastAPI — 로그인·2단계·사용자 관리·조회, **`https://localhost:8443`(127.0.0.1 만)**, uid 10001·읽기 전용 FS·cap_drop ALL. 2026-12-26 13:16 기동, 12-28 00:29 2-4 배포로 재시작. **앱 사용자 1명**(사용자가 만든 관리자 — 손대지 않음) |
 - 맥 launchd 에는 **바깥 감시 `com.security-db.dockerwatch` 하나**만(5분, 알림만). 옛 launchd 7종은 `~/Library/LaunchAgents/disabled_security_db/` 로 옮김(지우지 않음).
 - **Homebrew PostgreSQL 15.20(5432)**: 같은 서버에 다른 DB(`secdb_course`·`security_db_fds` 등)가 있어 계속 돈다. 이 프로젝트의 `security_db` 는 **`default_transaction_read_only=on` 으로 잠금**(전환 직전 00:06 상태, 되돌리기용). 스키마 44 · 미적용 0 · drift 0.
 - 포트: 5434 운영 · 8443 API(HTTPS) · 8501 대시보드 · 5432 Homebrew(잠금) · 5435 `db-test`(pytest 전용) · 5433 다른 프로젝트(aegis-postgres, 접속 금지). **설정 없이 스크립트를 돌리면 5432 로 붙는다** — 접속법은 `sql/RUN_ORDER.md` 맨 앞.
 - 호스트 도구: 프로젝트 전용 **`.venv`**(Homebrew `python@3.11`) + `requirements.lock` + `api/requirements.lock`(API·`api_admin.py`·시험용). `brew pin`: `postgresql@15`, `python@3.11`.
 - 임베딩 모델 `jhgan/ko-sroberta-multitask`(768차원) — 컨테이너는 `hfcache` 볼륨, `HF_HUB_OFFLINE=1`.
-- 맥 디스크 여유 83.4 GB(12-27 23:43, docker_watch).
+- 맥 디스크 여유 약 78 GB(12-28 00:40, `df`).
 
 ### 2. 스키마
-- `migrate.py status`(컨테이너 5434) → **적용됨 54 · 미적용 0 · drift 0**. 최신 **`V054__event_case_flow.sql`**(2-3, 12-27 23:43)(2-1: V045~V047 사용자·세션·RLS·감사 보강 / 2-2A: V048 부서 role 차단, V049 app_users 조회 제한, V050 세션 만료·2단계·잠금·인증 기록, V051 사용자 관리 / 2-2A 보완: V052 잠금 규칙 / 2-2B: V053 API 취약점 조회 함수 / 2-3: V054 이벤트 처리 흐름). 새 마이그레이션은 **컨테이너에만** 적용한다. `sql/schema_dump.sql` 은 컨테이너 기준(`pg_dump --schema-only --no-owner`, 12-27 23:50).
+- `migrate.py status`(컨테이너 5434) → **적용됨 55 · 미적용 0 · drift 0**. 최신 **`V055__vuln_case_flow_deadlines.sql`**(2-4, 12-28 00:29)(2-1: V045~V047 사용자·세션·RLS·감사 보강 / 2-2A: V048 부서 role 차단, V049 app_users 조회 제한, V050 세션 만료·2단계·잠금·인증 기록, V051 사용자 관리 / 2-2A 보완: V052 잠금 규칙 / 2-2B: V053 API 취약점 조회 함수 / 2-3: V054 이벤트 처리 흐름 / 2-4: V055 취약점 처리 흐름·처리 기한). 새 마이그레이션은 **컨테이너에만** 적용한다. `sql/schema_dump.sql` 은 컨테이너 기준(`pg_dump --schema-only --no-owner`, 12-28 00:35).
 - **forward-only**: 적용된 `V###` 는 불변(sha256 drift), 변경은 새 `V###` 로만. 새 테이블·시퀀스는 필요한 role 에만 명시적으로 GRANT(V044 이후 자동 권한 없음 — `RUN_ORDER.md` 「마이그레이션 작성 방법」).
 - 구조(1-5B 기준): 테이블 19 · 뷰 8 · 매트뷰 1 · 함수 12 · 트리거 5 · 인덱스 43 · RLS 정책 15(RLS 테이블 3) · FK 17 · CHECK 26 · 시퀀스 11 · HNSW 2(valid).
+  2-4 추가: 테이블 `vuln_cases`(자산×취약점당 1행, 처리 상태·기한)·`vuln_case_history`·`vuln_case_responses`(덧붙이기만), 정책 `deadline_policy`·`deadline_settings`(감사), 공통 규칙 함수 `fn_flow_rule`, 동작 함수 `fn_vcase_*`(svc_api 만), 기한 잡 함수 3개(svc_deadline 만), `asset_vulnerabilities.status` 에 `FALSE_POSITIVE`, `event_cases` 기한 컬럼, `alert_log` 종류 `DEADLINE_DIGEST`. 구조는 `RUN_ORDER.md` 「취약점 처리 흐름 + 처리 기한 (2-4)」.
   2-3 추가: 테이블 `event_cases`(이벤트당 1행, 처리 상태)·`event_case_history`(덧붙이기만), `responses.app_user_id`·`client_request_id`(staff_id NULL 허용, 둘 중 하나 필수), 동작 함수 `fn_case_*`(svc_api 만 EXECUTE), 상태 동기화·담당자 자격 트리거. 구조는 `RUN_ORDER.md` 「이벤트 처리 흐름 (2-3)」.
   2-1 추가: 테이블 `app_users`·`app_sessions`, RLS 테이블 4(asset_vulnerabilities 추가), svc_api 정책 4 · asset_vulnerabilities 기존 role 정책 5, 함수 `fn_app_session_user` 등 9, 감사 체인 잠금·archive 보호 트리거. 구조는 `RUN_ORDER.md` 「사용자·권한 구조」.
 - 데이터(전환 직후 = Homebrew 최종 덤프): `security_events` 3,759(`[SIM]` 3,717 / 실제 42) · `responses` 1,137 · `event_threat_matches` PAST_EVENT 11,245 / THREAT_REPORT 98 · `audit_log` 8,768(해시체인 0행) · `vulnerabilities` NVD 12 / SCAN 14 / MANUAL 2 · `job_runs` 1,649행(그림자 운영 기록을 옮김).
@@ -44,20 +45,22 @@ _최종 갱신: 2026-12-27 23:55 KST (2-3: 이벤트 처리 흐름 V054 반영. 
 | synth | 25분(:00 :25 :50) | svc_event_ingest |
 | healthcheck | 30분 | svc_healthcheck |
 | refresh_risk | 매시 05분 | svc_maintenance |
+| deadline_refresh | 매시 35분 | svc_deadline (위험 수용 만료·기한 다시 맞춤, 2-4) |
 | archive_audit · purge_job_runs · purge_auth_events | 03:00 · 03:10 · 03:20 | svc_maintenance |
 | backup (pg_dump → 맥 폴더 `db_backups/container/`) | 03:30 | svc_backup |
 | auditverify | 04:00 | svc_auditverify |
 | nvd_sync · epss · nvd_watch | 04:30 · 05:00 · 05:15 | svc_nvd · svc_epss · svc_nvd |
+| deadline_digest | 09:00 | svc_deadline (처리 기한 요약 Discord 1건, 해당 없으면 안 보냄, 2-4) |
 | (backup 컨테이너) pgbackrest_full · diff · check · pitr_drill | 일 02:00 · 월~토 02:00 · 매시 20분 · 일 01:20 | svc_pgbackrest |
 | (두 컨테이너) **catchup** — 밀린 일일·주간 잡 1번씩 | 10분 | 판정 svc_jobmon(읽기), 실행은 각 잡 role |
-- **밀린 잡 자동 실행(1-6)**: 맥이 잠들거나 꺼져 놓친 일일·주간 잡(위 표의 03:00~05:15 잡, full·diff·drill)을 깨어난 뒤 10분 안에 1번씩 돌린다. 예정 시각은 crontab 에서만 읽고,
+- **밀린 잡 자동 실행(1-6)**: 맥이 잠들거나 꺼져 놓친 일일·주간 잡(위 표의 03:00~05:15 잡·deadline_digest, full·diff·drill)을 깨어난 뒤 10분 안에 1번씩 돌린다. 예정 시각은 crontab 에서만 읽고,
   재시도는 1시간 간격·예정당 3번, 외부 잡은 네트워크 확인 뒤. 밀린 실행은 `job_runs.message` 첫 줄 `[catchup] 예정 …`. 끄기 `CATCHUP_DISABLED=1`. 세부 `RUN_ORDER.md` 「밀린 잡 자동 실행」.
 - 같은 잡은 동시에 하나만(`run_job.sh` 잡별 잠금, 겹치면 건너뜀·기록 없음).
 - 12-25 23:10 첫 자동 실행: 밀려 있던 8개 전부 exit 0.
 
 ### 4. 안전장치
 - **인증·전송**: 컨테이너 `pg_hba` 는 `local`·`hostssl` 만 scram-sha-256, 비SSL `host` 는 reject, `ssl=on`. 클라이언트는 `verify-full`(개발용 자체 서명 CA, `deploy/certs/`). superuser 는 `postgres` 하나(`summer` 는 NOSUPERUSER NOLOGIN).
-- **최소권한**: 로그인 가능한 서비스 role 13개(V039~V043) — 잡마다 다른 role, 비밀번호는 compose `secrets:` 파일로만(이미지·`docker inspect` 환경변수에 없음). 대시보드는 읽기 전용 `svc_dashboard`.
+- **최소권한**: 로그인 가능한 서비스 role 14개(V039~V043, 2-4 `svc_deadline` V055 — 함수 3개 EXECUTE 만) — 잡마다 다른 role, 비밀번호는 compose `secrets:` 파일로만(이미지·`docker inspect` 환경변수에 없음). 대시보드는 읽기 전용 `svc_dashboard`.
   API 용 `svc_api`(업무 조회, 앱 사용자 기준 RLS)·`svc_auth`(로그인·세션)는 2-2B 에서 비밀번호 설정 — **`secrets/pgpass_api` 에만**(다른 서비스 role 의 `secrets/pgpass` 와 섞지 않음), `api` 컨테이너만 받는다.
 - **앱 사용자 확인**: 토큰 원문은 저장하지 않고 sha256 만. API 는 `set_config('app.session', 토큰, true)` 만 넘기고 DB 가 사용자를 찾는다 — 무효면 업무 데이터 0건. DEPT_USER 는 자기 부서만, 자산 IP 는 안 보임.
   2-2A 부터 DB 가 미사용 30분·최대 8시간·2단계(ADMIN·ANALYST 필수, 켠 사람 필수)·임시 비밀번호를 강제. 계정별 5회 실패 → 15분 잠금(주소별은 기록만). 인증 기록 `auth_events` 추가만·1년 보존, 없는 아이디는 HMAC 만.
@@ -65,20 +68,22 @@ _최종 갱신: 2026-12-27 23:55 KST (2-3: 이벤트 처리 흐름 V054 반영. 
 - **API 서버(2-2B)**: 토큰은 서버 측 바인드 파라미터(`pg_stat_activity` 에 `$1` 만), 요청 하나 = 트랜잭션 하나, 풀 반납 때 신원 확인·롤백. 비밀번호 argon2id·12자 이상·흔한 것·아이디 포함 거부,
   없는 아이디도 같은 시간·문구. 쿠키 `__Host-sid`(Secure·HttpOnly·SameSite=Strict), 2단계·비밀번호 변경 때 새 토큰, 쓰기 요청 CSRF(HMAC + Origin). 허용 Host 하나, 본문 64 KiB,
   CSP(JS 없음)·nosniff·frame-ancestors none·no-store·`Referrer-Policy: same-origin`(2-2 수정 — `no-referrer` 는 모든 폼 403), 요청 로그는 경로·상태만, CSRF·Origin 거부는 종류만 기록. API 문서는 ADMIN 로그인 뒤 자체 표(외부 CDN 없음). 비밀 파일 목록·복구는 `RUN_ORDER.md` 「API 서버」.
-- **헬스체크**(container 모드, 30분): backup·jobs(17개 잡)·wal_archive·extension·fresh_sim·fresh_match·fresh_epss·audit_chain — **12-27 23:42 8개 전부 OK**(2-3 배포 뒤).
+- **헬스체크**(container 모드, 30분): backup·jobs(19개 잡)·wal_archive·extension·fresh_sim·fresh_match·fresh_epss·audit_chain — **12-28 00:30:10 부터 8개 전부 OK**(2-4 배포 뒤. 00:30:00 한 번 새 잡 기록 없음 FAIL — 히스토리 2-4).
   맥에서 접속 설정 없이(또는 잠긴 옛 DB 로) 돌리면 헬스체크·바깥 감시 모두 점검·알림 전에 거부(`db_target_guard.py`, 2-3). 알림은 하루 1회 + 복구 1회(`logs/healthcheck_state.json`, `alert_log` HEALTH).
   깨어난 직후 60분은 오래된 항목만 SKIP(재개 시각 = `job_runs` 15분 이상 공백 뒤 첫 실행). 실패·기록 없음은 유예 없이 FAIL.
-- **바깥 감시** dockerwatch(launchd 5분): docker·containers(**api 포함 5개**)·scheduler(alertpoll 10분)·disk — 12-27 23:43 4개 OK.
+- **바깥 감시** dockerwatch(launchd 5분): docker·containers(**api 포함 5개**)·scheduler(alertpoll 10분)·disk — 12-28 00:30 4개 OK.
 - **백업 2중**: pgBackRest(WAL 연속 보관 + full `20261225-000759F` 전환 직후, aes-256-cbc) / pg_dump 사본 `db_backups/container/`(700·600, 00:10 29,977,729 B). 전환 원본 `db_backups/cutover_20261225/`(덤프 + 지문 + SHA256SUMS, 400) 영구 보관.
-- **PITR 드릴**: 전환 직후 최신 시점 복원으로 새 DB 내용 확인 — RTO 2.0초, RPO≈3초, 해시체인·vector·HNSW·마이그레이션 OK. 주간 정기(일 01:20). 12-27 23:44(2-3 배포 뒤) OK, RTO 2.0초.
+- **PITR 드릴**: 전환 직후 최신 시점 복원으로 새 DB 내용 확인 — RTO 2.0초, RPO≈3초, 해시체인·vector·HNSW·마이그레이션 OK. 주간 정기(일 01:20). 12-28 00:30(2-4 배포 뒤, 마이그레이션 55개) OK, RTO 2.0초, RPO≈26초.
 - **해시체인**: `fn_verify_audit_chain()` 0행 — 매일 auditverify + 30분 헬스체크. 2-1 부터: 보관 테이블까지 하나의 체인, 새 행(v2)에 앱 사용자 포함, 동시 쓰기는 체인 잠금으로 직렬화, 사람용 role 의 `audit_log`·`audit_log_archive` 직접 쓰기 권한 없음, archive 는 보관 함수만 쓸 수 있음.
 - **이벤트 처리(2-3)**: 처리 상태는 DB 함수로만 바뀌고(svc_api 는 표·상태 직접 쓰기 없음) 함수가 세션 사용자·역할·담당 여부·상태·버전을 확인한다. HIGH·CRITICAL 은 조치·제안한 사람이 아닌 다른 ADMIN·ANALYST 가 종료, 위험 수용은 ADMIN 만, 부서 담당자 조치 건은 반드시 확인 절차.
   `security_events.status` 는 처리 상태와 다르게 바꿀 수 없다(트리거). 이력은 덧붙이기만, 변경은 감사 로그에 실제 사용자로.
+- **취약점 처리·기한(2-4)**: 취약점도 같은 규칙. `asset_vulnerabilities.status` 는 처리 상태에서만 나온다(직접 바꾸면 거부) — 고치지 않은 건을 PATCHED 로 둘 수 없다. 위험 수용은 ADMIN 이 90일 안 만료일을 정하고, 지나면 자동으로 다시 열린다.
+  기한은 정책 표 한 곳, 줄어들기만, 재발견으로 늘어나지 않음. 나중 점검에 안 나와도 자동으로 닫지 않는다. 요약 알림은 IP 없이 하루 1건.
 - **테스트 격리**: pytest 는 `scripts/run_tests.sh` → 일회용 `db-test` 에서만(conftest 가 `cluster_name` 확인).
 
 ### 5. 테스트 · CI
-- pytest **523개**(`run_tests.sh`) — **2-3 `tests/test_event_cases_db.py` 35개**(4역할 × 10동작 × 5상태 표·HIGH 규칙·재배정 우회·동시·재전송·담당자 변경·중복 순환·상태 동기화·합성 생성 회귀·감사)·**`tests/test_api_cases.py` 9개**·`tests/test_db_target_guard.py` 5개, **실제 브라우저 `tests/test_api_browser.py` 2개**(Playwright Chromium, 2-2 수정), 2-1 `tests/test_app_auth.py` 88개, 2-2A `tests/test_auth_db.py` 130개(V052 9개 포함), **2-2B `tests/test_api.py` 39개**(로그인·잠금·만료·세션 고정·2단계 우회·코드 재사용·역할 4종 × API 표·IDOR·IP·CSRF·Host·크기·SQL 주입·오류 내용·동시 요청·pg_stat_activity·첫 관리자 스크립트, API 전용 스크래치 DB `security_db_pytest_api`).
-- CI(`migrate-check.yml`, 매 push): 자체 DB 이미지 빌드 → 워커 이미지 빌드 + 점검(`ci_worker_smoke.sh`) → **API 이미지 빌드** → **pip-audit**(API lock 은 실패 처리, 워커 lock 은 경고) → 빈 DB 에 V001~최신 → `미적용 0 · drift 0` → **API 컨테이너 스모크(`ci_api_smoke.sh`)** → pytest(브라우저 시험용 Chromium 설치 포함). 최근 성공 run 52124828818(`c161d97`, 2-3) — 523 passed, 스모크 통과, pip-audit API 0건·워커 1건(pillow, 경고).
+- pytest **568개**(`run_tests.sh`) — **2-4 `tests/test_vuln_cases_db.py` 36개**(4역할 × 10동작 × 5상태 표·이벤트 규칙 회귀·재발견·기한·EPSS 0.9499/0.95·줄이기만·KST 자정·적용 전 항목·만료·요약·svc_deadline)·**`tests/test_api_vulns.py` 9개**(흐름·오류·위험 수용 날짜·필터·집계 범위·동시·잡 스크립트), 2-3 `tests/test_event_cases_db.py` 35개(4역할 × 10동작 × 5상태 표·HIGH 규칙·재배정 우회·동시·재전송·담당자 변경·중복 순환·상태 동기화·합성 생성 회귀·감사)·**`tests/test_api_cases.py` 9개**·`tests/test_db_target_guard.py` 5개, **실제 브라우저 `tests/test_api_browser.py` 2개**(Playwright Chromium, 2-2 수정), 2-1 `tests/test_app_auth.py` 88개, 2-2A `tests/test_auth_db.py` 130개(V052 9개 포함), **2-2B `tests/test_api.py` 39개**(로그인·잠금·만료·세션 고정·2단계 우회·코드 재사용·역할 4종 × API 표·IDOR·IP·CSRF·Host·크기·SQL 주입·오류 내용·동시 요청·pg_stat_activity·첫 관리자 스크립트, API 전용 스크래치 DB `security_db_pytest_api`).
+- CI(`migrate-check.yml`, 매 push): 자체 DB 이미지 빌드 → 워커 이미지 빌드 + 점검(`ci_worker_smoke.sh`) → **API 이미지 빌드** → **pip-audit**(API lock 은 실패 처리, 워커 lock 은 경고) → 빈 DB 에 V001~최신 → `미적용 0 · drift 0` → **API 컨테이너 스모크(`ci_api_smoke.sh`)** → pytest(브라우저 시험용 Chromium 설치 포함). 최근 성공 run 52124828818(`c161d97`, 2-3) — 523 passed(2-4 CI 는 히스토리 2-4), 스모크 통과, pip-audit API 0건·워커 1건(pillow, 경고).
 - CI·pytest 가 대신하지 않는 검증: `RUN_ORDER.md` 「CI 에서 빠지는 검증」.
 
 ### 6. 완료된 기능 (누적)
@@ -95,6 +100,7 @@ _최종 갱신: 2026-12-27 23:55 KST (2-3: 이벤트 처리 흐름 V054 반영. 
   - **2-1 사용자·권한 DB**(2026-12-26): 사용자·세션 테이블, 세션 토큰 → 사용자 → svc_api RLS, asset_vulnerabilities RLS, 감사 로그 앱 사용자·동시성·보관 체인·직접 쓰기 제거.
   - **2-2A 로그인 DB**(2026-12-26): 부서 role 우회 제거·NOLOGIN, app_users 조회 제한, 세션 만료(30분·8시간), 2단계(암호문·재사용 차단·복구 코드 해시), 계정 잠금, 인증 기록, 사용자 관리 함수. 보완 V052: 2단계 코드 무제한 시도 차단, 잠겨도 인증 세션 유지.
   - **2-3 이벤트 처리**(2026-12-27): 배정·스스로 맡기·조치 시작·조치 등록·완료 요청·종료 제안·종료·바로 종료·돌려보내기·다시 열기(V054 + JSON API), 상세에 처리 상태·이력·지금 할 수 있는 동작, 목록 필터. 헬스체크·바깥 감시 엉뚱한 DB 거부, `api_admin.py` 대소문자 겹침 안내.
+  - **2-4 취약점 처리·기한**(2026-12-28): 자산×취약점 처리 흐름(V055 + API), 재발견 규칙, 처리 기한(취약점 날짜·이벤트 시각, EPSS 반영, 줄이기만), 위험 수용 만료, 처리 현황 집계, 기한 잡 2개·요약 알림.
   - **2-2B API 서버**(2026-12-26): `api` 컨테이너(로그인·2단계 QR·복구 코드·비밀번호 변경·내 세션·사용자 관리·자산/이벤트/취약점 조회·관리자 전용 문서), 첫 관리자·복구 스크립트 `api_admin.py`, 인증 기록 정리 잡, V053.
 
 ### 7. 알려진 한계
@@ -112,8 +118,11 @@ _최종 갱신: 2026-12-27 23:55 KST (2-3: 이벤트 처리 흐름 V054 반영. 
   - Docker 로그인 항목: 12-25 23:20 무렵 `osascript` 목록에 Docker 있음(12-25 00:00 에는 없었음). `sfltool` 로 활성 여부는 다시 확인 못 함 — 다음 재시동 뒤 확인.
 - **백업이 같은 맥에 있음** — pgBackRest 저장소·pg_dump 사본·DB 가 같은 디스크. 맥이 고장 나면 함께 잃는다. 암호 키 `secrets/pgbackrest_cipher` 도 같은 맥(비밀번호 관리자 보관 필요). → 원격 저장소(repo2).
 - **실제 데이터 수집 없음** — 실제 이벤트 42건은 마이그레이션으로 넣은 것, 나머지는 합성(`[SIM]` 3,717). KISA 스캐너는 수동. → **3단계**
-- **이벤트 처리는 JSON API 만** — 화면은 2-5. 지금은 `/docs` 를 보고 API 로 부른다. 기존 이벤트 1,173건(조치 중 579·종료 594)은 담당자·종료 사유 없이 `legacy` 로 옮겼다(지어내지 않음).
+- **이벤트·취약점 처리는 JSON API 만** — 화면은 2-5. 지금은 `/docs` 를 보고 API 로 부른다. 기존 이벤트 1,173건(조치 중 579·종료 594)은 담당자·종료 사유 없이 `legacy` 로 옮겼다(지어내지 않음).
   대시보드는 아직 공유 비밀번호 1개(bcrypt 해시) + `svc_dashboard` 고정 — API 로그인과 연결은 2-3 이후.
+- **취약점의 자산이 바뀌는 경우는 다루지 않음** — `asset_vulnerabilities.asset_id` 를 바꾸는 경로가 없다는 전제(처리 건 키가 자산×취약점). 생기면 처리 건을 옮기는 규칙이 필요하다.
+- **취약점 '나중 점검에 없음'은 참고만** — 점검이 그 항목을 실제로 봤는지(점검 범위)는 모른다. 자동으로 닫지 않고 상세에 날짜만 보여 준다.
+- **요약 알림 시각은 맥이 깨어 있을 때** — 09:00 에 잠들어 있으면 깨어난 뒤 catchup 이 보낸다(하루 1건은 그대로).
 - **API 비밀 파일이 DB 와 같은 맥** — `secrets/api_mfa_key`(TOTP 비밀키 암호화 키)를 잃으면 전원 2단계 재등록, DB 와 키를 함께 잃으면 암호문만 남는다. 사용자가 비밀번호 관리자에 사본을 둬야 한다.
 - **주소별 로그인 제한 없음** — 컨테이너 안에서는 모든 요청이 Docker 게이트웨이 주소로 보여 계정별 잠금만 건다(주소별은 기록만). 127.0.0.1 에만 열려 있어 지금은 맥 안의 프로그램만 시도할 수 있다.
   비밀번호 해시는 동시 4개·연결 64개로 묶었지만 요청을 많이 보내 CPU 를 쓰게 하는 것은 막지 못한다.
@@ -129,13 +138,83 @@ _최종 갱신: 2026-12-27 23:55 KST (2-3: 이벤트 처리 흐름 V054 반영. 
 | 단계 | 내용 |
 |---|---|
 | 1. 운영 기반 | ✅ 완료(2026-12-25) — 7일 뒤 정리 후보는 `RUN_ORDER.md` 「최종 전환 (1-5B)」 |
-| 2. API·사용자 | 진행 중 — 2-1 사용자·권한 DB ✅ · 2-2A 로그인 DB ✅ · 2-2B API 서버 ✅(2026-12-26) · 2-3 이벤트 처리 ✅(2026-12-27). 다음 2-4 취약점 처리·기한(지시 대기). 계획 `reports/prompts/2-0_2단계_계획.md`, `2-3_이벤트처리.md` |
+| 2. API·사용자 | 진행 중 — 2-1 사용자·권한 DB ✅ · 2-2A 로그인 DB ✅ · 2-2B API 서버 ✅(2026-12-26) · 2-3 이벤트 처리 ✅(2026-12-27) · 2-4 취약점 처리·기한 ✅(2026-12-28). 다음 2-5 화면(지시 대기). 계획 `reports/prompts/2-0_2단계_계획.md`, `2-4_취약점처리_기한.md` |
 | 3. 실제 데이터 수집 | edr-agent 연동, 스캐너 결과 수집, 표준 스키마 정규화·중복 제거 |
 | 4. 규모·품질 | 대용량 부하 테스트, 파티셔닝 재설계, RLS 성능, 테스트 확대, 의존성 취약점 검사, 위협 모델링 |
 
 ---
 
 ## 히스토리
+
+### 2026-12-28 KST — 2단계(2-4): 취약점 처리 흐름 + 처리 기한 (V055)
+
+지시서 `reports/prompts/2-4_취약점처리_기한.md`(계획 `2-0_2단계_계획.md`).
+**결과: V055 + API + 기한 잡 2개. db-test 에서 pytest 568개(새 45개) 통과 → 운영 백업 → 운영 덤프 복원본 예행연습(위험 점수·대시보드 뷰 8개·표 해시 전후 같음) → 운영(5434) 적용 00:29:06~07 →
+`api`·`scheduler`·`dashboard` 재시작. 운영 관리자 계정·세션·2단계는 건드리지 않았고 로그인하지 않았다. 운영 이벤트·취약점으로 시험하지 않았다.**
+
+#### 사용자 결정
+- (지시서) 상태 5개·확인 규칙은 이벤트와 같게, 단위는 자산×취약점. 수정 종료 뒤 다시 발견 → 자동으로 다시 열림. 기한 표(취약점 7/30/90/180일, 이벤트 1/3/7/14일), EPSS ≥ 0.95 한 등급 위. 위험 수용은 ADMIN 이 90일 안 날짜, 지나면 다시 열림.
+- (이번 라운드에 물어봄) **기존 위험 수용 3건(CRITICAL 2·MEDIUM 1)은 만료일 기록이 없다 → 적용일 + 90일(2027-03-28)**, 이력 `LEGACY_EXPIRY_SET`.
+
+#### 한 것
+- **V055**(1,395줄, db-test 0.08초·예행연습 0.5초·운영 1초 안):
+  - 정책 `deadline_policy`(종류×등급 → 기간)·`deadline_settings`(EPSS 기준 0.95, 위험 수용 최대 90일, 임박 24시간) — 감사 트리거, TRUNCATE 거부, 바꾸는 API 없음.
+  - 공통 규칙 함수 `fn_flow_rule`: 2-3 `fn_case_rule` 본문을 그대로 옮기고 `fn_case_rule` 은 같은 서명의 껍데기로(필요한 값만 계산). 이벤트 허용 표가 그대로인지 시험으로 확인.
+  - `vuln_cases`(키 asset_id·vuln_id): 상태·담당자·확인 종류·종료 사유·위험 수용 만료일·종료 때 관측값·`first_seen_on`·`cycle_opened_at`·`due_date`·근거 등급·EPSS 반영 여부·마지막 발견. 이력·조치는 덧붙이기만.
+  - `asset_vulnerabilities.status` 는 처리 상태에서 계산(동기화 트리거), 다른 값으로 직접 바꾸면 55000. 새 점검 회차(`scan_run_id` 변경) 행은 상태를 건드리지 않고 재발견 규칙을 탄다.
+  - 재발견: 수정 → 다시 열림 / 오탐 → 관측값 같으면 유지·바뀌면 다시 열림 / 위험 수용 → 유지 / 열린 상태 → 기한 그대로·마지막 발견만.
+  - 기한: 취약점은 KST 날짜(그날 끝까지), 이벤트는 시각. 등급·EPSS(`nvd_cve_details`) 변경 → `min(지금, 바뀐 날 + 짧은 기간)`, 줄었을 때만 이력. 종료 이력에 `on_time`.
+  - 이벤트: `event_cases` 에 `has_deadline`·`cycle_opened_at`·`due_at` 등. 새 실제 이벤트(OPEN 으로 들어온 것)만 기한, `[SIM]`·V055 이전·흐름 밖은 없음. 다시 열면 새 회차.
+  - 잡 함수: `fn_deadline_refresh()`(만료 + 줄이기 재확인), `fn_deadline_digest_claim(limit)`·`fn_deadline_digest_mark(id, channels)` — role `svc_deadline`(이 3개만).
+  - 기존 데이터: 열린 33건 → 신규(적용일부터, 기한 2027-01-04~06-26), 수정 5건·위험 수용 3건 → 종료 `legacy`.
+- **API**(`api/app/routes_vulns.py`): 취약점 동작 10개 + 배정 후보, 상세(`case.deadline`·`scan.not_in_later_scan_since`·이력·조치·`allowed_actions`), 목록 `/vulnerability-cases`(상태·담당·확인 대기·기한·등급·출처·자산·부서),
+  집계 `/stats/cases`(이벤트·취약점 각각 상태별·부서별·초과·임박·준수율, 볼 수 있는 범위만). 이벤트 목록·상세에 기한 필드와 `deadline` 필터. `routes_cases.py` 의 404 문구를 호출별로.
+- **가져오기**: `import_kisa_results.py` 가 이제 상태를 바꾸지 않는다(관측값·회차·날짜만) — 재발견 판단은 DB.
+- **잡**: `scripts/deadline_job.py`(refresh / digest), crontab 매시 35분·09:00, `run_job.sh`·`healthcheck.py` `JOB_PERIODS`·`catchup.sh` `TARGETS`(digest 는 외부 접속 확인 뒤)·`bootstrap_role_passwords.py`.
+- 문서: `RUN_ORDER.md` 「취약점 처리 흐름 + 처리 기한 (2-4)」(흐름 차이·재발견 표·기한 표·규칙·조회·잡·끄는 법·role 비밀번호), 잡·role 표에 행 추가. `sql/schema_dump.sql` 갱신.
+
+#### 지시서와 다르게 하거나 직접 정한 것 (이유)
+| 무엇 | 이유 |
+|---|---|
+| 오탐 종료는 `asset_vulnerabilities.status = 'FALSE_POSITIVE'`(새 값) | 지시서 "고치지 않은 것을 PATCHED 로 두지 않는다". 위험 점수·대시보드는 OPEN 만 세므로 숫자는 같다(예행연습 확인) |
+| 기한 근거 등급은 우리 `vulnerabilities.severity` | NVD 등급은 없는 항목(SCAN·MANUAL)이 있고, 화면·위험 점수도 이 값을 쓴다 |
+| 위험 수용 만료일은 **종료(또는 바로 종료) 때 ADMIN 이 함께** 정함, 내일 ~ 오늘+90일(KST) | 제안자는 ANALYST 일 수 있어 날짜 결정은 승인하는 ADMIN 몫. 오늘 날짜는 당일 만료라 거부 |
+| 만료로 다시 열린 건의 새 회차 = 만료 시각(다음 날 00:00 KST) | 잡이 늦게 돌아도 기한이 밀리지 않게(지시서 "늦게 돌아도 맞게") |
+| 요약 키는 KST 날짜 `digest:YYYY-MM-DD`, 어느 채널로도 못 보냈으면 다음 실행 때 다시 보냄(exit 1) | 하루 1건이면서 Discord 장애로 하루를 통째로 잃지 않게. 해당 없으면 `alert_log` 에도 안 남김 |
+| `asset_vulnerabilities.detected_date` 는 가져오기 때마다 그날(사실상 마지막 발견일) | 원래 동작 그대로 둠. 처음 발견일은 `vuln_cases.first_seen_on` 으로 따로 |
+| 이벤트 기한은 들어온 시각(`now()`)부터, 처음부터 OPEN 이 아닌 이벤트는 기한 없음 | 이벤트 `detected_at` 은 수집기가 넣는 값이라 과거일 수 있다. 흐름 밖에서 들어온 건(스크립트 입력)은 처리 대상이 아님 |
+| `deadline_digest` 를 catchup 의 외부 접속 잡으로(discord.com 확인) | 네트워크 없을 때 실패 횟수를 쓰지 않게 — 다른 외부 잡과 같은 방식 |
+| 자산×취약점의 `asset_id` 변경은 다루지 않음 | 바꾸는 경로가 없다. 「알려진 한계」에 적음 |
+
+#### 시험 — db-test 568 passed(기존 523 + 45)
+- `test_vuln_cases_db.py` 36: 4역할 × 10동작 × 5상태 표(이벤트와 같은 기대 함수) + 상태 값 일치, 이벤트 규칙 회귀(공통 함수), 다른 부서·세션 없음 404, HIGH·CRITICAL 다른 사람 종료, 부서 담당자 조치 → 확인 절차, 위험 수용 ADMIN 만·날짜 없음·오늘·과거·91일·수정에 날짜 거부, 중복 사유 없음,
+  오탐 → FALSE_POSITIVE·위험 점수에서 빠짐, 버전 충돌·재전송·직접 쓰기 거부(svc_api·security_admin 의 어긋난 상태), 자동 해제 2가지, 표시 이름 범위,
+  재발견 4가지 + 같은 회차 재입력 무변화 + 옛 가져오기 모양, 나중 점검에 없음(닫지 않음), 등급별 기한 4, EPSS 0.9499/0.95 × 4등급, 줄이기만·EPSS 오르내림 이력 1번·min 규칙, KST 자정 경계(세션 UTC), 다시 열기 회차·배정은 기한 그대로·on_time 참/거짓,
+  적용 전 항목은 적용일부터(초과 0)·기존 위험 수용 +90일, 이벤트 기한(SIM·흐름 밖·옛 이벤트 없음, 등급 변경 줄이기만, 종료 on_time, 다시 열기), 만료(23:59:59 아직·다음 날·5일 늦게 같은 회차·두 번 0), 요약(없음·하루 1건·급한 순·IP 없음·못 보냄 재시도), svc_deadline 권한·거부 6, 정책 변경 감사·svc_api 거부, 감사 체인·실제 사용자, 상태 불일치·누락 0.
+- `test_api_vulns.py` 9: 전체 흐름(부서 담당자·재전송), 오류 코드·위험 수용 날짜 문구, 목록 필터·이벤트 기한 필드, **집계: 다른 부서 초과 1건 → 관리자 +1·부서 담당자 그대로·부서 목록에 자기 부서만**, 동시 claim 200 1·409 2, 저장 글자 원문 JSON·문서 경로, 잡 스크립트(가짜 notify — 실제 Discord 안 보냄): 없음·하루 1건·IP 없음·못 보냄 재시도·refresh 두 번.
+- 기존 시험 수정: `test_catchup.py` 기대 잡 목록에 `deadline_digest`(외부 접속 확인 4개).
+
+#### 운영 적용 (5434) — 12-28 00:27~00:41
+1. 백업: pgBackRest diff `20261227-043132F_20261228-002756D` exit 0, pg_dump `security_db_20261228_002757.dump`(31,159,887 B) exit 0.
+2. 예행연습: db-test 에 V001~V054 로 role 시드 → 그 덤프 복원(54·1·0) → V055 0.5초, 검증절 운영과 같은 값. **뷰 8개(`vw_asset_risk_score`·`vw_priority_vulnerabilities` 등 대시보드가 읽는 것 전부) md5 전후 같음**, `mv_asset_risk_score`·`asset_vulnerabilities`·`security_events`·`responses`·`event_cases`·세션·2단계·인증 기록 해시 같음, 사용자 표는 운영(적용 전)과 같음. 체인 0. 초과 0·24시간 안 0, 첫 요약 `nothing`. db-test 정리.
+3. 운영 `migrate.py up` 00:29:06~07 → 55 · 0 · 0. 검증절: 불일치 0·누락 0, 분포 신규 33 / 수정 legacy 5 / 위험 수용 legacy 3(2027-03-28), 이벤트 기한 0/3,881, EXECUTE svc_api t f · svc_deadline f t · svc_dashboard f f, svc_api 직접 쓰기 전부 f, 체인 0.
+4. `svc_deadline` 비밀번호: `secrets/pgpass`(localhost:5434 줄)·`secrets/roles_container_db_svc_deadline_20261228.txt`(600)에만, 화면 출력 없음. `secrets/pgpass_container` 에 db:5432 그 한 줄만 덧붙임(다른 줄 그대로). 로그인·`fn_deadline_refresh()` 확인.
+5. 이미지 다시 빌드(api, worker) → `api`·`scheduler`·`dashboard` 만 재시작(00:29:50 무렵), 모두 healthy.
+6. 확인: `deadline_refresh` {expired 0, shortened 0} · `deadline_digest` **nothing — 보내지 않음**(오래된 데이터로 알림 쏟아지지 않음), healthcheck 00:30:10·00:30:18 **8개 OK**(jobs 19개), 바깥 감시 00:30:28 4개 OK, synth·threatlink·alertpoll exit 0,
+   **최신 시점 드릴**(pg_switch_wal 뒤 00:30:43) OK — 마이그레이션 55개, 체인 0, RTO 2.0초, RPO≈26초. API healthz 200 · 대시보드 200 · API 로그 오류 0 · 상태 불일치 0 · 체인 0 · 사용자 표 변경 없음 · 처리 이력 0행(운영 데이터로 시험하지 않음).
+
+#### 생긴 일 — 재시작 직후 healthcheck FAIL·복구 알림 1쌍
+- scheduler 가 00:30:00 에 다시 올라오자 정기 healthcheck 가 **새 잡 두 개의 첫 실행 기록이 생기기 전에** 돌아 `jobs: deadline_refresh·deadline_digest 실행 기록 없음` FAIL → Discord 알림 1건, 00:30:10 다음 실행에서 복구 알림 1건(`alert_log` HEALTH 2행).
+  같은 00:30:00 에 catchup 이 `deadline_digest` 를 "어제 09:00 밀린 실행"으로 한 번 돌렸다(새 잡은 기록이 없어 밀린 것으로 본다 — 결과 nothing, 보낸 것 없음).
+- 데이터·서비스 영향 없음. 다음부터는 새 잡을 넣고 재시작하면 healthcheck 전에 손으로 한 번 돌린다 — `RUN_ORDER.md` 2-4 절에 적음.
+
+#### CI
+- (push 뒤 기록)
+
+#### 남은 것
+- 화면(2-5): 취약점·이벤트 처리 버튼(`allowed_actions`), 기한·초과 표시, 위험 수용 날짜 입력, 집계. 조치·사유 글자는 반드시 이스케이프.
+- 기한 연장 기능 없음(지시서). 정책 변경은 postgres 로 `deadline_policy` UPDATE(감사 남음).
+- 첫 실제 요약은 초과·임박 건이 생겨야 나간다(지금 가장 이른 기한 2027-01-04, 그날 끝 01-05 00:00 → 24시간 안에 드는 01-04 09:00 요약부터).
 
 ### 2026-12-27 KST — 2단계(2-3): 이벤트 배정·조치·확인·종료 흐름 (V054)
 지시: `reports/prompts/2-3_이벤트처리.md`(사용자 결정 2026-12-26). 범위는 DB·JSON API 만(화면 2-5, 취약점·기한 2-4).

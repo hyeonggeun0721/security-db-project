@@ -86,6 +86,7 @@ SERVICE_ROLES = [
     "svc_backup",        # V041 pg_dump 전용(1-4 pgBackRest 전까지)
     "svc_pgbackrest",    # V042 pgBackRest 전용(backup 컨테이너, 유닉스 소켓)
     "svc_dashboard",     # V043 SOC 대시보드 읽기 전용(dashboard 컨테이너)
+    "svc_deadline",      # V055 처리 기한 잡(위험 수용 만료·요약 알림)
 ]
 
 DB_NAME = os.environ.get("PGDATABASE", "security_db")

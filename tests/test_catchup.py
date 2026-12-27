@@ -23,7 +23,7 @@ CATCHUP = ROOT / "scripts" / "catchup.sh"
 WORKER_CRONTAB = ROOT / "deploy" / "worker" / "crontab"
 BACKUP_CRONTAB = ROOT / "deploy" / "backup" / "crontab"
 TARGETS = ("archive_audit", "purge_job_runs", "purge_auth_events", "backup", "auditverify", "nvd_sync", "epss", "nvd_watch",
-           "pgbackrest_full", "pgbackrest_diff", "pitr_drill")
+           "deadline_digest", "pgbackrest_full", "pgbackrest_diff", "pitr_drill")
 
 # 2026-12-23 수 / 12-26 토 / 12-27 일 / 12-28 월 (KST)
 WED = "2026-12-23"
@@ -98,7 +98,8 @@ def test_weekday_schedules_from_backup_crontab(scratch_db):
 
 def test_only_this_containers_crontab_jobs(scratch_db):
     assert set(plan(WORKER_CRONTAB, f"{WED} 12:00+09")) == {
-        "archive_audit", "purge_job_runs", "purge_auth_events", "backup", "auditverify", "nvd_sync", "epss", "nvd_watch"}
+        "archive_audit", "purge_job_runs", "purge_auth_events", "backup", "auditverify", "nvd_sync", "epss", "nvd_watch",
+        "deadline_digest"}
     assert set(plan(BACKUP_CRONTAB, f"{WED} 12:00+09")) == {"pgbackrest_full", "pgbackrest_diff", "pitr_drill"}
 
 
@@ -106,7 +107,8 @@ def test_order_backup_first_then_crontab_and_drill_before_full(scratch_db):
     r = subprocess.run(["bash", str(CATCHUP), "plan", str(WORKER_CRONTAB), "--now", f"{WED} 12:00+09"],
                        capture_output=True, text=True, env=_env(), timeout=60)
     assert [ln.split("|")[0] for ln in r.stdout.splitlines()] == [
-        "backup", "archive_audit", "purge_job_runs", "purge_auth_events", "auditverify", "nvd_sync", "epss", "nvd_watch"]
+        "backup", "archive_audit", "purge_job_runs", "purge_auth_events", "auditverify", "nvd_sync", "epss", "nvd_watch",
+        "deadline_digest"]
     r = subprocess.run(["bash", str(CATCHUP), "plan", str(BACKUP_CRONTAB), "--now", f"{WED} 12:00+09"],
                        capture_output=True, text=True, env=_env(), timeout=60)
     assert [ln.split("|")[0] for ln in r.stdout.splitlines()] == ["pitr_drill", "pgbackrest_full", "pgbackrest_diff"]
@@ -195,7 +197,7 @@ def _run(tmp_path, crontab, now, extra=None):
 def test_run_executes_each_missed_job_once_in_order(jr, tmp_path):
     jr("archive_audit", f"{WED} 03:00+09")
     jobs, lines, _ = _run(tmp_path, WORKER_CRONTAB, f"{WED} 12:00+09")
-    assert jobs == ["backup", "purge_job_runs", "purge_auth_events", "auditverify", "nvd_sync", "epss", "nvd_watch"]
+    assert jobs == ["backup", "purge_job_runs", "purge_auth_events", "auditverify", "nvd_sync", "epss", "nvd_watch", "deadline_digest"]
     assert all(ln.split()[1] == "catchup" for ln in lines)          # run_job.sh 에 밀린 실행임을 알린다
     assert lines[0].endswith(f"{WED} 03:30")
 
@@ -211,7 +213,7 @@ def test_run_skips_full_covered_diff(jr, tmp_path):
 def test_run_defers_external_jobs_without_network(jr, tmp_path):
     jobs, _, out = _run(tmp_path, WORKER_CRONTAB, f"{WED} 12:00+09", {"CATCHUP_NETCHECK_CMD": "false"})
     assert jobs == ["backup", "archive_audit", "purge_job_runs", "purge_auth_events", "auditverify"]
-    assert out.count("접속 안 됨") == 3
+    assert out.count("접속 안 됨") == 4                                            # nvd_sync·epss·nvd_watch·deadline_digest
 
 
 def test_run_disabled_switch(jr, tmp_path):
@@ -223,7 +225,7 @@ def test_crontab_is_the_only_source_of_times():
     """시각을 코드에 따로 적지 않는다 — 스크립트·SQL 에 crontab 의 시:분 표기가 없어야 한다"""
     for f in (ROOT / "scripts" / "catchup.sh", ROOT / "scripts" / "catchup_plan.sql"):
         text = f.read_text()
-        for hhmm in ("03:30", "04:30", "05:15", "02:00", "01:20"):
+        for hhmm in ("03:30", "04:30", "05:15", "02:00", "01:20", "09:00"):
             assert hhmm not in text, f"{f.name} 에 {hhmm}"
 
 

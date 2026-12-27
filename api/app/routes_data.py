@@ -1,4 +1,4 @@
-"""JSON: 자산·이벤트·취약점 **조회**(이벤트 처리 쓰기는 routes_cases.py, 취약점은 2-4). 어떤 행이 보이는지는 DB 의 RLS(svc_api 정책)가 정한다 —
+"""JSON: 자산·이벤트·취약점 **조회**(이벤트 처리 쓰기는 routes_cases.py, 취약점 처리·기한 집계는 routes_vulns.py). 어떤 행이 보이는지는 DB 의 RLS(svc_api 정책)가 정한다 —
 여기서는 부서 조건을 붙이지 않는다. 자산 IP 는 fn_api_asset_ip()(부서 담당자에게는 NULL), 취약점 기준 정보는
 fn_api_vulnerabilities()(V053, 부서 담당자에게는 자기 자산과 연결된 것만).
 SQL 문장은 고정 조각만 이어 붙이고 값은 모두 바인드 파라미터로 넘긴다."""
@@ -79,8 +79,12 @@ def asset_vulnerabilities(asset_id: int, request: Request, s: Session = Depends(
             raise ApiError(404, "not_found", "자산이 없습니다.")
         cur.execute("""
             SELECT av.vuln_id, av.detected_date, av.status, av.observed_detail,
-                   v.cve_id, v.finding_ref, v.source, v.severity, v.cvss_score, v.description, v.remediation
+                   v.cve_id, v.finding_ref, v.source, v.severity, v.cvss_score, v.description, v.remediation,
+                   c.state AS case_state, c.version AS case_version,
+                   CASE WHEN c.state <> 'CLOSED' THEN c.due_date END AS due_date,
+                   c.state <> 'CLOSED' AND fn_vuln_due_end(c.due_date) <= now() AS overdue, c.accepted_until
             FROM asset_vulnerabilities av LEFT JOIN fn_api_vulnerabilities() v ON v.vuln_id = av.vuln_id
+                 LEFT JOIN vuln_cases c ON c.asset_id = av.asset_id AND c.vuln_id = av.vuln_id
             WHERE av.asset_id = %s ORDER BY v.cvss_score DESC NULLS LAST, av.vuln_id""", (asset_id,))
         return {"items": cur.fetchall()}
 
@@ -88,8 +92,14 @@ def asset_vulnerabilities(asset_id: int, request: Request, s: Session = Depends(
 _EVENT_FROM = ("security_events e JOIN assets a ON a.asset_id = e.asset_id "
                "LEFT JOIN event_cases c ON c.event_id = e.event_id")
 _EVENT_SELECT = ("SELECT e.event_id, e.asset_id, a.asset_name, a.department, e.vuln_id, e.event_type, e.severity, "
-                 "e.detected_at, e.status, e.description, c.state AS case_state, c.assignee_user_id, c.version AS case_version "
+                 "e.detected_at, e.status, e.description, c.state AS case_state, c.assignee_user_id, c.version AS case_version, "
+                 # 기한(2-4): 기한이 없는 건은 has_deadline=false, due_at·overdue·due_soon 은 null
+                 "c.has_deadline, CASE WHEN c.has_deadline THEN c.due_at END AS due_at, "
+                 "CASE WHEN c.has_deadline THEN c.state <> 'CLOSED' AND c.due_at <= now() END AS overdue, "
+                 "CASE WHEN c.has_deadline THEN c.state <> 'CLOSED' AND c.due_at > now() "
+                 "     AND c.due_at <= now() + fn_deadline_due_soon() END AS due_soon "
                  "FROM " + _EVENT_FROM)
+_DEADLINE_COLS = ("has_deadline", "due_at", "overdue", "due_soon")
 CaseState = Literal["NEW", "ASSIGNED", "IN_PROGRESS", "PENDING_REVIEW", "CLOSED"]
 
 
@@ -105,8 +115,18 @@ def events(request: Request, s: Session = Depends(deps.require_user),
            assignee: str | None = Query(None, pattern=r"^(me|none|[1-9][0-9]{0,17})$",
                                         description="me(나) · none(담당자 없음) · 사용자 번호"),
            pending_review: bool = False,
+           deadline: Literal["overdue", "due_soon", "none", "any"] | None = Query(
+               None, description="overdue(기한 초과) · due_soon(24시간 안) · none(기한 없음) · any(기한 있음)"),
            page: int = Query(1, ge=1, le=10_000), page_size: int = Query(50, ge=1, le=MAX_PAGE_SIZE)):
     where, args = [], []
+    if deadline == "overdue":
+        where.append("c.has_deadline AND c.state <> 'CLOSED' AND c.due_at <= now()")
+    elif deadline == "due_soon":
+        where.append("c.has_deadline AND c.state <> 'CLOSED' AND c.due_at > now() AND c.due_at <= now() + fn_deadline_due_soon()")
+    elif deadline == "none":
+        where.append("NOT coalesce(c.has_deadline, false)")
+    elif deadline == "any":
+        where.append("c.has_deadline")
     if pending_review:
         case_state = "PENDING_REVIEW" if case_state in (None, "PENDING_REVIEW") else "__none__"
     if case_state == "__none__":
@@ -152,7 +172,7 @@ def event(event_id: int, request: Request, s: Session = Depends(deps.require_use
         row = cur.fetchone()
         if row is None:
             raise ApiError(404, "not_found", "이벤트가 없습니다.")
-        for k in ("case_state", "assignee_user_id", "case_version"):
+        for k in ("case_state", "assignee_user_id", "case_version", *_DEADLINE_COLS):   # 상세는 case.deadline 에
             row.pop(k)
         row.update(routes_cases.case_detail(cur, event_id))
     return row

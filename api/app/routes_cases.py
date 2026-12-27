@@ -50,13 +50,18 @@ _MESSAGES: dict[str, tuple[int, str, str]] = {
     "duplicate_self": (400, "invalid_input", "자기 자신을 원본으로 할 수 없습니다."),
     "duplicate_not_found": (400, "invalid_input", "원본 이벤트가 없습니다."),
     "duplicate_cycle": (400, "invalid_input", "원본을 따라가면 이 이벤트로 돌아옵니다(순환)."),
+    # 취약점 위험 수용(2-4)
+    "accept_until_required": (400, "invalid_input", "위험 수용은 끝나는 날짜(accept_until)가 필요합니다."),
+    "accept_until_past": (400, "invalid_input", "위험 수용 끝 날짜는 내일 이후여야 합니다."),
+    "accept_until_too_far": (400, "invalid_input", "위험 수용은 오늘부터 90일 안의 날짜까지만 정할 수 있습니다."),
+    "accept_until_unexpected": (400, "invalid_input", "끝 날짜는 위험 수용으로 종료할 때만 넣습니다."),
 }
 _BY_STATE = {"42501": (403, "forbidden", "권한이 없습니다."), "55000": (409, "invalid_state", "지금 상태에서는 할 수 없는 동작입니다."),
              "22023": (400, "invalid_input", "입력값이 올바르지 않습니다."), "P0002": (404, "not_found", "이벤트가 없습니다."),
              "EV409": (409, "version_conflict", "다른 사람이 먼저 바꿨습니다. 새로 불러온 뒤 다시 하세요.")}
 
 
-def _db_error(e: psycopg.Error) -> ApiError | None:
+def _db_error(e: psycopg.Error, not_found: str = "이벤트가 없습니다.") -> ApiError | None:
     st = e.sqlstate or ""
     if st not in _BY_STATE:
         return None
@@ -64,16 +69,18 @@ def _db_error(e: psycopg.Error) -> ApiError | None:
     status, err, msg = _MESSAGES.get(code, _BY_STATE[st])
     if status != _BY_STATE[st][0]:                 # 코드와 분류가 어긋나면 분류를 믿는다
         status, err, msg = _BY_STATE[st]
+    if status == 404:
+        msg = not_found
     return ApiError(status, err, msg)
 
 
-def call(request: Request, s: Session, sql: str, args: tuple):
+def call(request: Request, s: Session, sql: str, args: tuple, not_found: str = "이벤트가 없습니다."):
     try:
         with request.app.state.db.api_tx(s.token) as cur:
             cur.execute(sql, args)
             return cur.fetchone()
     except psycopg.Error as e:
-        mapped = _db_error(e)
+        mapped = _db_error(e, not_found)
         if mapped is None:
             raise
         raise mapped from None
@@ -199,6 +206,19 @@ def assignees(event_id: int, request: Request, s: Session = Depends(deps.require
 # ---------------------------------------------------------------------------
 # 조회용 도우미 (routes_data 가 씀)
 # ---------------------------------------------------------------------------
+def event_deadline(cur, c) -> dict | None:
+    """이벤트 기한(2-4). 기한이 없는 건([SIM]·V055 이전·흐름 밖)은 None — 목록·상세에서 '기한 없음'으로 구분된다."""
+    if not c["has_deadline"]:
+        return None
+    cur.execute("SELECT now() AS now, fn_deadline_due_soon() AS soon")
+    t = cur.fetchone()
+    closed = c["state"] == "CLOSED"
+    return {"due_at": c["due_at"], "cycle_opened_at": c["cycle_opened_at"], "basis_severity": c["due_severity"],
+            "overdue": (not closed) and c["due_at"] <= t["now"],
+            "due_soon": (not closed) and t["now"] < c["due_at"] <= t["now"] + t["soon"],
+            "met": (c["closed_at"] <= c["due_at"]) if closed and c["closed_at"] else None}
+
+
 def names(cur, ids) -> dict[int, str]:
     ids = sorted({i for i in ids if i is not None})
     if not ids:
@@ -213,11 +233,12 @@ def person(n: dict[int, str], uid):
 
 def case_detail(cur, event_id: int) -> dict:
     cur.execute("SELECT state, assignee_user_id, review_kind, proposed_reason, proposed_by, close_reason, duplicate_of, "
-                "closed_by, closed_at, legacy, version, updated_at FROM event_cases WHERE event_id = %s", (event_id,))
+                "closed_by, closed_at, legacy, version, updated_at, has_deadline, cycle_opened_at, due_at, due_severity "
+                "FROM event_cases WHERE event_id = %s", (event_id,))
     c = cur.fetchone()
     cur.execute("SELECT history_id, occurred_at, actor_user_id, action, from_state, to_state, from_assignee, to_assignee, "
-                "reason_code, note, duplicate_of, response_id, severity FROM event_case_history WHERE event_id = %s "
-                "ORDER BY history_id", (event_id,))
+                "reason_code, note, duplicate_of, response_id, severity, due_at, on_time FROM event_case_history "
+                "WHERE event_id = %s ORDER BY history_id", (event_id,))
     hist = cur.fetchall()
     cur.execute("SELECT response_id, staff_id, app_user_id, action_taken, action_date, status FROM responses "
                 "WHERE event_id = %s ORDER BY action_date, response_id", (event_id,))
@@ -233,9 +254,9 @@ def case_detail(cur, event_id: int) -> dict:
         case = {**{k: c[k] for k in ("state", "review_kind", "proposed_reason", "close_reason", "duplicate_of",
                                       "closed_at", "legacy", "version", "updated_at")},
                 "assignee": person(n, c["assignee_user_id"]), "proposed_by": person(n, c["proposed_by"]),
-                "closed_by": person(n, c["closed_by"])}
+                "closed_by": person(n, c["closed_by"]), "deadline": event_deadline(cur, c)}
     history = [{**{k: h[k] for k in ("history_id", "occurred_at", "action", "from_state", "to_state", "reason_code",
-                                       "note", "duplicate_of", "response_id", "severity")},
+                                       "note", "duplicate_of", "response_id", "severity", "due_at", "on_time")},
                 "actor": person(n, h["actor_user_id"]), "from_assignee": person(n, h["from_assignee"]),
                 "to_assignee": person(n, h["to_assignee"])} for h in hist]
     responses = [{**{k: r[k] for k in ("response_id", "staff_id", "action_taken", "action_date", "status")},

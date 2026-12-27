@@ -39,6 +39,9 @@ case "$JOB" in
     purge_job_runs) ROLE=svc_maintenance;  LIMIT=300;  CMD=(psql -X -q -v ON_ERROR_STOP=1 -Atc "SELECT 'purged=' || fn_purge_job_runs()") ;;
     # 인증 기록 1년 + 만료·폐기 30일 지난 세션(2-2B, V050)
     purge_auth_events) ROLE=svc_maintenance; LIMIT=300; CMD=(psql -X -q -v ON_ERROR_STOP=1 -Atc "SELECT 'purged=' || fn_purge_auth_events()") ;;
+    # 처리 기한(2-4, V055): 매시 위험 수용 만료·기한 재확인 / 매일 요약 1건(scripts/deadline_job.py)
+    deadline_refresh) ROLE=svc_deadline; LIMIT=300; CMD=("$PY" "$S/deadline_job.py" refresh) ;;
+    deadline_digest)  ROLE=svc_deadline; LIMIT=300; CMD=("$PY" "$S/deadline_job.py" digest) ;;
     # --- backup 컨테이너(1-4, deploy/backup/crontab): pgBackRest 는 설정 파일의 pg1-user(svc_pgbackrest)로 접속 ---
     pgbackrest_full)  ROLE=svc_pgbackrest; LIMIT=7200; CMD=(pgbackrest --stanza=security_db --type=full backup) ;;
     pgbackrest_diff)  ROLE=svc_pgbackrest; LIMIT=3600; CMD=(pgbackrest --stanza=security_db --type=diff backup) ;;
@@ -75,7 +78,7 @@ export PGHOST="${PGHOST:-db}" PGPORT="${PGPORT:-5432}" PGDATABASE="${PGDATABASE:
 export PGSSLMODE=verify-full PGSSLROOTCERT="${PGSSLROOTCERT:-/run/app/ca.crt}" PGPASSFILE="${PGPASSFILE:-/run/app/pgpass}"
 export PGUSER="$ROLE" PGCONNECT_TIMEOUT=10
 export SYNTH_DB_USER="$ROLE" THREATLINK_DB_USER="$ROLE" EPSS_DB_USER="$ROLE" NVD_DB_USER="$ROLE" \
-       HEALTHCHECK_DB_USER="$ROLE" AUDITVERIFY_DB_USER="$ROLE" KISA_IMPORT_DB_USER="$ROLE" \
+       HEALTHCHECK_DB_USER="$ROLE" AUDITVERIFY_DB_USER="$ROLE" KISA_IMPORT_DB_USER="$ROLE" DEADLINE_DB_USER="$ROLE" \
        ALERTPOLL_DB_USER=svc_alertpoll                    # auditverify 가 손상 시 부르는 alert_poller 는 svc_alertpoll
 export BACKUP_DIR="${BACKUP_DIR:-/backups}"
 

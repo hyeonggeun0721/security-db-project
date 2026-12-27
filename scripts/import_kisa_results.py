@@ -7,8 +7,10 @@ import_kisa_results.py — KISA 취약점 스캐너(kisa_scanner.py) JSON 리포
       · vulnerabilities  : source='SCAN', finding_ref='KISA-U-##', cve_id=NULL
                            (KISA 중요도 → severity/환산 cvss_score. 아래 매핑)
       · scan_runs        : 스캔 1회 실행 메타(호스트/시각/root/집계)
-      · asset_vulnerabilities : 스캔 대상 asset ↔ vulnerabilities 연결(status='OPEN'),
-                                scan_run_id + observed_detail(그 호스트의 현재 설정값)
+      · asset_vulnerabilities : 스캔 대상 asset ↔ vulnerabilities 연결(새 연결은 status='OPEN'),
+                                scan_run_id + observed_detail(그 호스트의 현재 설정값).
+                                이미 있는 연결의 상태는 바꾸지 않는다 — 재발견 규칙은 DB(V055 트리거)가 적용.
+                                더는 발견되지 않은 항목도 자동으로 닫지 않는다(API 가 '마지막 점검에서 안 나옴'으로만 보여 줌).
   - "점검불가"/"양호" 는 DB 에 넣지 않고 로그(reports/kisa_scans/import_<ts>.log)에만 남긴다.
 
 KISA 중요도(상/중/하) → severity / 환산 cvss_score  (V030 주석과 동일):
@@ -188,9 +190,10 @@ def main():
                 "INSERT INTO asset_vulnerabilities "
                 "(asset_id, vuln_id, detected_date, status, scan_run_id, observed_detail) "
                 "VALUES (%s, %s, CURRENT_DATE, 'OPEN', %s, %s) "
+                # 상태는 건드리지 않는다(2-4, V055): 새 점검 회차(scan_run_id)가 들어오면 DB 가 재발견 규칙을 적용한다 —
+                # 조치 완료 → 다시 열기, 오탐 → 유지(관측값이 달라졌으면 다시 열기), 위험 수용 → 유지, 처리 중 → 기한 그대로.
+                # detected_date 는 '마지막으로 발견된 날'. 최초 발견·기한 시작은 vuln_cases 가 따로 가진다.
                 "ON CONFLICT (asset_id, vuln_id) DO UPDATE SET "
-                "  status = CASE WHEN asset_vulnerabilities.status = 'PATCHED' THEN 'OPEN' "
-                "                ELSE asset_vulnerabilities.status END, "
                 "  detected_date = CURRENT_DATE, scan_run_id = EXCLUDED.scan_run_id, "
                 "  observed_detail = EXCLUDED.observed_detail",
                 (asset_id, vuln_id, scan_run_id, r.get("current_setting")))

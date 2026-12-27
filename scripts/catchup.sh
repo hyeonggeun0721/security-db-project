@@ -11,7 +11,7 @@
 #   - 순서: crontab 순서, 단 CATCHUP_FIRST(backup·pitr_drill)를 맨 앞 — pg_dump 백업을 먼저,
 #     pitr_drill 은 full 전에(1-5 보완: 하루치 WAL 을 재생하는 드릴을 full 직전에). full 이 밀렸으면 diff 는 따로 안 돌림.
 #   - 재시도: 밀린 실행이 실패하면 1시간 뒤, 예정 1회당 3번까지. 그 뒤는 헬스체크 FAIL 알림에 맡긴다.
-#   - 외부 수집 잡(nvd_sync·epss·nvd_watch)은 먼저 접속을 확인하고, 안 되면 시도 횟수를 쓰지 않고 다음 확인으로 미룬다.
+#   - 외부로 나가는 잡(nvd_sync·epss·nvd_watch·deadline_digest)은 먼저 접속을 확인하고, 안 되면 시도 횟수를 쓰지 않고 다음 확인으로 미룬다.
 #   - 실행은 run_job.sh 로(RUN_KIND=catchup → job_runs.message 가 '[catchup]' 로 시작). 잡별 잠금은 run_job.sh 가 한다.
 #   - DB 는 svc_jobmon(job_runs 조회만 — V041)으로 읽는다. 새 권한·비밀번호 없음.
 #
@@ -41,7 +41,7 @@ case "$MODE" in plan|run) ;; *) usage ;; esac
 DIR="$(cd "$(dirname "$0")" && pwd)"
 PLAN_SQL="$DIR/catchup_plan.sql"
 RUN_JOB="${CATCHUP_RUN_JOB:-$DIR/run_job.sh}"
-TARGETS="archive_audit purge_job_runs purge_auth_events backup auditverify nvd_sync epss nvd_watch pgbackrest_full pgbackrest_diff pitr_drill"
+TARGETS="archive_audit purge_job_runs purge_auth_events backup auditverify nvd_sync epss nvd_watch deadline_digest pgbackrest_full pgbackrest_diff pitr_drill"
 FIRST="${CATCHUP_FIRST:-backup pitr_drill}"
 TZ_NAME="${TZ:-Asia/Seoul}"
 LOCK_DIR="${RUN_JOB_LOCK_DIR:-/tmp/run_job_locks}"
@@ -51,6 +51,7 @@ net_host() {
     case "$1" in
         nvd_sync|nvd_watch) echo services.nvd.nist.gov ;;
         epss)               echo api.first.org ;;
+        deadline_digest)    echo discord.com ;;           # 요약 알림(2-4) — 보낼 곳에 닿을 때 돌린다
         *)                  echo "" ;;
     esac
 }

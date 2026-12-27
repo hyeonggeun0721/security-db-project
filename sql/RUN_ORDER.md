@@ -416,6 +416,65 @@ docker compose logs --tail 50 api             # 요청 로그: 메서드 경로 
 - `responses.staff_id` 는 이제 NULL 가능 — 직원(`staff_id`) 또는 앱 사용자(`app_user_id`) 중 하나는 있어야 한다. 합성 생성기는 예전처럼 직원으로 넣는다.
 - 시험: `tests/test_event_cases_db.py`(4역할 × 10동작 × 5상태 표 등), `tests/test_api_cases.py`.
 
+## 취약점 처리 흐름 + 처리 기한 (2-4) — V055, `api/app/routes_vulns.py`, `scripts/deadline_job.py`, 2026-12-28
+
+**단위는 자산 × 취약점**(`vuln_cases`, `asset_vulnerabilities` 1행당 1행). 상태 5개·동작 10개·누가 무엇을 은 위 2-3 표와 **같다**
+(두 흐름이 같은 규칙 함수 `fn_flow_rule` 을 쓴다). API 는 `POST /api/v1/assets/{asset_id}/vulnerabilities/{vuln_id}/…`(assign·claim·start·responses·
+request-review·propose-close·close·close-now·send-back·reopen), 함수는 `fn_vcase_*`. 다른 점:
+| | 이벤트 | 취약점 |
+|---|---|---|
+| 종료 사유 | 수정·오탐·중복·위험 수용 | 수정·오탐·위험 수용 (중복 없음) |
+| `asset_vulnerabilities.status` | — | 종료+수정 → `PATCHED`, 종료+위험 수용 → `ACCEPTED_RISK`, 종료+오탐 → **`FALSE_POSITIVE`(새 값)**, 그 밖 → `OPEN`. DB 가 맞춰 두고, 다른 값으로 직접 바꾸면 거부(55000) |
+| 위험 수용 | ADMIN 만 | ADMIN 만 + **만료일 `accept_until` 필수**(내일 ~ 오늘+90일, KST). 지나면 자동으로 다시 열림 |
+
+**다시 발견될 때**(KISA 가져오기가 새 점검 회차 `scan_run_id` 로 같은 항목을 넣을 때 — 가져오기는 이제 상태를 건드리지 않는다)
+| 지금 | 결과 | 이력 |
+|---|---|---|
+| 종료(수정) | 다시 열림(신규, 새 기한) | `AUTO_REOPEN redetected_after_fix` |
+| 종료(오탐), 관측값 같음 | 그대로 | `REDETECTED false_positive_kept` |
+| 종료(오탐), 관측값 바뀜 | 다시 열림 | `AUTO_REOPEN redetected_detail_changed` |
+| 종료(위험 수용) | 그대로(만료일까지) | `REDETECTED risk_accepted_kept` |
+| 열린 상태 | 그대로 — **기한을 늘리지 않음**, 마지막 발견 시각만 | 없음 |
+- 같은 회차를 다시 넣으면 아무 일도 없다. 나중 점검에 안 나와도 **자동으로 닫지 않는다** — 상세 `scan.not_in_later_scan_since` 로만 보여 준다.
+
+**처리 기한** — 정책은 `deadline_policy`·`deadline_settings` 한 곳(바꾸면 `audit_log`, 바꾸는 API 없음 — postgres 로만)
+| 등급 | 취약점(날짜) | 이벤트(시각) |
+|---|---|---|
+| CRITICAL | 7일 | 1일 |
+| HIGH | 30일 | 3일 |
+| MEDIUM | 90일 | 7일 |
+| LOW | 180일 | 14일 |
+- 취약점: 회차 시작일(KST) + 기간의 **그날 끝(다음 날 00:00 KST)까지**. EPSS 백분위 **≥ 0.95** 면 한 등급 위 기한(CRITICAL 은 7일 그대로). 등급은 우리 `vulnerabilities.severity`.
+- 이벤트: 들어온 시각 + 기간. **`[SIM]` 이벤트, V055 이전 이벤트, 처음부터 흐름 밖(OPEN 아님)으로 들어온 이벤트는 기한 없음**(`has_deadline=false`).
+- 회차: 처음 열릴 때·다시 열릴 때 새로 센다. 배정·재배정·돌려보내기·재발견으로는 바뀌지 않는다. 처음 발견일(`first_seen_on`)은 따로 남는다.
+- 등급·EPSS 가 바뀌면 **줄어들기만**: min(지금 기한, 바뀐 날 + 짧은 기간). 실제로 줄었을 때만 이력 `DEADLINE_SHORTENED`. 늘어나지 않는다.
+- 종료하면 이력에 `on_time`(기한 안에 끝냈는지)이 남는다 — 통계의 준수율.
+- 위험 수용 만료: 만료일 다음 날 00:00 KST 를 새 회차 시작으로 다시 열림(`AUTO_REOPEN risk_acceptance_expired`). 잡이 늦게 돌아도 같은 시각으로 센다.
+- V055 적용 때 있던 열린 취약점 33건은 **적용일부터** 센다(시드 데이터 발견일 기준이면 전부 초과). 기존 위험 수용 3건은 만료일 기록이 없어 **적용일 + 90일(2027-03-28)**로 정했다(사용자 결정, 이력 `LEGACY_EXPIRY_SET`).
+- 기한 연장 기능은 없다.
+
+**조회**
+- `GET /api/v1/vulnerability-cases?state=&assignee=me|none|<id>&pending_review=&deadline=overdue|due_soon&severity=&source=&asset_id=&department=`
+- `GET /api/v1/assets/{a}/vulnerabilities/{v}` — `case.deadline{due_date, due_at, period_days, basis_severity, epss_bump, overdue, due_soon, met}`, `scan`, `history`, `responses`, `allowed_actions`
+- 이벤트 목록·상세에 `has_deadline`·`due_at`·`overdue`·`due_soon`, 목록 필터 `deadline=overdue|due_soon|none|any`. `/assets/{id}/vulnerabilities` 에 처리 상태·기한.
+- `GET /api/v1/stats/cases?sim=all|exclude&days=` — 이벤트·취약점 각각 상태별·부서별·초과·임박·준수율. **볼 수 있는 범위로만** 센다(DEPT_USER 는 자기 부서).
+
+**잡** (role `svc_deadline` — 세 함수 EXECUTE 만, 테이블 직접 권한 없음, 연결 2 · 60s)
+| 잡 | 주기 | 하는 일 |
+|---|---|---|
+| deadline_refresh | 매시 35분 | 위험 수용 만료 처리 + 열린 건 기한 다시 맞춤(줄이기만) |
+| deadline_digest | 매일 09:00 (밀리면 catchup) | refresh 후 요약 1건: 초과·24시간 안 건수 + 급한 순 5건(번호·자산 이름·등급·기한, IP 없음). **해당 없으면 보내지 않고 기록도 없음.** 하루 1건(`alert_log` `DEADLINE_DIGEST`, 키 `digest:<KST 날짜>`). 어느 채널로도 못 보냈으면 exit 1 이고 다음 실행 때 다시 보냄 |
+```
+docker compose exec -u app scheduler /app/scripts/run_job.sh deadline_refresh
+docker compose exec -u app scheduler /app/scripts/run_job.sh deadline_digest
+```
+- **끄기**: `deploy/worker/crontab` 의 두 줄을 주석 처리 → `docker compose build scheduler && docker compose up -d --no-deps scheduler`, 그리고 `scripts/healthcheck.py` `JOB_PERIODS`·`scripts/catchup.sh` `TARGETS` 에서도 빼야 FAIL·밀린 실행이 안 생긴다.
+  기한 계산 자체(트리거)는 DB 안이라 잡을 꺼도 계속된다 — 만료 처리와 알림만 멈춘다.
+- role 비밀번호(처음 한 번): `bootstrap_role_passwords.py --roles svc_deadline --pgpass-file secrets/pgpass --pgpass-host localhost --pgpass-port 5434 --save-to-file secrets/<파일> --no-print`
+  → `--derive-pgpass localhost:5434 db:5432 --derive-roles svc_deadline --derive-out <임시>` 의 그 줄만 `secrets/pgpass_container` 에 덧붙임(파일 전체를 다시 만들지 않는다).
+- 새 잡을 넣고 scheduler 를 다시 띄우면 **첫 실행 기록이 생기기 전에 healthcheck 가 돌면 `jobs` FAIL** 이 한 번 난다 — 다시 띄운 직후 두 잡을 손으로 한 번 돌린다(2-4 적용 때 FAIL·복구 알림 1쌍이 나감).
+- 시험: `tests/test_vuln_cases_db.py`(4역할 × 10동작 × 5상태 표, 재발견, 기한·EPSS 경계·KST 자정, 만료·요약), `tests/test_api_vulns.py`(흐름·집계 범위·잡 스크립트, 가짜 notify).
+
 ## 순서·의존성 표
 
 | V### | 파일 | 구분 | 선행 의존 |
@@ -906,6 +965,7 @@ RLS 테이블은 BYPASSRLS 대신 role 별 정책(`p_events_svc_*`, `p_assets_sv
 | `svc_kisa_import` | `import_kisa_results.py` | assets(id·name), scan_runs, vulnerabilities, asset_vulnerabilities | assets INSERT(5컬럼), scan_runs·vulnerabilities·asset_vulnerabilities INSERT/UPDATE(필요 컬럼) + 시퀀스 | — | 2 · 60s |
 | `security_manager` (V004) | 사람용(1-5 부터 대시보드는 svc_dashboard) | 대시보드 테이블·뷰 전부 SELECT | audit_log INSERT ⚠️(V014 설계 — 대시보드에는 불필요, 회수 후보) | — | 15 · 30s |
 | `svc_dashboard` (V043) | SOC 대시보드 컨테이너 `soc_dashboard.py` | security_events(6컬럼)·responses(2)·vulnerabilities(2)·audit_log(6, 해시·변경값 제외)·threat_reports(3)·event_threat_matches(3)·nvd_watch_candidates(6) + 뷰 5개 | **없음** (+ `default_transaction_read_only=on`) | fn_cvss_band, fn_severity_rank (뷰 안 함수는 조회 role 기준 검사) | 5 · 30s |
+| `svc_deadline` (V055) | 기한 잡 `deadline_job.py` | — | — | fn_deadline_refresh, fn_deadline_digest_claim, fn_deadline_digest_mark (SECURITY DEFINER) | 2 · 60s |
 
 - 모든 서비스 role 은 다른 테이블 쓰기·DELETE·DDL·감사로그 수정·role 생성이 거부된다(`tests/test_service_roles.py`, V039 검증절 20건).
 - 비밀번호는 마이그레이션에 넣지 않는다. 설정·갱신:
@@ -957,6 +1017,7 @@ docker compose restart db                       # 시작 명령이 deploy/certs 
 | synth | `*/25` (:00 :25 :50) | svc_event_ingest | launchd 1500초 간격의 근사 — 25·25·10분, 시간당 3회(launchd 2.4회) |
 | healthcheck | 30분 | svc_healthcheck | `HEALTHCHECK_MODE=container` — launchd 대신 `jobs` 점검(job_runs) |
 | refresh_risk | 매시 05분 | svc_maintenance | `fn_refresh_risk_score()` — pg_cron 이 없어 그동안 미실행 |
+| deadline_refresh | 매시 35분 | svc_deadline | 위험 수용 만료·기한 다시 맞춤(2-4) |
 | archive_audit | 03:00 | svc_maintenance | `fn_archive_audit_log(interval '1 year')` — V014 기본값 |
 | purge_job_runs | 03:10 | svc_maintenance | `fn_purge_job_runs()` — job_runs 90일 보존(V041) |
 | purge_auth_events | 03:20 | svc_maintenance | `fn_purge_auth_events()` — 인증 기록 1년·끝난 세션 30일(V050, 2-2B) |
@@ -965,6 +1026,7 @@ docker compose restart db                       # 시작 명령이 deploy/certs 
 | nvd_sync | 04:30 | svc_nvd | epss 보다 먼저(PENDING 정리 순서). NVD 를 기다리는 동안 DB 트랜잭션을 열어 두지 않는다(2-2B — idle_in_transaction 1분에 끊기던 것) |
 | epss | 05:00 | svc_epss | |
 | nvd_watch | 05:15 | svc_nvd | 지금까지 수동이던 것 |
+| deadline_digest | 09:00 | svc_deadline | 처리 기한 요약 알림(2-4). 해당 없으면 안 보냄, 하루 1건 |
 
 ### 기동 / 확인
 ```
