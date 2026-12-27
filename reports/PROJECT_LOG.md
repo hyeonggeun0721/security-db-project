@@ -78,7 +78,7 @@ _최종 갱신: 2026-12-27 23:55 KST (2-3: 이벤트 처리 흐름 V054 반영. 
 
 ### 5. 테스트 · CI
 - pytest **523개**(`run_tests.sh`) — **2-3 `tests/test_event_cases_db.py` 35개**(4역할 × 10동작 × 5상태 표·HIGH 규칙·재배정 우회·동시·재전송·담당자 변경·중복 순환·상태 동기화·합성 생성 회귀·감사)·**`tests/test_api_cases.py` 9개**·`tests/test_db_target_guard.py` 5개, **실제 브라우저 `tests/test_api_browser.py` 2개**(Playwright Chromium, 2-2 수정), 2-1 `tests/test_app_auth.py` 88개, 2-2A `tests/test_auth_db.py` 130개(V052 9개 포함), **2-2B `tests/test_api.py` 39개**(로그인·잠금·만료·세션 고정·2단계 우회·코드 재사용·역할 4종 × API 표·IDOR·IP·CSRF·Host·크기·SQL 주입·오류 내용·동시 요청·pg_stat_activity·첫 관리자 스크립트, API 전용 스크래치 DB `security_db_pytest_api`).
-- CI(`migrate-check.yml`, 매 push): 자체 DB 이미지 빌드 → 워커 이미지 빌드 + 점검(`ci_worker_smoke.sh`) → **API 이미지 빌드** → **pip-audit**(API lock 은 실패 처리, 워커 lock 은 경고) → 빈 DB 에 V001~최신 → `미적용 0 · drift 0` → **API 컨테이너 스모크(`ci_api_smoke.sh`)** → pytest(브라우저 시험용 Chromium 설치 포함). 최근 성공 run 51899865035(`4f08a0a`, 2-2 수정) — 474 passed, 스모크 통과, pip-audit API 0건·워커 1건(pillow, 경고). 2-3 의 CI 결과는 히스토리 2-3 항목.
+- CI(`migrate-check.yml`, 매 push): 자체 DB 이미지 빌드 → 워커 이미지 빌드 + 점검(`ci_worker_smoke.sh`) → **API 이미지 빌드** → **pip-audit**(API lock 은 실패 처리, 워커 lock 은 경고) → 빈 DB 에 V001~최신 → `미적용 0 · drift 0` → **API 컨테이너 스모크(`ci_api_smoke.sh`)** → pytest(브라우저 시험용 Chromium 설치 포함). 최근 성공 run 52124828818(`c161d97`, 2-3) — 523 passed, 스모크 통과, pip-audit API 0건·워커 1건(pillow, 경고).
 - CI·pytest 가 대신하지 않는 검증: `RUN_ORDER.md` 「CI 에서 빠지는 검증」.
 
 ### 6. 완료된 기능 (누적)
@@ -181,6 +181,10 @@ _최종 갱신: 2026-12-27 23:55 KST (2-3: 이벤트 처리 흐름 V054 반영. 
 3. 운영 `migrate.py up` → 적용 54 · 미적용 0 · drift 0, 검증절 같은 값, 해시체인 0, 사용자 1(관리자 계정·세션·2단계는 건드리지 않음, 로그인하지 않음).
 4. 이미지 다시 빌드(api, worker) → `api`·`scheduler`·`dashboard` 만 재시작, 모두 healthy.
 5. 확인: 헬스체크 8개 OK · 바깥 감시(launchd 와 같은 설정) 4개 OK · 설정 없이 실행 → 거부 exit 2 · 5432(잠긴 옛 DB) → 거부 exit 2 · synth(OPEN 1건 생성 → 처리 건 자동 생성)·threatlink·alertpoll exit 0 · pitr_drill OK(RPO≈193초, RTO 2.0초) · 대시보드 200 · API healthz 200 · 상태 불일치 0 · 처리 건 누락 0 · 처리 이력 0행(운영 이벤트로 시험하지 않음).
+
+#### CI
+- run **52124828818**(`c161d97`) **성공**, 6분 53초(14:44:47Z~14:51:40Z) — pytest **523 passed**, API 컨테이너 스모크 통과,
+  pip-audit API lock 0건 · 워커 lock 1건(pillow, 경고 — 고친 판 없음), 빈 DB 에 V001~V054 재현.
 
 #### 남은 것
 - 화면(2-5): `allowed_actions` 로 버튼을 그리고, 조치·사유 글자는 반드시 이스케이프(`test_stored_text_is_not_executed` 의 이벤트로 확인).
