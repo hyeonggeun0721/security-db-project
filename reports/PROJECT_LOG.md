@@ -83,7 +83,7 @@ _최종 갱신: 2026-12-28 00:45 KST (2-4: 취약점 처리 흐름 + 처리 기�
 
 ### 5. 테스트 · CI
 - pytest **568개**(`run_tests.sh`) — **2-4 `tests/test_vuln_cases_db.py` 36개**(4역할 × 10동작 × 5상태 표·이벤트 규칙 회귀·재발견·기한·EPSS 0.9499/0.95·줄이기만·KST 자정·적용 전 항목·만료·요약·svc_deadline)·**`tests/test_api_vulns.py` 9개**(흐름·오류·위험 수용 날짜·필터·집계 범위·동시·잡 스크립트), 2-3 `tests/test_event_cases_db.py` 35개(4역할 × 10동작 × 5상태 표·HIGH 규칙·재배정 우회·동시·재전송·담당자 변경·중복 순환·상태 동기화·합성 생성 회귀·감사)·**`tests/test_api_cases.py` 9개**·`tests/test_db_target_guard.py` 5개, **실제 브라우저 `tests/test_api_browser.py` 2개**(Playwright Chromium, 2-2 수정), 2-1 `tests/test_app_auth.py` 88개, 2-2A `tests/test_auth_db.py` 130개(V052 9개 포함), **2-2B `tests/test_api.py` 39개**(로그인·잠금·만료·세션 고정·2단계 우회·코드 재사용·역할 4종 × API 표·IDOR·IP·CSRF·Host·크기·SQL 주입·오류 내용·동시 요청·pg_stat_activity·첫 관리자 스크립트, API 전용 스크래치 DB `security_db_pytest_api`).
-- CI(`migrate-check.yml`, 매 push): 자체 DB 이미지 빌드 → 워커 이미지 빌드 + 점검(`ci_worker_smoke.sh`) → **API 이미지 빌드** → **pip-audit**(API lock 은 실패 처리, 워커 lock 은 경고) → 빈 DB 에 V001~최신 → `미적용 0 · drift 0` → **API 컨테이너 스모크(`ci_api_smoke.sh`)** → pytest(브라우저 시험용 Chromium 설치 포함). 최근 성공 run 52124828818(`c161d97`, 2-3) — 523 passed(2-4 CI 는 히스토리 2-4), 스모크 통과, pip-audit API 0건·워커 1건(pillow, 경고).
+- CI(`migrate-check.yml`, 매 push): 자체 DB 이미지 빌드 → 워커 이미지 빌드 + 점검(`ci_worker_smoke.sh`) → **API 이미지 빌드** → **pip-audit**(API lock 은 실패 처리, 워커 lock 은 경고) → 빈 DB 에 V001~최신 → `미적용 0 · drift 0` → **API 컨테이너 스모크(`ci_api_smoke.sh`)** → pytest(브라우저 시험용 Chromium 설치 포함). 최근 성공 run 52130894457(`cdc6912`, 2-4) — 568 passed, 스모크 통과, pip-audit API 0건·워커 1건(pillow, 경고).
 - CI·pytest 가 대신하지 않는 검증: `RUN_ORDER.md` 「CI 에서 빠지는 검증」.
 
 ### 6. 완료된 기능 (누적)
@@ -209,7 +209,8 @@ _최종 갱신: 2026-12-28 00:45 KST (2-4: 취약점 처리 흐름 + 처리 기�
 - 데이터·서비스 영향 없음. 다음부터는 새 잡을 넣고 재시작하면 healthcheck 전에 손으로 한 번 돌린다 — `RUN_ORDER.md` 2-4 절에 적음.
 
 #### CI
-- (push 뒤 기록)
+- run **52130894457**(`cdc6912`) **성공**, 7분 2초(15:33:30Z~15:40:32Z) — pytest **568 passed**, 빈 DB 에 V001~V055 재현(55 · 0 · 0), API 컨테이너 스모크 통과,
+  pip-audit API lock 0건 · 워커 lock 1건(pillow, 경고 — 그대로).
 
 #### 남은 것
 - 화면(2-5): 취약점·이벤트 처리 버튼(`allowed_actions`), 기한·초과 표시, 위험 수용 날짜 입력, 집계. 조치·사유 글자는 반드시 이스케이프.
