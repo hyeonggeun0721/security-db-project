@@ -563,6 +563,36 @@ docker compose stop dashboard                          # 끄기
 | 서비스 role 비밀번호 | `bootstrap_role_passwords.py --roles <role> …`(위 「API 서버」·2-4 와 같은 방법) → 해당 pgpass 파일 → 그 컨테이너 재시작 | 재시작 전에는 열린 연결로 계속 돈다 |
 - 파일을 바꿀 때는 **같은 파일을 덮어쓴다**(편집기·`>`). 새 파일로 바꿔치기(`mv`)하면 bind mount 된 컨테이너에는 옛 내용이 보인다.
 
+## 데이터 출처 (3-1) — V061, 2026-12-28
+
+- **출처 목록** `data_sources`: 종류 3가지 — `COLLECTED`(수집·실제) / `EXAMPLE`(손으로 적은 예시) / `SYNTHETIC`(합성).
+  `writer_role` = 그 출처로 넣을 수 있는 유일한 계정. 목록은 바꾸거나 지울 수 없다(새 출처는 새 마이그레이션으로).
+
+  | 출처 | 종류 | 넣는 계정 | 무엇 |
+  |---|---|---|---|
+  | `example_seed` | 예시 | 없음(마이그레이션만) | 이벤트 42건(V001 4·V009 26·V034 12), 자산 14개, 자산×취약점 27행 |
+  | `synthetic_generator` | 합성 | `svc_event_ingest` | `generate_synthetic_events.py` 의 이벤트(설명 `[SIM]`) |
+  | `kisa_u_scan` | 수집 | `svc_kisa_import` | KISA-U 점검 대상 자산(지금 1개: 노트북의 시험용 Ubuntu 컨테이너를 2026-09-07 한 번 점검) |
+- `security_events.source_code`·`assets.source_code`: NOT NULL, **기본값 없음**(안 적으면 실패), 넣은 뒤 바꿀 수 없음,
+  넣는 계정은 자기 출처로만(superuser 만 예외). `svc_event_ingest` 는 합성 출처 + `[SIM]` 설명 **둘 다** 맞아야 넣는다.
+- 자산×취약점은 칸을 더하지 않았다: `scan_run_id` 가 있으면 실제 점검 결과(14행), 없으면 예시(27행).
+- 처리 기한: 새 이벤트 중 **종류가 수집인 것만**. 예시·합성은 기한 없음. 기존 건의 기한은 바꾸지 않았다.
+- `security_events.ingested_at`: DB 에 들어온 시각. V061 이전 행은 적용 시각(2026-12-28 20:28)이 들어 있다(진짜 입력 시각 아님).
+- 화면·JSON 거르기 `kind=real|example|synthetic|all`(기본 real). 옛 `sim=` 도 받는다(hide·exclude→real, show·all→all, only→synthetic).
+- 새 수집기를 붙일 때: 새 마이그레이션으로 `data_sources` 에 (출처, `COLLECTED`, 전용 계정) 1행 + 그 계정에 INSERT 권한.
+  수집기는 INSERT 에 `source_code` 를 적는다. 시험은 시험 DB 에만 있는 `pytest_collected`(conftest)를 쓴다.
+
+### 합성 생성(synth) — 3-1 부터 멈춤
+스케줄러 crontab 에서 뺐다. 스크립트(`generate_synthetic_events.py`)·계정(`svc_event_ingest`)·`run_job.sh synth` 는 남아 있다.
+- **손으로 한 번 만들기**(예: 시연 전): `docker compose exec -T -u app scheduler /app/scripts/run_job.sh synth`
+  (1~3건, 출처는 `synthetic_generator`, 기한 없음, 기본 화면에서는 숨김 — '합성'·'전부'에서 보임)
+- **다시 켜기**: `deploy/worker/crontab` 에 `*/25 * * * * /app/scripts/run_job.sh synth` 를 되돌리고
+  `scripts/healthcheck.py` 의 `JOB_PERIODS` 에 `"synth": dt.timedelta(minutes=25)` 를 넣은 뒤
+  `docker compose build scheduler && docker compose up -d --no-deps scheduler` → 바로 손으로 한 번 실행 → healthcheck.
+  (주기를 넣지 않으면 jobs 점검이 synth 를 보지 않고, 넣고 실행하지 않으면 '기록 없음'으로 FAIL)
+- 헬스체크 `fresh_sim` 은 없앴다. `fresh_match` 는 "임베딩 안 된 이벤트가 들어온 지 30분 넘게 남았는가"로 본다
+  (새 이벤트가 없으면 OK, 들어왔는데 threatlink 가 멈추면 FAIL).
+
 ## 순서·의존성 표
 
 | V### | 파일 | 구분 | 선행 의존 |
@@ -1101,9 +1131,9 @@ docker compose restart db                       # 시작 명령이 deploy/certs 
 
 | 잡 | 주기 (TZ=Asia/Seoul) | DB role | 비고 |
 |---|---|---|---|
-| alertpoll | 2분 | svc_alertpoll | 컨테이너는 `ALERT_INCLUDE_SIM=0` — `[SIM]` CRITICAL 은 알림 안 함 |
+| alertpoll | 2분 | svc_alertpoll | 컨테이너는 `ALERT_INCLUDE_SIM=0` — 수집이 아닌(예시·합성) CRITICAL 은 알림 안 함(3-1 부터 출처로 판단) |
 | threatlink | 10분 | svc_threatlink | 모델은 `hfcache` 볼륨(`HF_HUB_OFFLINE=1`) |
-| synth | `*/25` (:00 :25 :50) | svc_event_ingest | launchd 1500초 간격의 근사 — 25·25·10분, 시간당 3회(launchd 2.4회) |
+| ~~synth~~ | **3-1(2026-12-28)부터 멈춤** | svc_event_ingest | 예전 `*/25`. 손으로 실행·다시 켜기는 위 「데이터 출처 (3-1)」 |
 | healthcheck | 30분 | svc_healthcheck | `HEALTHCHECK_MODE=container` — launchd 대신 `jobs` 점검(job_runs) |
 | refresh_risk | 매시 05분 | svc_maintenance | `fn_refresh_risk_score()` — pg_cron 이 없어 그동안 미실행 |
 | deadline_refresh | 매시 35분 | svc_deadline | 위험 수용 만료·기한 다시 맞춤(2-4) |

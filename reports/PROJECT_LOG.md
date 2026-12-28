@@ -9,7 +9,7 @@
 
 ## 현재 상태
 
-_최종 갱신: 2026-12-28 19:30 KST — **2단계 완료**(2-6 보안 점검·마무리, 2-7 문서 정정·클라우드 준비 반영). 운영 값은 12-28 18:25 기준_
+_최종 갱신: 2026-12-28 20:40 KST — **3단계 시작: 3-1 데이터 출처 완료**(V061 운영 적용 20:28). 운영 값은 12-28 20:31 기준_
 
 ### 1. 위치 · 환경
 - 경로 **`~/security_db_project/`**. GitHub **공개(PUBLIC)** 저장소 `origin` → `github.com/hyeonggeun0721/security-db-project`. 비밀번호·키·인증서·덤프는 절대 커밋 금지(`.gitignore`: `.env*`, `secrets/`, `deploy/certs/`, `db_backups/`, `logs/`, `*.dump`, `reports/private/` 등). 매 라운드 commit + push.
@@ -17,9 +17,9 @@ _최종 갱신: 2026-12-28 19:30 KST — **2단계 완료**(2-6 보안 점검·�
   | 서비스 | 이미지 | 하는 일 |
   |---|---|---|
   | `db` (`security-db-postgres`) | 자체 `security-db/postgres:15.20-pgvector0.8.0-pgbackrest2.60.2` | **PostgreSQL 15.20** + **pgvector 0.8.0**, `127.0.0.1:5434`, WAL 보관 |
-  | `scheduler` | `security-db/worker:2-2` (python 3.11, supercronic) | 잡 16개 + 밀린 잡 확인, 비root(uid 10001) |
+  | `scheduler` | `security-db/worker:2-2` (python 3.11, supercronic) | 잡 15개(3-1 에서 synth 뺌) + 밀린 잡 확인, 비root(uid 10001). 12-28 20:29 3-1 배포로 재시작 |
   | `backup` | DB 이미지와 같음 | pgBackRest, 네트워크 없음, pgdata 읽기 전용 |
-  | `api` (`security-db-api`) | `security-db/api:2-2` (python 3.11-slim, 해시 검증 lock, setuptools·wheel 없음) | FastAPI 웹 화면 + JSON, **`https://localhost:8443`**, `python -m app.serve`(받기 시한 10초·처리 중 요청 64개·해시 경로 16개), uid 10001·읽기 전용 FS·cap_drop ALL. 12-28 18:18 2-6C 배포로 재시작. **앱 사용자 2명**(사용자가 만든 계정 — 손대지 않음) |
+  | `api` (`security-db-api`) | `security-db/api:2-2` (python 3.11-slim, 해시 검증 lock, setuptools·wheel 없음) | FastAPI 웹 화면 + JSON, **`https://localhost:8443`**, `python -m app.serve`(받기 시한 10초·처리 중 요청 64개·해시 경로 16개), uid 10001·읽기 전용 FS·cap_drop ALL. 12-28 20:29 3-1 배포로 재시작. **앱 사용자 2명**(사용자가 만든 계정 — 손대지 않음) |
   | `dashboard` | `security-db/worker:2-2` | Streamlit, **평소 꺼 둠**(profile `dashboard`, 2-6B). 켜면 `127.0.0.1:8501`, 8시간 뒤 스스로 멈춤 |
 - 대시보드 켜기 `docker compose --profile dashboard up -d dashboard` · 끄기 `docker compose --profile dashboard stop dashboard`.
 - 맥 launchd 에는 **바깥 감시 `com.security-db.dockerwatch` 하나**만(5분, 알림만). 옛 launchd 7종은 `~/Library/LaunchAgents/disabled_security_db/`(지우지 않음).
@@ -30,19 +30,20 @@ _최종 갱신: 2026-12-28 19:30 KST — **2단계 완료**(2-6 보안 점검·�
 - 맥 디스크 여유 약 69 GB(12-28 17:45, `df`).
 
 ### 2. 스키마
-- `migrate.py status`(컨테이너 5434) → **적용됨 60 · 미적용 0 · drift 0**. 최신 **`V060__maintenance_retention_floor.sql`**(2-6C, 12-28 18:17). `sql/schema_dump.sql` 은 컨테이너 기준(12-28 18:19).
-- 2단계 마이그레이션: V045~V047 사용자·세션·RLS·감사(2-1) · V048~V052 로그인·2단계·잠금·사용자 관리(2-2A) · V053 API 조회(2-2B) · V054 이벤트 처리(2-3) · V055 취약점 처리·기한(2-4) · V056 회차 기준·잠금 순서, V057 관리 재확인(2-5) · **V058 직원 고르기(2-6A) · V059 로그인 이상 알림(2-6B) · V060 정리 함수 보존 하한(2-6C)**.
+- `migrate.py status`(컨테이너 5434) → **적용됨 61 · 미적용 0 · drift 0**. 최신 **`V061__data_sources.sql`**(3-1, 12-28 20:28). `sql/schema_dump.sql` 은 컨테이너 기준(12-28 20:33).
+- 2단계 마이그레이션: V045~V047 사용자·세션·RLS·감사(2-1) · V048~V052 로그인·2단계·잠금·사용자 관리(2-2A) · V053 API 조회(2-2B) · V054 이벤트 처리(2-3) · V055 취약점 처리·기한(2-4) · V056 회차 기준·잠금 순서, V057 관리 재확인(2-5) · **V058 직원 고르기(2-6A) · V059 로그인 이상 알림(2-6B) · V060 정리 함수 보존 하한(2-6C)**. 3단계: **V061 데이터 출처(3-1)**.
 - **forward-only**: 적용된 `V###` 는 불변(sha256 drift), 변경은 새 `V###` 로만. 새 테이블·시퀀스는 필요한 role 에만 명시적으로 GRANT(`RUN_ORDER.md` 「마이그레이션 작성 방법」).
 - 업무 표: 이벤트·처리 건(`event_cases`·이력)·조치, 자산·취약점·처리 건(`vuln_cases`·이력·응답), 기한 정책, 위협 보고서·매칭, NVD·EPSS, 앱 사용자·세션·2단계·인증 기록, 감사 로그(+보관), `job_runs`·`alert_log`. 구조 설명은 `RUN_ORDER.md` 각 단계 절.
-- 데이터(12-28 18:20): 이벤트 처리 건 3,913(신규 2,728 · 조치 중 588 · 종료 597) — **실제 이벤트는 42건, 나머지는 합성 `[SIM]`** · 자산 15 · 취약점 28(자산×취약점 41, 처리 건 신규 33·종료 8) · 위협 보고서 8 · 매칭 PAST_EVENT 11,707 / THREAT_REPORT 98 · 조치 1,178 · 감사 로그 9,127(해시체인 이상 0) · DB 78 MB.
+- **데이터 출처(V061 `data_sources`)**: 수집(실제) `kisa_u_scan` · 예시 `example_seed` · 합성 `synthetic_generator`. 이벤트·자산은 `source_code` 칸(비울 수 없음·바꿀 수 없음·넣는 계정은 자기 출처로만), 자산×취약점은 `scan_run_id` 유무로 구분.
+- 데이터(12-28 20:31): **실제 수집 이벤트 0건, 손으로 쓴 예시 42건, 합성 3,881건**(합성 생성은 3-1 부터 멈춤) · 처리 건 3,923(신규 2,733 · 조치 중 590 · 종료 600) · 자산 15(예시 14, 실제 점검 대상 1 — 노트북의 시험용 Ubuntu 컨테이너를 2026-09-07 KISA 기준으로 한 번 점검) · 자산×취약점 41(예시 27, 실제 점검 결과 14) · 취약점 1~12 는 CVE 번호만 실제와 겹치는 예시(설명·점수 지어냄, 2건은 NVD 에 없음), 46·47 은 실제 CVE 를 예시 자산에 붙인 것 · 위협 보고서 8 · 매칭 PAST_EVENT 11,737 / THREAT_REPORT 98 · 조치 1,183 · 감사 로그 9,194(해시체인 이상 0) · DB 79 MB.
 
 ### 3. 자동 실행 잡 (`scheduler` 컨테이너, TZ=Asia/Seoul, 결과는 `job_runs`)
 | 잡 | 주기 | DB role |
 |---|---|---|
-| alertpoll | 2분 | svc_alertpoll (Discord, `[SIM]` CRITICAL 제외) |
+| alertpoll | 2분 | svc_alertpoll (Discord, 수집이 아닌 — 예시·합성 — CRITICAL 제외, 3-1 부터 출처로 판단) |
 | loginwatch | 5분 | svc_loginwatch (로그인 이상 알림, 2-6B) |
 | threatlink | 10분 | svc_threatlink |
-| synth | 25분(:00 :25 :50) | svc_event_ingest |
+| ~~synth~~ | **3-1 부터 멈춤**(손으로 실행·다시 켜기: `RUN_ORDER.md` 「데이터 출처 (3-1)」) | svc_event_ingest |
 | healthcheck | 30분 | svc_healthcheck |
 | refresh_risk | 매시 05분 | svc_maintenance |
 | deadline_refresh | 매시 35분 | svc_deadline |
@@ -54,7 +55,7 @@ _최종 갱신: 2026-12-28 19:30 KST — **2단계 완료**(2-6 보안 점검·�
 | (backup 컨테이너) pgbackrest_full · diff · check · pitr_drill | 일 02:00 · 월~토 02:00 · 매시 20분 · 일 01:20 | svc_pgbackrest |
 | (두 컨테이너) catchup — 밀린 일일·주간 잡 1번씩 | 10분 | 판정 svc_jobmon, 실행은 각 잡 role |
 - 같은 잡은 동시에 하나만(`run_job.sh` 잡별 잠금). **새 잡을 넣으면 재시작 직후 손으로 한 번 돌린 뒤 healthcheck**(2-4 교훈).
-- 12-28 18:16 수동 backup(덤프 폴더 700 에서 정상)·pgbackrest_diff·purge 2개 exit 0.
+- 12-28 20:27 수동 backup·pgbackrest_diff, 20:29 재시작 직후 alertpoll·threatlink·healthcheck 손으로 실행 — 모두 exit 0. catchup plan 정상(synth 없이).
 
 ### 4. 안전장치
 - **인증·전송**: 컨테이너 `pg_hba` 는 `local`·`hostssl` 만 scram-sha-256, `ssl=on`, 클라이언트 `verify-full`(개발용 CA). superuser 는 `postgres` 하나.
@@ -63,17 +64,17 @@ _최종 갱신: 2026-12-28 19:30 KST — **2단계 완료**(2-6 보안 점검·�
 - **API 서버**: argon2id, 쿠키 `__Host-sid`(Secure·HttpOnly·SameSite=Strict), CSRF(HMAC + Origin), 허용 Host 하나, 본문 64 KiB, CSP(JS 없음)·no-store. 2-6C: 로그의 제어 문자 이스케이프, NUL·범위 밖 값 400·404(500 없음), 느린 연결 시한, 처리 중 요청 상한.
 - **처리 규칙**: 이벤트·취약점 상태는 DB 함수로만 바뀐다. HIGH·CRITICAL 은 조치한 사람이 아닌 사람이 종료(이번 회차 기준), 위험 수용은 ADMIN 만·90일 안 만료. 고치지 않은 취약점을 PATCHED 로 둘 수 없다. 기한은 줄어들기만.
 - **로그인 이상 알림(2-6B)**: 15분 안 실패 20회 초과·관리자 잠김 → Discord 1번. 아이디 원문·비밀번호·토큰·주소 없음, 늦게 돌아도 지난 일을 새로 보내지 않음.
-- **헬스체크**(30분): backup·jobs·wal_archive·extension·fresh_sim·fresh_match·fresh_epss·audit_chain — **12-28 18:18 FAIL 0**(jobs 는 깨어난 직후 유예 SKIP, 나머지 7개 OK). 알림은 하루 1회 + 복구 1회.
-- **바깥 감시** dockerwatch(5분): docker·containers·scheduler·disk — 12-28 18:18 4개 OK. 대시보드는 켜져 있을 때만 본다.
+- **헬스체크**(30분): backup·jobs·wal_archive·extension·fresh_match·fresh_epss·audit_chain **7개**(3-1 에서 fresh_sim 없앰. fresh_match = 임베딩 안 된 이벤트가 들어온 지 30분 넘게 남았는가) — **12-28 20:29 7개 OK**. 알림은 하루 1회 + 복구 1회.
+- **바깥 감시** dockerwatch(5분): docker·containers·scheduler·disk — 12-28 20:29 4개 OK. 대시보드는 켜져 있을 때만 본다.
 - **백업 2중**: pgBackRest(WAL 연속 보관 + 주간 full, aes-256-cbc) / pg_dump 사본 `db_backups/container/`(폴더 700·파일 600 — 2-6C 에서 옛 덤프 12개 권한 바로잡음). 전환 원본 `db_backups/cutover_20261225/` 영구 보관.
-- **PITR 드릴**: 주간 정기(일 01:20). **12-28 18:18 최신 시점 OK, RTO 2.2초, RPO≈27초.**
+- **PITR 드릴**: 주간 정기(일 01:20). **12-28 20:30 최신 시점 OK, RTO 2.5초, RPO≈111초.**
 - **해시체인**: `fn_verify_audit_chain()` 0행 — 매일 auditverify + 30분 헬스체크.
 - **보안 점검(2-6C)**: 일회용 환경에서 직접 공격 시험 20가지(최종 문제 0·막힘 19·참고 1), ZAP 로그인 전·후(실패 0), Trivy·bandit·gitleaks(이력 비밀값 0). 결과 `reports/security_review_2-6C.md`, 공개 요약 `docs/SECURITY_REVIEW.md`. 재현 절차는 `scripts/pentest_env.sh`·`pentest_probe.py`(운영 주소 거부).
 - **키 교체**: 2단계 암호화 키(`scripts/rekey_mfa.py`)·CSRF/HMAC 키·서비스 비밀번호 절차를 db-test 에서 6단계 모두 해 봄(`RUN_ORDER.md` 「보안 점검 고친 것 (2-6C)」).
 - **테스트 격리**: pytest 는 `scripts/run_tests.sh` → 일회용 `db-test` 에서만(conftest 가 `cluster_name` 확인).
 
 ### 5. 테스트 · CI
-- pytest **632개**(`run_tests.sh`, 12-28 18:15 전체 통과) — 실제 브라우저(Playwright Chromium) 시험 포함. 2-6 추가: `test_api_web_fixes.py` 7(A) · `test_login_watch_db.py` 8 · `test_docker_watch.py` 4(B) · `test_api_web_hardening.py` 14(C).
+- pytest **649개**(`run_tests.sh`, 12-28 20:26 전체 통과) — 실제 브라우저(Playwright Chromium) 시험 포함. 3-1 추가: `test_data_sources_db.py` 15 + 화면·헬스체크 시험 2. 시험의 '수집' 이벤트는 시험 DB 에만 있는 출처 `pytest_collected`(conftest)로 넣는다.
 - CI(`migrate-check.yml`, 매 push): DB·워커·API 이미지 빌드 → pip-audit(API 실패 처리, 워커 경고) → 빈 DB 에 V001~최신 → `미적용 0 · drift 0` → API 컨테이너 스모크 → pytest. 최근 성공 run 52269106473(`467f0d4`, 2-6) — 632 passed, V001~V060 재현 60·0·0, API 스모크 통과, pip-audit API 0건·워커 1건(pillow 13.0.0, 고친 판 없음, 경고).
 - CI·pytest 가 대신하지 않는 검증: `RUN_ORDER.md` 「CI 에서 빠지는 검증」.
 - 시험 스크립트 두 개: 맥 `scripts/run_tests.sh`(db-test 컨테이너, 전체) · 클라우드 `scripts/cloud_test.sh`(Docker 없이 PG 16, 브라우저·Docker 시험 제외, 맥에서는 종료 코드 2). 작업 규칙은 루트 `CLAUDE.md`.
@@ -87,6 +88,8 @@ _최종 갱신: 2026-12-28 19:30 KST — **2단계 완료**(2-6 보안 점검·�
   - 2-3 이벤트 처리 흐름, 2-4 취약점 처리 흐름·처리 기한·위험 수용 만료.
   - 2-5 회차 기준·잠금 순서 통일, 웹 화면(할 일·이벤트·취약점·현황·사용자 관리·내 정보)·관리 재확인.
   - **2-6** A 화면 정렬·현황·링크·직원 고르기, B 대시보드 평소 끄기·로그인 이상 알림, C 보안 점검과 수정 8건, D README·시연 순서·보안 점검 문서.
+- **3단계 실제 데이터 수집(2026-12-28~)**: 계획 `reports/prompts/3-0_3단계_계획.md`.
+  - **3-1** 데이터 출처(V061): 수집·예시·합성 구분, 넣는 계정은 자기 출처로만, 기한은 수집만, 화면·JSON 데이터 종류 거르기(기본 실제만), 합성 생성 중지, 헬스체크 fresh_match 재정의.
 
 ### 7. 알려진 한계
 **해결된 것**
@@ -99,6 +102,7 @@ _최종 갱신: 2026-12-28 19:30 KST — **2단계 완료**(2-6 보안 점검·�
 - ~~할 일에서 긴급이 맨 뒤로 가 15건 밖으로 밀림, 배정받은 합성 이벤트가 안 보임~~ → 등급 순 정렬, 배정·확인 대기는 항상 표시(2-6A).
 - ~~대시보드가 공유 비밀번호로 늘 켜져 있음~~ → 평소 꺼 둠, 8시간 뒤 스스로 멈춤(2-6B).
 - ~~로그인 대량 시도를 아무도 모름~~ → 로그인 이상 알림(2-6B).
+- ~~합성 이벤트를 `[SIM]` 제목 글자로만 구분, 예시 42건을 "실제 이벤트"라고 부름~~ → 출처 칸(V061), 넣는 계정은 자기 출처로만, 화면 기본은 수집만(3-1).
 - ~~느린 연결 64개로 전체 503, 로그인 대량 시도가 다른 사용자까지 막음, 정리용 role 로 인증 기록 전체 삭제 가능, 로그 주입, NUL 500, 세션이 끊기면 500, 옛 덤프 다른 사용자 읽기 가능~~ → 2-6C 수정(C-1~C-8).
 
 **남은 것**
@@ -112,7 +116,10 @@ _최종 갱신: 2026-12-28 19:30 KST — **2단계 완료**(2-6 보안 점검·�
 - **백업·키가 같은 맥에 있음** — pgBackRest 저장소·덤프·`secrets/pgbackrest_cipher`·`secrets/api_mfa_key`. → 원격 저장소(repo2), 사용자가 비밀번호 관리자에 사본.
 - **`secrets/roles_*.txt` 평문 5개 남음** — 사용자가 비밀번호 관리자로 옮긴 뒤 지운다(Claude 는 지우지 않음).
 - **옛 V016 role 비밀번호** — 2026-12-22(1-2 C) 운영 컨테이너 클러스터에서 6개 role 모두 거부 확인, 그 뒤 pytest 는 운영과 분리. 2-6 에서는 다시 확인하지 않음(2-7 정정).
-- **실제 데이터 수집 없음** — 실제 이벤트 42건, 나머지는 합성. 여러 사람이 실제 업무에 써 본 적 없음. → **3단계**
+- **실제 데이터 수집 없음** — 실제 수집 이벤트 0건(예시 42·합성 3,881). 여러 사람이 실제 업무에 써 본 적 없음. → **3단계**(3-2 Trivy → Linux VM 로그 → edr-agent)
+- **취약점 1~12 는 CVE 번호만 실제와 겹치는 예시** — 설명·점수 지어냄. 표(`vulnerabilities`)와 NVD 동기화는 그대로 두고 화면에 자산×취약점 '예시'만 표시(3-1, 사용자 결정). 정리는 **3-2**.
+- **예시 이벤트는 기본 화면에서 숨김** — 시연은 데이터 종류 '예시'에서 고른다(`docs/DEMO.md`).
+- **`ingested_at` 은 V061 이전 행에 적용 시각이 들어 있음**(진짜 입력 시각 아님).
 - **기존 이벤트 1,173건은 `legacy`** — 담당자·종료 사유 없이 옮김(지어내지 않음).
 - **할 일의 '종료할 수 있는 확인 대기'는 건마다 규칙 함수** — 확인 대기 600건에서 분석가 할 일 로컬 226 ms, CI 1.08초·1.12초(2-6A 에서 합성 건도 세어 `fn_case_can` 호출 약 400 → 600, CI 기계는 약 5배 느림). 응답 시간 시험 기준은 **로컬 1초 미만 그대로, CI(`CI` 환경변수)에서만 2초 미만**(2-6E, 사용자 결정). 수천 건이면 더 느려진다(4단계).
 - **재확인 표시가 실패한 관리 동작 뒤에 남음**(5분 안, 같은 세션·같은 관리자만).
@@ -121,7 +128,8 @@ _최종 갱신: 2026-12-28 19:30 KST — **2단계 완료**(2-6 보안 점검·�
 - RLS 부서 정책의 행별 함수 호출, `security_events` 파티셔닝 보류. → **4단계**
 
 **3단계에서 정할 것**
-- **합성 이벤트를 `[SIM]` 제목 글자로만 구분함** — 실제 수집이 들어오면 출처 컬럼(또는 별도 표)으로 나눌지, 합성 생성을 끌지.
+- ~~합성 이벤트를 `[SIM]` 글자로만 구분함~~ → 출처 칸 + 합성 생성 중지(3-1, 3-0 결정).
+- 취약점 화면의 기본 거르기(예시 자산×취약점 숨길지), 취약점 1~12 정리(3-2).
 - **`fds-integration` 브랜치의 V038·V039 번호 충돌** — 그 브랜치의 `V038__fds_fraud_events.sql`·`V039__fds_alert_digest.sql` 이 main 의 V038(헬스체크)·V039(서비스 role)와 번호가 겹친다(마지막 커밋 2026-11-06). 합치려면 새 번호로 다시 써야 하고, 합칠지부터 정한다.
 - `svc_auth` 구조(위 R-1), 스케줄러 비밀번호 나누기, 실제 수집 경로의 인증.
 - **사람용 DB 계정(`security_analyst`·`security_admin`·`security_manager`)을 NOLOGIN 으로 바꿀지** — 지금 운영에서 로그인하는 곳은 없고, 남은 곳은 대시보드 직접 실행 기본값·옛 문서 예시·비밀번호 교체 스크립트(2-7 조사).
@@ -131,12 +139,60 @@ _최종 갱신: 2026-12-28 19:30 KST — **2단계 완료**(2-6 보안 점검·�
 |---|---|
 | 1. 운영 기반 | ✅ 완료(2026-12-25) |
 | 2. API·사용자 | ✅ 완료(2026-12-28) — 2-1 · 2-2A · 2-2B · 2-3 · 2-4 · 2-5 · 2-6. 계획 `reports/prompts/2-0_2단계_계획.md` |
-| 3. 실제 데이터 수집 | edr-agent 연동, 스캐너 결과 수집, 표준 스키마 정규화·중복 제거, 위 「3단계에서 정할 것」 |
+| 3. 실제 데이터 수집 | 진행 중 — ✅ 3-1 데이터 출처. 다음 3-2 Trivy, 그 뒤 Linux VM 로그 → edr-agent. 계획 `reports/prompts/3-0_3단계_계획.md` |
 | 4. 규모·품질 | 대용량 부하 테스트, 파티셔닝 재설계, RLS 성능, 테스트 확대, **확인 대기 건마다 `fn_case_can`을 부르는 구조를 한 번에 판정하도록 바꾸고 CI 기준도 1초로 되돌리기** |
 
 ---
 
 ## 히스토리
+
+### 2026-12-28 KST — 3단계(3-1): 데이터 출처 — 수집(실제)·예시·합성
+
+지시서 `reports/prompts/3-0_3단계_계획.md`·`3-1_데이터출처.md`. 시험은 db-test 에서만. **운영 계정·세션·2단계·처리 중인 건은 건드리지 않았다**(운영 로그인 없음, 운영 이벤트로 시험하지 않음).
+
+**먼저 확인한 것(운영 읽기 전용) — 예상과 다른 것 2가지는 멈추고 물었다**
+- 비합성 이벤트 42건 = V001 4 + V009 26(id 1~30, 탐지 2025-02~09) + V034 12(id 77~88, 사람이 넣은 시나리오). V007 의 6건은 같은 파일의 BEGIN…ROLLBACK 안이라 남지 않았다. 감사 로그의 INSERT 13건 중 1건(id 59 "알림 파이프라인 테스트 (실이벤트)")은 나중에 지워졌다(DELETE 1). 다른 입력 경로 없음 → **실제로 수집한 이벤트는 0건**이고, 지금까지 "실제 이벤트 42건"이라 적은 것은 손으로 쓴 예시였다(옛 기록·적용한 SQL 은 고치지 않고 여기서 바로잡는다).
+- 자산 1~14 는 V001·V009 예시, 16 은 KISA 가져오기(scan_run 1: 호스트 044ccaaddc20, Ubuntu 22.04.5, root, 72항목 중 취약 14). 자산×취약점 41 = 예시 27(`scan_run_id` 없음) + KISA 14 → `scan_run_id` 로 충분히 구분된다.
+- **질문 1** 취약점 1~12(출처 'NVD')는 설명·점수를 지어냈고 CVE 번호만 관계없는 실제 CVE 와 겹침(예: CVE-2025-0001 은 실제로 Abacus ERP 6.5, 2건은 NVD 에 없음) → 사용자 결정 **"예시로 표시·문서만"**: 그 12건을 쓰는 자산×취약점 27행을 화면에 '예시'로, 문서에 적음. `vulnerabilities` 표·NVD 동기화는 그대로, 정리는 3-2.
+- **질문 2** 자산 16 과 점검 결과 14행 → 사용자 결정 **"수집(실제 점검)"**: 문서에는 "노트북의 시험용 Ubuntu 컨테이너를 한 번 점검한 결과(회사 자산 아님)"로 적는다.
+
+**A. DB (V061)**
+- `data_sources`(출처·종류·넣는 계정): `example_seed`(예시, 넣는 계정 없음) · `synthetic_generator`(합성, `svc_event_ingest`) · `kisa_u_scan`(수집, `svc_kisa_import`). 바꾸기·지우기·TRUNCATE 는 트리거가 거부.
+- `security_events.source_code`·`assets.source_code`: NOT NULL·FK, **기본값 없음**. 채우는 법: 열을 상수 기본값(합성/예시)과 함께 추가(행 재작성·트리거 없음 → 합성 3,881행은 감사 로그에 남지 않음) → 예시 42행만 UPDATE(**감사 로그 42행, changed_by postgres**) → 자산 16 만 UPDATE(자산은 감사 대상 아님) → 기본값 제거.
+- 확실하지 않으면 실패: `[SIM]` 이 아닌 이벤트가 알려진 예시 42건(종류·탐지 시각 목록, id 는 CI 와 운영이 달라 내용으로)과 하나라도 다르면, 예시 자산 14개 이름도 KISA 대상도 아닌 자산이 있으면 RAISE → 전체 ROLLBACK.
+- 넣은 뒤 출처 변경 거부(superuser 포함), 넣는 계정은 자기 출처로만(superuser 만 예외 — 사람 계정 `security_admin` 도 이제 이벤트·자산을 못 넣음). `p_events_svc_ingest` = 합성 출처 **그리고** `[SIM]`.
+- 이벤트 기한: 새 건 중 종류가 수집인 것만(글자 비교 제거). 기존 기한 그대로(바뀐 것은 INSERT 트리거뿐 — 예행연습에서 처리 건 해시 같음).
+- `security_events.ingested_at`(fresh_match 용). 권한: `data_sources` 읽기는 필요한 계정만, `svc_api`·`svc_alertpoll`·`svc_threatlink`·`svc_dashboard` 에 `source_code`, `svc_healthcheck` 에 `ingested_at`·`embedding`, `svc_dashboard` 에 `responses.event_id`, `svc_kisa_import` 에 `assets.source_code` INSERT. 새 트리거는 잠그지 않아 V056 잠금 순서·감사 트리거는 그대로.
+
+**B. 화면·JSON·잡**
+- 거르기 '합성' → **데이터 종류**(실제만[기본]·예시·합성·전부) — 할 일·이벤트·현황·JSON(`kind=`) 같은 규칙, 링크를 따라 유지. 옛 `sim=` 은 오류 없이 받는다(hide·exclude→실제만, show·all→전부, only→합성, 모르는 값→기본).
+- 내 담당·내가 종료할 확인 대기는 종류와 관계없이 항상 보임(2-6A 유지). 목록·상세에 '예시'·'합성' 표시, 상세에 설명 한 줄.
+- 빈 기본 화면: "아직 수집한 이벤트가 없습니다. 예시·합성은 거르기에서 볼 수 있습니다" + 숨긴 건수와 링크(`by_kind`).
+- 취약점: 자산×취약점에 '예시' 표시만(`scan_run_id` 없음), 기본 거르기 그대로(3-2).
+- 알림: 출처 종류로 판단, 예시는 `[예시]`·합성은 `[합성]` 을 붙이고 컨테이너(`ALERT_INCLUDE_SIM=0`)에서는 수집이 아닌 CRITICAL 을 보내지 않음. 매칭: THREAT_REPORT 에서 합성 제외(규칙 그대로, 판단만 출처로). 대시보드·KISA 가져오기·합성 생성기·`pentest_probe.py` 도 출처를 쓴다.
+
+**C. 합성 생성 중지**
+- crontab 에서 synth 를 뺐다(스크립트·계정·`run_job.sh synth` 는 남김). 손으로 한 번·다시 켜기: `RUN_ORDER.md` 「데이터 출처 (3-1)」.
+- 헬스체크: `fresh_sim`·`SIM_MAX_AGE` 제거, `JOBS`·`JOB_PERIODS` 에서 synth 제거. `fresh_match` = "설명이 있는데 임베딩 안 된 이벤트가 들어온 지(`ingested_at`) 30분 넘게 남았는가" → 새 이벤트가 없으면 OK(거짓 실패 없음), 들어왔는데 threatlink 가 멈추면 FAIL. 항목 8 → 7.
+- dockerwatch(synth 를 보지 않음)·catchup(`catchup.sh plan` — synth 없이 일일 잡 판정 정상) 확인.
+
+**D. 문서**: README(첫머리·설계 결정·한계·시험 수), `docs/DEMO.md`(준비에서 '예시' 이벤트 고르기, 할 일 화면 설명, 데이터 질문 답), `sql/RUN_ORDER.md`(「데이터 출처 (3-1)」·스케줄러 표), 「현재 상태」.
+
+**시험(db-test)**: `bash scripts/run_tests.sh` **649 passed**(브라우저 포함, 20:26). 새 시험 `test_data_sources_db.py`(출처 없이·바꾸기·목록 바꾸기 거부, 계정별 남의 출처 거부, `svc_event_ingest` 는 합성+`[SIM]` 둘 다, KISA 자산, 시드 = 예시 42·기한 없음, 기한은 수집만), 화면(기본값·옛 주소·JSON 같은 규칙·종류별 합 = 전부·빈 화면 안내·예시 상세), 헬스체크(fresh_match 거짓 실패 없음·멈춤 FAIL·synth 없음). 기존 시험은 넣는 이벤트에 출처를 적도록 고쳤다(수집이 필요한 곳은 시험 DB 전용 `pytest_collected`). 처음 돌렸을 때 실패 3건(JSON 기본이 실제만이 되어 시드만 있는 목록이 빈 시험 1, 새 시험이 RETURNING·SELECT 권한을 잘못 가정 2) → 시험을 고침.
+
+**운영 적용(20:27~20:31)**
+1. 20:27 `pg_dump`(`security_db_20261228_202751.dump`)·pgbackrest diff — exit 0.
+2. 예행연습: 그 덤프를 db-test 에 복원(운영 지문과 같음) → V061 → 이벤트·처리 건·이력·취약점 처리 건·자산·조치·사용자 지문 같음, 뷰 8개 해시 같음, 감사 +42, 검증절(예시 42/0·합성 3,881/3,881·자산 예시 14·KISA 1·거부 3가지) 기대대로, 해시체인 0.
+3. 20:28 운영 V061(0.13초) → 지문 비교 결과 예행연습과 같음(감사 9,151 → 9,193 만 다름), 해시체인 0.
+4. 20:29 worker·api 이미지 다시 빌드 → scheduler·api 재시작 → alertpoll·threatlink·healthcheck 손으로 실행(exit 0, healthcheck 7개 OK) → 20:30 정기 healthcheck 7개 OK → dockerwatch 4개 OK → 로그인 없이 `/todo` 는 303 `/login`, API 로그 오류 0 → 최신 시점 드릴 RTO 2.5초·RPO≈111초.
+5. `sql/schema_dump.sql` 다시 뜸(20:33).
+
+**지시서와 다르게 한 것**
+- **"synth 를 먼저 멈춘다"** 를 그대로 하지 못했다: crontab 이 워커 이미지 안에 있어 synth 만 멈추려면 이미지를 다시 만들어야 하는데, 새 코드는 V061 전에는 돌 수 없다(알림·헬스체크가 출처 칸을 읽음). 그래서 **synth 실행(20:25) 직후 시작해 다음 실행(20:50) 전에 적용·새 이미지 배포를 마쳤다**. 20:25 이후 synth 실행 기록 0, 적용 전후 이벤트 수 같음(3,923) — 사이에 합성이 끼지 않았다.
+- JSON `/events`·`/stats/cases` 의 기본이 '전부'에서 **'실제만'**으로 바뀌었다(지시서 B-1 "같은 규칙"). 예전 기본을 쓰던 호출은 `kind=all`.
+- 사람 계정(`security_admin` 등)도 이제 이벤트·자산을 넣을 수 없다(writer 가 아니므로). 지금 그렇게 넣는 곳은 없다.
+
+**확인하지 못한 것**: 클라우드 `cloud_test.sh` 로는 돌리지 않음(맥 전용 라운드). 실제 수집 이벤트가 들어왔을 때의 기본 화면은 시험 DB 의 `pytest_collected` 로만 봤다(운영에는 아직 없음). 20:50 에 synth 가 돌지 않는 것은 crontab(15줄, synth 없음)으로 확인했다 — 실제 20:50 기록 확인은 아래 CI 기록에 덧붙인다.
 
 ### 2026-12-28 KST — 2단계(2-7): 문서 정정 + 클라우드 준비
 

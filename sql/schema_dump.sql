@@ -2,7 +2,7 @@
 -- PostgreSQL database dump
 --
 
-\restrict l9SSzMintUXiqR4U8puh2e6Z41QY0v62nuJhoquI1sSueESGIGVOBaJczqgdhE0
+\restrict WZmeWf5tgh1IbUebUW2laDF2e1plB9virRzvPJfKD6m26dbvTxcl4FDhfPdT0nO
 
 -- Dumped from database version 15.20 (Debian 15.20-1.pgdg12+1)
 -- Dumped by pg_dump version 15.20 (Homebrew)
@@ -1642,11 +1642,13 @@ CREATE FUNCTION public.fn_case_deadline_on_insert() RETURNS trigger
     LANGUAGE plpgsql
     SET search_path TO 'pg_catalog', 'public', 'pg_temp'
     AS $$
-DECLARE v_sev text; v_desc text;
+DECLARE v_sev text; v_kind text;
 BEGIN
     IF NEW.state <> 'NEW' OR NEW.legacy THEN RETURN NEW; END IF;
-    SELECT severity, description INTO v_sev, v_desc FROM security_events WHERE event_id = NEW.event_id;
-    IF coalesce(v_desc, '') LIKE '[SIM]%' THEN RETURN NEW; END IF;
+    SELECT e.severity, s.kind INTO v_sev, v_kind
+    FROM security_events e JOIN data_sources s ON s.source_code = e.source_code
+    WHERE e.event_id = NEW.event_id;
+    IF v_kind IS DISTINCT FROM 'COLLECTED' THEN RETURN NEW; END IF;
     NEW.has_deadline := true;
     NEW.cycle_opened_at := now();
     NEW.due_period := fn_deadline_period('EVENT', v_sev);
@@ -2079,7 +2081,7 @@ COMMENT ON COLUMN public.event_cases.legacy IS 'V054 흐름 밖에서 정해진 
 -- Name: COLUMN event_cases.has_deadline; Type: COMMENT; Schema: public; Owner: -
 --
 
-COMMENT ON COLUMN public.event_cases.has_deadline IS 'V055 기한 대상(실제 이벤트, 흐름으로 들어온 것). [SIM]·V055 이전·legacy 는 false';
+COMMENT ON COLUMN public.event_cases.has_deadline IS 'V055 기한 대상. V061 부터 새 건은 출처 종류가 COLLECTED 인 것만. 예시·합성·V055 이전·legacy 는 false';
 
 
 --
@@ -2205,6 +2207,20 @@ $$;
 --
 
 COMMENT ON FUNCTION public.fn_cvss_band(p_score numeric) IS 'CVSS v3.x 점수를 정성 등급(NONE/LOW/MEDIUM/HIGH/CRITICAL)으로 변환';
+
+
+--
+-- Name: fn_data_sources_frozen(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.fn_data_sources_frozen() RETURNS trigger
+    LANGUAGE plpgsql
+    SET search_path TO 'pg_catalog', 'public', 'pg_temp'
+    AS $$
+BEGIN
+    RAISE EXCEPTION '출처 목록(data_sources)은 바꾸거나 지울 수 없습니다 — 새 마이그레이션으로 새 출처를 더하세요'
+        USING ERRCODE = 'insufficient_privilege';
+END $$;
 
 
 --
@@ -2621,6 +2637,46 @@ CREATE FUNCTION public.fn_severity_rank(p_label text) RETURNS integer
         ELSE NULL
     END;
 $$;
+
+
+--
+-- Name: fn_source_immutable(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.fn_source_immutable() RETURNS trigger
+    LANGUAGE plpgsql
+    SET search_path TO 'pg_catalog', 'public', 'pg_temp'
+    AS $$
+BEGIN
+    RAISE EXCEPTION '출처(source_code)는 넣은 뒤 바꿀 수 없습니다(%)', TG_TABLE_NAME
+        USING ERRCODE = 'insufficient_privilege';
+END $$;
+
+
+--
+-- Name: fn_source_writer_guard(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.fn_source_writer_guard() RETURNS trigger
+    LANGUAGE plpgsql
+    SET search_path TO 'pg_catalog', 'public', 'pg_temp'
+    AS $$
+DECLARE v_writer name; v_found boolean;
+BEGIN
+    IF (SELECT r.rolsuper FROM pg_roles r WHERE r.rolname = current_user) THEN
+        RETURN NEW;
+    END IF;
+    SELECT true, s.writer_role INTO v_found, v_writer FROM data_sources s WHERE s.source_code = NEW.source_code;
+    IF NOT coalesce(v_found, false) THEN
+        RAISE EXCEPTION '출처(source_code)를 적어야 합니다: %', coalesce(NEW.source_code, 'NULL')
+            USING ERRCODE = 'not_null_violation';
+    END IF;
+    IF v_writer IS NULL OR v_writer <> current_user THEN
+        RAISE EXCEPTION '% 계정은 출처 % 로 넣을 수 없습니다', current_user, NEW.source_code
+            USING ERRCODE = 'insufficient_privilege';
+    END IF;
+    RETURN NEW;
+END $$;
 
 
 --
@@ -3894,9 +3950,17 @@ CREATE TABLE public.assets (
     department character varying(50),
     importance_level smallint DEFAULT 3 NOT NULL,
     created_at timestamp with time zone DEFAULT now() NOT NULL,
+    source_code text NOT NULL,
     CONSTRAINT assets_asset_type_check CHECK (((asset_type)::text = ANY (ARRAY[('SERVER'::character varying)::text, ('NETWORK'::character varying)::text, ('APPLICATION'::character varying)::text, ('DATABASE'::character varying)::text, ('ENDPOINT'::character varying)::text]))),
     CONSTRAINT assets_importance_level_check CHECK (((importance_level >= 1) AND (importance_level <= 5)))
 );
+
+
+--
+-- Name: COLUMN assets.source_code; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.assets.source_code IS 'V061 출처(data_sources). 기본값 없음. 넣은 뒤 바꿀 수 없음';
 
 
 --
@@ -4077,6 +4141,31 @@ ALTER TABLE public.auth_events ALTER COLUMN event_id ADD GENERATED ALWAYS AS IDE
     NO MAXVALUE
     CACHE 1
 );
+
+
+--
+-- Name: data_sources; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.data_sources (
+    source_code text NOT NULL,
+    kind text NOT NULL,
+    writer_role name,
+    label text NOT NULL,
+    description text NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT data_sources_description_check CHECK (((length(description) >= 1) AND (length(description) <= 400))),
+    CONSTRAINT data_sources_kind_check CHECK ((kind = ANY (ARRAY['COLLECTED'::text, 'EXAMPLE'::text, 'SYNTHETIC'::text]))),
+    CONSTRAINT data_sources_label_check CHECK (((length(label) >= 1) AND (length(label) <= 40))),
+    CONSTRAINT data_sources_source_code_check CHECK ((source_code ~ '^[a-z][a-z0-9_]{1,39}$'::text))
+);
+
+
+--
+-- Name: TABLE data_sources; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.data_sources IS 'V061 데이터 출처. kind: COLLECTED(수집·실제)/EXAMPLE(손으로 적은 예시)/SYNTHETIC(합성). writer_role = 이 출처로 넣을 수 있는 유일한 계정(NULL = superuser 만). 바꾸거나 지울 수 없음';
 
 
 --
@@ -4680,6 +4769,8 @@ CREATE TABLE public.security_events (
     status character varying(15) DEFAULT 'OPEN'::character varying NOT NULL,
     description text,
     embedding public.vector(768),
+    source_code text NOT NULL,
+    ingested_at timestamp with time zone DEFAULT now() NOT NULL,
     CONSTRAINT security_events_severity_check CHECK (((severity)::text = ANY (ARRAY[('LOW'::character varying)::text, ('MEDIUM'::character varying)::text, ('HIGH'::character varying)::text, ('CRITICAL'::character varying)::text]))),
     CONSTRAINT security_events_status_check CHECK (((status)::text = ANY (ARRAY[('OPEN'::character varying)::text, ('IN_PROGRESS'::character varying)::text, ('RESOLVED'::character varying)::text])))
 );
@@ -4697,6 +4788,20 @@ COMMENT ON COLUMN public.security_events.description IS '이벤트 상세 메모
 --
 
 COMMENT ON COLUMN public.security_events.embedding IS 'description 텍스트 임베딩(jhgan/ko-sroberta-multitask, 768차원; V035 에서 all-MiniLM-L6-v2 384차원에서 교체). threat_reports.embedding 과 동일 모델/차원 -> 코사인 거리(<=>)로 직접 비교. scripts/event_threat_linker.py 가 채움. description 이 NULL 이거나 처리 전이면 NULL.';
+
+
+--
+-- Name: COLUMN security_events.source_code; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.security_events.source_code IS 'V061 출처(data_sources). 기본값 없음 — 넣을 때 반드시 적는다. 넣은 뒤 바꿀 수 없음';
+
+
+--
+-- Name: COLUMN security_events.ingested_at; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.security_events.ingested_at IS 'V061 DB 에 들어온 시각. V061 이전 행은 V061 적용 시각(실제 입력 시각 아님)';
 
 
 --
@@ -5304,6 +5409,14 @@ ALTER TABLE ONLY public.auth_events
 
 
 --
+-- Name: data_sources data_sources_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.data_sources
+    ADD CONSTRAINT data_sources_pkey PRIMARY KEY (source_code);
+
+
+--
 -- Name: deadline_policy deadline_policy_pk; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -5813,6 +5926,20 @@ CREATE TRIGGER trg_app_users_touch BEFORE UPDATE ON public.app_users FOR EACH RO
 
 
 --
+-- Name: assets trg_assets_source_immutable; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER trg_assets_source_immutable BEFORE UPDATE OF source_code ON public.assets FOR EACH ROW WHEN ((old.source_code IS DISTINCT FROM new.source_code)) EXECUTE FUNCTION public.fn_source_immutable();
+
+
+--
+-- Name: assets trg_assets_source_writer; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER trg_assets_source_writer BEFORE INSERT ON public.assets FOR EACH ROW EXECUTE FUNCTION public.fn_source_writer_guard();
+
+
+--
 -- Name: app_users trg_audit_app_users; Type: TRIGGER; Schema: public; Owner: -
 --
 
@@ -6072,6 +6199,20 @@ CREATE TRIGGER trg_case_sync_event_status AFTER UPDATE OF state ON public.event_
 
 
 --
+-- Name: data_sources trg_data_sources_frozen; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER trg_data_sources_frozen BEFORE DELETE OR UPDATE ON public.data_sources FOR EACH ROW EXECUTE FUNCTION public.fn_data_sources_frozen();
+
+
+--
+-- Name: data_sources trg_data_sources_frozen_truncate; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER trg_data_sources_frozen_truncate BEFORE TRUNCATE ON public.data_sources FOR EACH STATEMENT EXECUTE FUNCTION public.fn_data_sources_frozen();
+
+
+--
 -- Name: deadline_policy trg_deadline_policy_no_truncate; Type: TRIGGER; Schema: public; Owner: -
 --
 
@@ -6083,6 +6224,20 @@ CREATE TRIGGER trg_deadline_policy_no_truncate BEFORE TRUNCATE ON public.deadlin
 --
 
 CREATE TRIGGER trg_deadline_settings_no_truncate BEFORE TRUNCATE ON public.deadline_settings FOR EACH STATEMENT EXECUTE FUNCTION public.fn_block_mutation_append_only();
+
+
+--
+-- Name: security_events trg_events_source_immutable; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER trg_events_source_immutable BEFORE UPDATE OF source_code ON public.security_events FOR EACH ROW WHEN ((old.source_code IS DISTINCT FROM new.source_code)) EXECUTE FUNCTION public.fn_source_immutable();
+
+
+--
+-- Name: security_events trg_events_source_writer; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER trg_events_source_writer BEFORE INSERT ON public.security_events FOR EACH ROW EXECUTE FUNCTION public.fn_source_writer_guard();
 
 
 --
@@ -6212,6 +6367,14 @@ ALTER TABLE ONLY public.asset_vulnerabilities
 
 ALTER TABLE ONLY public.asset_vulnerabilities
     ADD CONSTRAINT asset_vulnerabilities_vuln_id_fkey FOREIGN KEY (vuln_id) REFERENCES public.vulnerabilities(vuln_id) ON UPDATE CASCADE ON DELETE CASCADE;
+
+
+--
+-- Name: assets assets_source_code_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.assets
+    ADD CONSTRAINT assets_source_code_fkey FOREIGN KEY (source_code) REFERENCES public.data_sources(source_code);
 
 
 --
@@ -6519,6 +6682,14 @@ ALTER TABLE ONLY public.security_events
 
 
 --
+-- Name: security_events security_events_source_code_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.security_events
+    ADD CONSTRAINT security_events_source_code_fkey FOREIGN KEY (source_code) REFERENCES public.data_sources(source_code);
+
+
+--
 -- Name: security_events security_events_vuln_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -6724,7 +6895,7 @@ CREATE POLICY p_events_svc_dashboard ON public.security_events FOR SELECT TO svc
 -- Name: security_events p_events_svc_ingest; Type: POLICY; Schema: public; Owner: -
 --
 
-CREATE POLICY p_events_svc_ingest ON public.security_events FOR INSERT TO svc_event_ingest WITH CHECK ((description ~~ '[SIM]%'::text));
+CREATE POLICY p_events_svc_ingest ON public.security_events FOR INSERT TO svc_event_ingest WITH CHECK (((source_code = 'synthetic_generator'::text) AND (description ~~ '[SIM]%'::text)));
 
 
 --
@@ -9200,6 +9371,14 @@ GRANT SELECT(created_at) ON TABLE public.assets TO svc_api;
 
 
 --
+-- Name: COLUMN assets.source_code; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(source_code) ON TABLE public.assets TO svc_api;
+GRANT INSERT(source_code) ON TABLE public.assets TO svc_kisa_import;
+
+
+--
 -- Name: SEQUENCE assets_asset_id_seq; Type: ACL; Schema: public; Owner: -
 --
 
@@ -9271,6 +9450,20 @@ GRANT SELECT ON TABLE public.audit_log_archive TO security_analyst;
 GRANT SELECT ON TABLE public.audit_log_archive TO svc_alertpoll;
 GRANT SELECT ON TABLE public.audit_log_archive TO svc_healthcheck;
 GRANT SELECT ON TABLE public.audit_log_archive TO svc_auditverify;
+
+
+--
+-- Name: TABLE data_sources; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT ON TABLE public.data_sources TO svc_api;
+GRANT SELECT ON TABLE public.data_sources TO svc_alertpoll;
+GRANT SELECT ON TABLE public.data_sources TO svc_threatlink;
+GRANT SELECT ON TABLE public.data_sources TO svc_healthcheck;
+GRANT SELECT ON TABLE public.data_sources TO svc_dashboard;
+GRANT SELECT ON TABLE public.data_sources TO svc_event_ingest;
+GRANT SELECT ON TABLE public.data_sources TO svc_kisa_import;
+GRANT SELECT ON TABLE public.data_sources TO security_admin;
 
 
 --
@@ -9894,6 +10087,7 @@ GRANT SELECT(response_id) ON TABLE public.responses TO svc_api;
 --
 
 GRANT SELECT(event_id) ON TABLE public.responses TO svc_api;
+GRANT SELECT(event_id) ON TABLE public.responses TO svc_dashboard;
 
 
 --
@@ -10162,6 +10356,24 @@ GRANT SELECT(description) ON TABLE public.security_events TO svc_api;
 --
 
 GRANT SELECT(embedding),UPDATE(embedding) ON TABLE public.security_events TO svc_threatlink;
+GRANT SELECT(embedding) ON TABLE public.security_events TO svc_healthcheck;
+
+
+--
+-- Name: COLUMN security_events.source_code; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(source_code) ON TABLE public.security_events TO svc_api;
+GRANT SELECT(source_code) ON TABLE public.security_events TO svc_alertpoll;
+GRANT SELECT(source_code) ON TABLE public.security_events TO svc_threatlink;
+GRANT SELECT(source_code) ON TABLE public.security_events TO svc_dashboard;
+
+
+--
+-- Name: COLUMN security_events.ingested_at; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(ingested_at) ON TABLE public.security_events TO svc_healthcheck;
 
 
 --
@@ -10480,5 +10692,5 @@ GRANT SELECT ON TABLE public.vw_priority_vulnerabilities TO svc_dashboard;
 -- PostgreSQL database dump complete
 --
 
-\unrestrict l9SSzMintUXiqR4U8puh2e6Z41QY0v62nuJhoquI1sSueESGIGVOBaJczqgdhE0
+\unrestrict WZmeWf5tgh1IbUebUW2laDF2e1plB9virRzvPJfKD6m26dbvTxcl4FDhfPdT0nO
 
