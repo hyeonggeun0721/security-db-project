@@ -6,6 +6,7 @@
 부서 담당자의 주소 바꾸기, 사용자 관리의 재확인(화면·JSON 모두), CSRF, 숫자 범위, 응답 시간.
 """
 import logging
+import os
 import re
 import secrets
 import time
@@ -550,4 +551,9 @@ def test_screen_response_time_with_thousands_of_events(env, adb, people):
     print(f"\n[화면 응답 시간, 이벤트 {n}건 · 확인 대기 {pending}건, 중앙값]")
     for k, v in out.items():
         print(f"  {k[0]:4} {k[1]:40} {v * 1000:7.1f} ms")
-    assert max(out.values()) < 1.0, out
+    # 기준(2-6E, 사용자 결정): 로컬 1초 미만, CI(GitHub Actions 가 넣는 CI 환경변수)에서만 2초 미만.
+    # 2-6A 에서 '내가 종료할 확인 대기'에 합성 건도 넣어 fn_case_can 호출이 약 400 → 600 건이 됐다.
+    # 측정(분석가 /todo, 이벤트 5,000·확인 대기 600): 로컬 226 ms, CI 1.08 초·1.12 초(같은 커밋 두 번) — CI 기계가 약 5배 느림.
+    # 4단계: 확인 대기 건마다 fn_case_can 을 부르는 구조를 한 번에 판정하도록 바꾸고 CI 기준도 1초로 되돌린다.
+    limit = 2.0 if os.environ.get("CI") else 1.0
+    assert max(out.values()) < limit, (limit, out)
