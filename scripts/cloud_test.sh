@@ -7,7 +7,7 @@ set -euo pipefail
 [ "${CLAUDE_CODE_REMOTE:-}" = "true" ] || { echo "클라우드 세션 전용 — 맥에서는 scripts/run_tests.sh 를 쓴다" >&2; exit 2; }
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
-BIN=/usr/lib/postgresql/16/bin; VENV=/opt/secdb-venv; PORT=5435
+BIN=/usr/lib/postgresql/16/bin; VENV=/opt/secdb-venv; PORT="${CLOUD_TEST_PORT:-5435}"   # 나눠서 동시에 돌릴 때만 바꾼다
 export PATH="$BIN:$PATH"    # migrate.py 가 부르는 psql 을 서버와 같은 판으로
 RUN="$(mktemp -d /tmp/secdb-test.XXXXXX)"; chmod 755 "$RUN"
 stop() { runuser -u postgres -- "$BIN/pg_ctl" -D "$RUN/data" -m immediate stop >/dev/null 2>&1 || true; rm -rf "$RUN"; }

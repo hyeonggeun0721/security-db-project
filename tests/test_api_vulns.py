@@ -19,15 +19,22 @@ from test_api_cases import new_event
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
 
 
-def new_vuln(adb, severity="LOW", dept=DEPT):
+def new_vuln(adb, severity="LOW", dept=DEPT, example=False):
+    """기본은 '실제 점검 결과'(scan_run 있음, 3-2 부터 화면 기본값에 보임). example=True 면 손으로 적은 예시."""
     with adb.cursor() as cur:
         cur.execute("INSERT INTO vulnerabilities (description, cvss_score, severity, source) VALUES (%s, 5.0, %s, 'MANUAL') "
                     "RETURNING vuln_id", ("api 취약점 " + secrets.token_hex(3), severity))
         vid = cur.fetchone()[0]
         cur.execute("SELECT asset_id FROM assets WHERE department = %s ORDER BY asset_id LIMIT 1", (dept,))
         aid = cur.fetchone()[0]
-        cur.execute("INSERT INTO asset_vulnerabilities (asset_id, vuln_id, status, observed_detail) VALUES (%s, %s, 'OPEN', 'x')",
-                    (aid, vid))
+        run = None
+        if not example:                    # 자산마다 같은 점검 하나를 쓴다(뒤 점검이 생기면 앞 건이 '안 보임'이 되므로)
+            cur.execute("INSERT INTO scan_runs (tool, target_asset_id, target_hostname, scanned_at) VALUES ('pytest', %s, %s, '2026-01-01') "
+                        "ON CONFLICT (tool, target_hostname, scanned_at) DO UPDATE SET tool = excluded.tool RETURNING scan_run_id",
+                        (aid, f"pytest-{aid}"))
+            run = cur.fetchone()[0]
+        cur.execute("INSERT INTO asset_vulnerabilities (asset_id, vuln_id, status, observed_detail, scan_run_id) "
+                    "VALUES (%s, %s, 'OPEN', 'x', %s)", (aid, vid, run))
     return aid, vid
 
 

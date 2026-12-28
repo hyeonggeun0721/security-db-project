@@ -345,7 +345,7 @@ def test_narrow_screen_keyboard_and_dept_scope(server, browser, adb, cast, tmp_p
     p = ctx.new_page()
     w = Watch(p, base)
     login(p, base, adb, cast["dept"])
-    for path in ("/todo", "/events", "/vulns", "/stats", "/me"):
+    for path in ("/todo", "/events", "/vulns", "/unfixed", "/stats", "/me"):
         p.goto(base + path)
         over = p.evaluate("document.documentElement.scrollWidth - window.innerWidth")
         assert over <= 1, (path, over)

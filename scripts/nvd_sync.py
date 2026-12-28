@@ -11,6 +11,11 @@ API 키:
     없으면 6초 대기 (NVD 권장 레이트리밋).
         export NVD_API_KEY=xxxxxxxx-xxxx-...   # https://nvd.nist.gov/developers/request-an-api-key
 
+한 번에 다 못 하면 나눠서(3-2):
+    이미지 점검으로 CVE 가 수백 건이 되면 하루 잡 제한(run_job.sh LIMIT=3600초)을 넘는다. 키가 없으면 한 건에 약 7초
+    (대기 6초 + 응답) → 500건이면 약 58분. 그래서 NVD_SYNC_BUDGET_SEC(기본 2400초 = 40분, 약 340건)까지만 하고 남은 것은 다음 날 잇는다.
+    순서: 아직 못 받은 것 → 지난번 오류 → 받은 지 오래된 것. 20건마다 저장하므로 중간에 끊겨도 앞의 것은 남는다.
+
 실행:
     python3 nvd_sync.py
 """
@@ -34,6 +39,15 @@ API_KEY = os.environ.get("NVD_API_KEY", "").strip()
 SLEEP_SEC = 0.6 if API_KEY else 6.0
 HEADERS = {"apiKey": API_KEY} if API_KEY else {}
 REQUEST_TIMEOUT = 40
+# 한 건이 최악(4번 모두 시간 초과)이면 4분쯤 걸린다 — 제한 3600초까지 20분을 남긴다
+BUDGET_SEC = float(os.environ.get("NVD_SYNC_BUDGET_SEC") or 2400)
+SAVE_EVERY = 20
+TARGET_SQL = """
+SELECT v.cve_id FROM vulnerabilities v LEFT JOIN nvd_cve_details n ON n.cve_id = v.cve_id
+WHERE v.cve_id IS NOT NULL
+ORDER BY CASE WHEN n.nvd_status IS NULL OR n.nvd_status = 'PENDING' THEN 0 WHEN n.nvd_status = 'ERROR' THEN 1 ELSE 2 END,
+         n.synced_at, v.cve_id
+"""
 
 
 def pick_metric(cve: dict):
@@ -109,6 +123,18 @@ ON CONFLICT (cve_id) DO UPDATE SET
 """
 
 
+def save(rows):
+    """저장할 때만 잠깐 연결한다(NVD 를 기다리는 동안 트랜잭션을 열어 두지 않는다)."""
+    if not rows:
+        return
+    conn = psycopg2.connect(dbname=DB_NAME, user=DB_USER)
+    try:
+        with conn, conn.cursor() as cur:
+            execute_values(cur, UPSERT_SQL, rows)
+    finally:
+        conn.close()
+
+
 def main():
     print(f"NVD API 키: {'사용 (요청 간 0.6s)' if API_KEY else '미사용 (요청 간 6s)'}")
 
@@ -116,16 +142,20 @@ def main():
     # svc_nvd 의 idle_in_transaction_session_timeout 에 끊긴다(2026-12-26 catchup 실행 2번 실패). 저장할 때 다시 연결.
     conn = psycopg2.connect(dbname=DB_NAME, user=DB_USER)
     with conn, conn.cursor() as cur:
-        cur.execute("SELECT cve_id FROM vulnerabilities WHERE cve_id IS NOT NULL ORDER BY cve_id")
+        cur.execute(TARGET_SQL)
         cve_ids = [row[0] for row in cur.fetchall()]
     conn.close()
-    print(f"대상 CVE {len(cve_ids)}건: {', '.join(cve_ids)}\n")
+    print(f"대상 CVE {len(cve_ids)}건 (시간 한도 {BUDGET_SEC:.0f}초)\n")
 
     rows = []
     counts = {"SYNCED": 0, "NOT_FOUND": 0, "ERROR": 0}
-    now = dt.datetime.now(dt.timezone.utc)
+    started, done = time.monotonic(), 0
 
     for i, cve_id in enumerate(cve_ids, 1):
+        if time.monotonic() - started >= BUDGET_SEC:
+            print(f"시간 한도에 닿음 — 남은 {len(cve_ids) - done}건은 다음 실행에서 이어서")
+            break
+        now = dt.datetime.now(dt.timezone.utc)
         print(f"[{i}/{len(cve_ids)}] {cve_id} ...", end=" ", flush=True)
         status, cve = fetch_cve(cve_id)
         counts[status] += 1
@@ -144,15 +174,17 @@ def main():
         else:
             rows.append((cve_id, None, None, None, None, None, None, None, None, status, now))
             print(status)
+        done += 1
+        if len(rows) >= SAVE_EVERY:
+            save(rows)
+            rows = []
 
         if i < len(cve_ids):
             time.sleep(SLEEP_SEC)
 
+    save(rows)
     conn = psycopg2.connect(dbname=DB_NAME, user=DB_USER)
-    conn.autocommit = False
     cur = conn.cursor()
-    execute_values(cur, UPSERT_SQL, rows)
-    conn.commit()
 
     # 결과 요약
     cur.execute("""
@@ -167,7 +199,7 @@ def main():
     mismatch = cur.fetchone()[0]
 
     print("\n=== 동기화 결과 ===")
-    print(f"  이번 실행: SYNCED={counts['SYNCED']}  NOT_FOUND={counts['NOT_FOUND']}  ERROR={counts['ERROR']}")
+    print(f"  이번 실행 {done}/{len(cve_ids)}건: SYNCED={counts['SYNCED']}  NOT_FOUND={counts['NOT_FOUND']}  ERROR={counts['ERROR']}")
     print(f"  nvd_cve_details 누적: SYNCED={s}  NOT_FOUND={nf}  ERROR={err}  (synced_at={last})")
     print(f"  vw_cvss_nvd_mismatch 불일치 건수: {mismatch}")
 

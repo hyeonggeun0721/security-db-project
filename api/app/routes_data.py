@@ -73,7 +73,7 @@ _ASSET_SELECT = ("SELECT a.asset_id, a.asset_name, a.asset_type, a.department, a
 @router.get("/assets", summary="자산 목록")
 def assets(request: Request, s: Session = Depends(deps.require_user),
            department: str | None = Query(None, max_length=50),
-           asset_type: Literal["SERVER", "NETWORK", "APPLICATION", "DATABASE", "ENDPOINT"] | None = None,
+           asset_type: Literal["SERVER", "NETWORK", "APPLICATION", "DATABASE", "ENDPOINT", "CONTAINER_IMAGE"] | None = None,
            page: int = Query(1, ge=1, le=10_000), page_size: int = Query(50, ge=1, le=MAX_PAGE_SIZE)):
     where, args = [], []
     if department is not None:
@@ -85,6 +85,54 @@ def assets(request: Request, s: Session = Depends(deps.require_user),
     return _list(request, s, _ASSET_SELECT, "assets a", where, args, "a.asset_id", page, page_size)
 
 
+def latest_image_scans(request: Request, s: Session, asset_id: int | None = None) -> list[dict]:
+    """이미지마다 마지막 점검 하나(3-2). 처음 이후로 고친 버전이 나온 적 없는 것(unfixed)과, 전에는 나왔지만 마지막 점검에
+    안 나온 것(unfixed_not_in_last_scan)을 함께 센다. 볼 수 있는 자산만(RLS)."""
+    with request.app.state.db.api_tx(s.token) as cur:
+        cur.execute("""
+            WITH last AS (SELECT DISTINCT ON (asset_id) * FROM image_scans
+                          WHERE %(a)s::int IS NULL OR asset_id = %(a)s ORDER BY asset_id, scanned_at DESC)
+            SELECT l.asset_id, l.image_name, l.image_ref, l.image_digest, l.scanned_at, l.vuln_db_updated_at, l.trivy_version,
+                   l.os_name, l.os_eosl, l.cnt_findings AS findings, l.cnt_critical AS critical, l.cnt_high AS high,
+                   l.cnt_fixable AS fixable, f.unfixed, f.unfixed_critical, f.unfixed_not_in_last_scan
+            FROM last l CROSS JOIN LATERAL (
+                 SELECT count(DISTINCT vuln_ref) FILTER (WHERE last_scan_run_id = l.scan_run_id) AS unfixed,
+                        count(DISTINCT vuln_ref) FILTER (WHERE last_scan_run_id = l.scan_run_id AND severity = 'CRITICAL') AS unfixed_critical,
+                        count(DISTINCT vuln_ref) FILTER (WHERE last_scan_run_id <> l.scan_run_id) AS unfixed_not_in_last_scan
+                 FROM image_findings WHERE asset_id = l.asset_id AND vuln_id IS NULL) f
+            ORDER BY l.image_name""", {"a": asset_id})
+        return cur.fetchall()
+
+
+@router.get("/image-scans", summary="컨테이너 이미지마다 마지막 점검(시각·digest·취약점 DB 날짜·건수)")
+def image_scans(request: Request, s: Session = Depends(deps.require_user)):
+    return {"items": latest_image_scans(request, s)}
+
+
+@router.get("/image-findings/unfixed", summary="수정본 없는 취약점(마지막 점검 기준) — 처리 건이 아니라 보기만 한다")
+def unfixed_findings(request: Request, s: Session = Depends(deps.require_user),
+                     asset_id: int | None = Query(None, ge=1), severity: Literal["HIGH", "CRITICAL"] | None = None,
+                     page: int = Query(1, ge=1, le=10_000), page_size: int = Query(50, ge=1, le=MAX_PAGE_SIZE)):
+    where, args = ["f.vuln_id IS NULL",
+                   "f.last_scan_run_id = (SELECT i.scan_run_id FROM image_scans i WHERE i.asset_id = f.asset_id "
+                   "ORDER BY i.scanned_at DESC LIMIT 1)"], []
+    for col, val in (("f.asset_id", asset_id), ("f.severity", severity)):
+        if val is not None:
+            where.append(f"{col} = %s")
+            args.append(val)
+    # 한 줄 = 이미지 × 취약점 번호(처리 건을 세는 단위와 같게). 패키지는 묶어서 보여 준다
+    group = (f"(SELECT f.asset_id, f.vuln_ref, min({sev_rank('f.severity')}) AS sev_no, max(f.cvss_score) AS cvss_score, "
+             "max(f.title) AS title, min(f.published_date) AS published_date, min(f.first_seen_at) AS first_seen_at, "
+             "string_agg(DISTINCT f.fix_status, ', ') AS fix_status, "
+             "json_agg(json_build_object('type', f.pkg_type, 'name', f.pkg_name, 'installed', f.installed_version) "
+             "ORDER BY f.pkg_type, f.pkg_name) AS packages "
+             f"FROM image_findings f WHERE {' AND '.join(where)} GROUP BY f.asset_id, f.vuln_ref) g JOIN assets a ON a.asset_id = g.asset_id")
+    return _list(request, s, "SELECT g.asset_id, a.asset_name, a.department, g.vuln_ref, "
+                 "CASE g.sev_no WHEN 0 THEN 'CRITICAL' ELSE 'HIGH' END AS severity, g.cvss_score, g.title, g.published_date, "
+                 "g.first_seen_at, g.fix_status, g.packages FROM " + group, group, [], args,
+                 "g.sev_no, g.published_date DESC NULLS LAST, a.asset_name, g.vuln_ref", page, page_size)
+
+
 @router.get("/assets/{asset_id}", summary="자산 하나")
 def asset(asset_id: int, request: Request, s: Session = Depends(deps.require_user)):
     with request.app.state.db.api_tx(s.token) as cur:
@@ -92,6 +140,8 @@ def asset(asset_id: int, request: Request, s: Session = Depends(deps.require_use
         row = cur.fetchone()
     if row is None:                                    # 없는 것과 볼 수 없는 것을 구별하지 않는다
         raise ApiError(404, "not_found", "자산이 없습니다.")
+    if row["asset_type"] == "CONTAINER_IMAGE":         # 3-2: 마지막 점검(시각·digest·취약점 DB 날짜·건수)
+        row["image_scan"] = next(iter(latest_image_scans(request, s, asset_id)), None)
     return row
 
 
@@ -225,7 +275,7 @@ def event(event_id: int, request: Request, s: Session = Depends(deps.require_use
 @router.get("/vulnerabilities", summary="취약점 기준 정보(+ 내가 볼 수 있는 자산 중 열린 수)")
 def vulnerabilities(request: Request, s: Session = Depends(deps.require_user),
                     severity: Severity | None = None,
-                    source: Literal["NVD", "SCAN", "MANUAL"] | None = None,
+                    source: Literal["NVD", "SCAN", "MANUAL", "TRIVY"] | None = None,
                     page: int = Query(1, ge=1, le=10_000), page_size: int = Query(50, ge=1, le=MAX_PAGE_SIZE)):
     where, args = [], []
     if severity is not None:
