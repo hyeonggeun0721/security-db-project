@@ -11,6 +11,20 @@
 
 _최종 갱신: 2026-12-28 14:05 KST (2-5: 종료 확인 회차 기준·잠금 순서 V056 + 웹 화면·관리 재확인 V057 반영. 따로 적지 않은 값은 2026-12-25 확인)_
 
+> **2-6 진행 중 (2026-12-28 중단 — 노트북 종료, 사용자 지시로 로컬 커밋만·push 안 함)**
+> - 끝남: **2-6A** `aa7b967`(V058 운영 14:33), **2-6B** `d7415ff`(V059 운영 14:45, svc_loginwatch, 대시보드 평소 끔). 아직 push 안 함.
+>   - 지시서와 다른 점: A 에서 V058 을 써서 B 는 V059 가 됨. 이벤트 '최신순'은 등급을 같은 시각일 때만 봄(기한순은 `sort=due`). 로그인 실패 수에 MFA_FAIL 포함. 관리자 잠김은 1시간 안이면 같은 상황. 대시보드는 8시간 뒤 스스로 멈춤.
+>   - B 시험 버그로 실제 notify 가 2번 불림(14:38·14:41, `logs/alerts.log`). macOS 알림만 가고 Discord 는 가지 않음. 고침.
+> - **2-6C 진행 중**(로컬 커밋 "2-6C 진행 중"): 결과는 `reports/security_review_2-6C.md`.
+>   - 고친 것: C-1 로그 주입, C-2 NUL 500, C-3 느린 연결 마비(`app/serve.py` 받기 시한 + 처리 중 요청 상한), C-4 로그인 대량 시도(해시 경로 16개), C-5 API 이미지 setuptools·wheel, C-6 V060 정리 함수 하한, C-7 옛 덤프 권한 600·700(바로 적용함), C-8 NoDataFound 404.
+>   - 새 도구: `scripts/pentest_env.sh`·`pentest_probe.py`·`rekey_mfa.py`. 새 시험: `tests/test_api_web_hardening.py`(-k 로만 통과 확인).
+> - **남은 일(다시 시작할 때 순서대로)**:
+>   1. ZAP 로그인 상태 검사 **미완료, 다시 해야 함**(제외 경로는 RUN_ORDER 2-6C).
+>   2. `run_tests.sh` 전체.
+>   3. V060 + API 이미지(serve.py·오류 처리·setuptools 제거) 운영 적용: 백업 → 예행연습 → 적용 → api 재빌드·재시작 → 백업 잡이 덤프 폴더 700 에서 도는지 확인 → `sql/schema_dump.sql` 갱신.
+>   4. 2-6C 커밋 정리. D(README·DEMO·SECURITY_REVIEW, AI 문구 2안 질문). E(전체·브라우저 시험, 운영 확인, 「현재 상태」 다시 쓰기, push, CI 기록).
+> - **사용자 확인 필요**: `secrets/roles_*.txt` 5개를 비밀번호 관리자로 옮긴 뒤 지우기(svc_loginwatch 포함). 옛 V016 role 비밀번호가 지금 값과 다른지 오프라인 비교는 자동 권한 판정에 막혀 "확인 안 함".
+
 ### 1. 위치 · 환경
 - 경로 **`~/security_db_project/`**. GitHub **공개(PUBLIC)** 저장소 `origin` → `github.com/hyeonggeun0721/security-db-project`. 비밀번호·키·인증서·덤프는 절대 커밋 금지(`.gitignore`: `.env*`, `secrets/`, `deploy/certs/`, `db_backups/`, `logs/`, `*.dump` 등). 매 라운드 commit + push.
 - **운영 = Docker Compose(`compose.yaml`)**, 2026-12-25 00:07 전환. 상시 서비스 5개:

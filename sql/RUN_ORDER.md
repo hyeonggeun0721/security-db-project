@@ -543,6 +543,25 @@ docker compose stop dashboard                          # 끄기
 - 시험: `tests/test_login_watch_db.py`(20/21회 경계·2단계 실패 포함, 몰림 1번·끝남 무알림·다시 몰림, 16분 전 기록 무시·오래된 미발송 버림, 재시도, 관리자 잠김 1시간 규칙·다른 역할 무알림, 본문에 아이디·주소 없음, role 최소권한, 잡 스크립트 가짜 notify),
   `tests/test_docker_watch.py`(대시보드 꺼짐 OK, 다른 컨테이너는 그대로 FAIL).
 
+## 보안 점검 고친 것 (2-6C) — V060, `api/app/serve.py`·`main.py`, 2026-12-28
+
+결과 전체: `reports/security_review_2-6C.md`. 다시 해 보기: `scripts/pentest_env.sh up` → `scripts/pentest_probe.py` → `scripts/pentest_env.sh down`
+(db-test 와 내부 전용 네트워크만. **이 환경을 띄운 동안 `run_tests.sh` 를 돌리지 않는다** — 끝날 때 db-test 를 지워 환경의 DB 가 사라진다).
+- **API 실행**: 이미지 CMD 가 `python -m app.serve`(uvicorn 명령줄 대신).
+  - 요청을 10초 안에 다 보내지 않는 연결은 끊는다(`API_RECEIVE_DEADLINE`).
+  - 동시 처리 상한은 연결이 아니라 **처리 중인 요청 64개**, 비밀번호 해시 경로는 따로 **16개**. 넘으면 503 "잠시 뒤에 다시 하세요."
+- **오류 응답**: DB 의 DataError(글자 속 NUL 등)는 400, NoDataFound 는 404(처리 중 세션이 끊긴 경우 포함). 로그에 남기는 경로의 제어 문자는 `\xNN`.
+- **V060**: `fn_purge_auth_events` 는 1년 미만, `fn_purge_job_runs` 는 90일 미만을 거부한다(22023). 잡은 기본값을 써서 그대로 돈다.
+- **API 이미지**: setuptools·wheel 을 지운다(실행에 필요 없음, Trivy 의 빌드용 패키지 취약점).
+
+### 키 교체 (db-test 일회용 환경에서 직접 해 봄, 2026-12-28)
+| 키 | 순서 | 영향 |
+|---|---|---|
+| `secrets/api_mfa_key` | 1) 새 줄 `<새 번호>:<새 키>` 를 **맨 위에** 넣고 옛 줄은 둔다 → `docker compose restart api`<br>2) `PGHOST=localhost PGPORT=5434 PGUSER=postgres PGDATABASE=security_db PGPASSFILE=… .venv/bin/python scripts/rekey_mfa.py --key-file secrets/api_mfa_key` (미리 보기) → 같은 명령에 `--apply`<br>3) "키 번호별 행" 에 옛 번호가 없으면 옛 줄을 지우고 → `docker compose restart api` | 없음(로그인한 세션 유지, 2단계 다시 등록 불필요). 키 파일 사본은 비밀번호 관리자에 |
+| `secrets/api_hmac_key` | 새 값으로 바꾼다(`gen_api_keys.sh` 는 있으면 그대로 두므로 직접 32바이트 base64) → `docker compose restart api` | 세션은 유지. 열려 있던 화면의 폼만 한 번 새로 고침. 없는 아이디 HMAC 이 이어지지 않음 |
+| 서비스 role 비밀번호 | `bootstrap_role_passwords.py --roles <role> …`(위 「API 서버」·2-4 와 같은 방법) → 해당 pgpass 파일 → 그 컨테이너 재시작 | 재시작 전에는 열린 연결로 계속 돈다 |
+- 파일을 바꿀 때는 **같은 파일을 덮어쓴다**(편집기·`>`). 새 파일로 바꿔치기(`mv`)하면 bind mount 된 컨테이너에는 옛 내용이 보인다.
+
 ## 순서·의존성 표
 
 | V### | 파일 | 구분 | 선행 의존 |

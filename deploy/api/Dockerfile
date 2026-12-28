@@ -18,6 +18,7 @@ COPY api/requirements.lock /tmp/req/requirements.lock
 RUN set -eux; \
     pip install --no-deps --require-hashes -r /tmp/req/requirements.lock; \
     pip check; \
+    pip uninstall -y setuptools wheel; \
     rm -rf /tmp/req; \
     groupadd --system --gid 10001 app; \
     useradd --system --uid 10001 --gid app --home-dir /app --shell /usr/sbin/nologin app
@@ -31,8 +32,5 @@ EXPOSE 8443
 # 헬스체크: 컨테이너 안에서 HTTPS 로(인증서 검증은 개발용 CA 로) — Host 는 허용 목록 값
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
     CMD ["python", "-m", "app.healthcheck"]
-CMD ["python", "-m", "uvicorn", "--factory", "app.main:create_app", \
-     "--host", "0.0.0.0", "--port", "8443", \
-     "--ssl-certfile", "/run/secrets/api_tls_crt", "--ssl-keyfile", "/run/secrets/api_tls_key", \
-     "--no-server-header", "--no-access-log", "--no-proxy-headers", \
-     "--timeout-keep-alive", "5", "--limit-concurrency", "64", "--h11-max-incomplete-event-size", "16384"]
+# 2-6C: uvicorn 명령줄 대신 app/serve.py — 요청 받기 시한 10초(느린 연결), 동시 처리 상한은 연결이 아니라 요청 수(main.InFlightLimit)
+CMD ["python", "-m", "app.serve"]

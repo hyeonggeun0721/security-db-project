@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -38,6 +39,15 @@ _BASE_HEADERS = [
     (b"permissions-policy", b"camera=(), microphone=(), geolocation=(), payment=()"),
 ]
 _INTERNAL_BODY = json.dumps({"error": "internal", "message": "처리 중 오류가 났습니다."}, ensure_ascii=False).encode()
+MAX_IN_FLIGHT = 64          # 동시에 처리하는 요청 수 상한(연결 수가 아님 — serve.py 참고)
+_CTRL = re.compile(r"[\x00-\x1f\x7f]")
+
+
+def safe_path(path: str, limit: int = 200) -> str:
+    """로그에 넣을 경로. 줄바꿈 같은 제어 문자는 \\xNN 으로 바꿔 가짜 로그 줄을 만들 수 없게 한다(2-6C)."""
+    return _CTRL.sub(lambda m: "\\x%02x" % ord(m.group()), path[:limit])
+
+
 # HSTS 는 보내지 않는다: 브라우저의 HSTS 는 포트와 무관하게 "localhost" 전체에 걸려 http 대시보드(8501)를 막는다.
 
 
@@ -51,10 +61,39 @@ class HostCheck:
         if scope["type"] == "http":
             host = dict(scope["headers"]).get(b"host", b"").decode("latin-1").lower()
             if host not in self.allowed:
-                log.info("거부 host_not_allowed %s %s", scope["method"], scope["path"][:200])
+                log.info("거부 host_not_allowed %s %s", scope["method"], safe_path(scope["path"]))
                 await _plain(send, 400, b"Bad Request")
                 return
         await self.app(scope, receive, send)
+
+
+# 비밀번호 해시(argon2id)를 돌리는 경로. 이 경로끼리는 따로 낮은 상한을 둬, 로그인 대량 시도가 전체 상한을 다 차지해
+# 다른 사용자의 조회까지 503 이 되지 않게 한다(2-6C).
+HASH_PATHS = frozenset({"/login", "/api/v1/auth/login", "/api/v1/auth/reauth", "/password", "/api/v1/me/password"})
+MAX_HASH_IN_FLIGHT = 16
+
+
+class InFlightLimit:
+    """처리 중인 요청이 상한을 넘으면 503(2-6C). uvicorn 의 limit_concurrency 는 열린 연결까지 세서, 아무것도 안 보내는
+    연결 64개로 모든 요청을 막을 수 있었다. 여기서는 실제로 앱에 들어온 요청만 센다. 해시 경로는 따로 16개까지."""
+
+    def __init__(self, app, limit: int, hash_limit: int = MAX_HASH_IN_FLIGHT):
+        self.app, self.limit, self.hash_limit, self.n, self.h = app, limit, hash_limit, 0, 0
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            return await self.app(scope, receive, send)
+        hashing = scope["method"] == "POST" and scope["path"] in HASH_PATHS
+        if self.n >= self.limit or (hashing and self.h >= self.hash_limit):
+            await _plain(send, 503, "잠시 뒤에 다시 하세요.".encode())
+            return
+        self.n += 1
+        self.h += hashing
+        try:
+            await self.app(scope, receive, send)
+        finally:
+            self.n -= 1
+            self.h -= hashing
 
 
 class BodyTooLarge(Exception):
@@ -129,7 +168,7 @@ class SecurityHeadersAndLog:
         except BodyTooLarge:
             raise
         except Exception as exc:  # noqa: BLE001 — 처리되지 않은 예외: 종류·위치만 남기고 일반 500(원문·traceback 없음)
-            log.error("처리 오류 종류=%s 위치=%s 경로=%s", type(exc).__name__, _where(exc), path[:200])
+            log.error("처리 오류 종류=%s 위치=%s 경로=%s", type(exc).__name__, _where(exc), safe_path(path))
             if status[0] == 0:
                 status[0] = 500
                 body = _INTERNAL_BODY
@@ -139,7 +178,7 @@ class SecurityHeadersAndLog:
                 await send({"type": "http.response.body", "body": body})
         finally:
             if path != "/healthz":
-                log.info("%s %s %s %dms", scope["method"], path[:200], status[0], (time.monotonic() - t0) * 1000)
+                log.info("%s %s %s %dms", scope["method"], safe_path(path), status[0], (time.monotonic() - t0) * 1000)
 
 
 def _where(exc: BaseException) -> str:
@@ -237,13 +276,20 @@ def create_app(settings: config.Settings | None = None, database: Database | Non
     @app.exception_handler(psycopg.Error)
     async def db_exc(request: Request, exc: psycopg.Error):
         log.error("DB 오류 sqlstate=%s 종류=%s 경로=%s", getattr(exc, "sqlstate", None), type(exc).__name__,
-                  request.url.path[:200])
+                  safe_path(request.url.path))
         if isinstance(exc, (psycopg.OperationalError,)) or type(exc).__name__ == "PoolTimeout":
             return _error(request, 503, "unavailable", "잠시 뒤에 다시 하세요.")
+        if isinstance(exc, psycopg.errors.NoDataFound):
+            # 2-6C(ZAP): 요청 처리 중에 세션이 끊기거나 대상이 사라지면 DB 함수가 P0002 를 낸다 — 500 이 아니라 404
+            return _error(request, 404, "not_found", "없거나 볼 수 없는 항목입니다.")
+        if isinstance(exc, psycopg.DataError):
+            # 2-6C: 넣은 값 자체가 DB 에 들어갈 수 없는 경우(글자 속 NUL, 범위 밖 숫자 등) — 서버 오류가 아니라 입력 오류
+            return _error(request, 400, "invalid_input", "입력값이 올바르지 않습니다.")
         return _error(request, 500, "internal", "처리 중 오류가 났습니다.")
 
-    # 바깥 → 안: HostCheck → BodyLimit → 헤더·기록 → 앱
+    # 바깥 → 안: 처리 중 요청 상한 → HostCheck → BodyLimit → 헤더·기록 → 앱
     app.add_middleware(SecurityHeadersAndLog)
     app.add_middleware(BodyLimit, limit=settings.max_body_bytes)
     app.add_middleware(HostCheck, allowed=settings.allowed_hosts)
+    app.add_middleware(InFlightLimit, limit=MAX_IN_FLIGHT)
     return app

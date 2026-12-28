@@ -83,7 +83,8 @@ def expected_csrf(request: Request) -> str | None:
 
 def _reject(request: Request, kind: str, message: str):
     # 어떤 검사에서 거부했는지 종류만 남긴다(토큰·Origin 값·쿠키는 남기지 않음)
-    log.warning("거부 %s %s %s", kind, request.method, request.url.path[:200])
+    from .main import safe_path
+    log.warning("거부 %s %s %s", kind, request.method, safe_path(request.url.path))
     raise ApiError(403, kind, message)
 
 

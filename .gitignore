@@ -47,3 +47,6 @@ Claude outputs/
 
 # KISA 스캔 증적(import 로그)은 예외로 포함
 !reports/kisa_scans/*.log
+
+# 보안 점검의 고치지 않은 약점 재현 메모(공개 저장소에 올리지 않음, 2-6C)
+reports/private/
