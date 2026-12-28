@@ -78,7 +78,7 @@ _최종 갱신: 2026-12-29 00:40 KST — **3-2 완료(A 클라우드 + B 맥)**:
 
 ### 5. 테스트 · CI
 - pytest **744개**(`run_tests.sh`, 12-28 23:45 맥 전체 통과) — 실제 브라우저(Playwright Chromium) 시험 포함. 3-2A 추가: `test_example_vulns_db.py`·`test_image_scan_db.py`·`test_image_scan_scripts.py`·`test_api_image_scan.py`. 시험의 '수집' 이벤트는 시험 DB 에만 있는 출처 `pytest_collected`(conftest)로 넣는다.
-- CI(`migrate-check.yml`, 매 push): DB·워커·API 이미지 빌드 → pip-audit(API 실패 처리, 워커 경고) → 빈 DB 에 V001~최신 → `미적용 0 · drift 0` → API 컨테이너 스모크 → pytest. 최근 성공 run 52316308639(`9597d7c`, PR #1 3-2A 병합) — 744 passed, V001~V063 재현 63·0·0, API 스모크 통과.
+- CI(`migrate-check.yml`, 매 push): DB·워커·API 이미지 빌드 → pip-audit(API 실패 처리, 워커 경고) → 빈 DB 에 V001~최신 → `미적용 0 · drift 0` → API 컨테이너 스모크 → pytest. 최근 성공 run 52326145382(`557efe0`, 3-2B) — 744 passed, V001~V063 재현 63·0·0, API 스모크 통과.
 - CI·pytest 가 대신하지 않는 검증: `RUN_ORDER.md` 「CI 에서 빠지는 검증」.
 - 시험 스크립트 두 개: 맥 `scripts/run_tests.sh`(db-test 컨테이너, 전체) · 클라우드 `scripts/cloud_test.sh`(Docker 없이 PG 16, 브라우저·Docker 시험 제외, 맥에서는 종료 코드 2). 작업 규칙은 루트 `CLAUDE.md`.
 
@@ -198,6 +198,8 @@ _최종 갱신: 2026-12-29 00:40 KST — **3-2 완료(A 클라우드 + B 맥)**:
 - cosign 을 맥에 설치했다(사용자 결정).
 
 **실수**: 표본 대조 중 한 번, 접속 설정 파일 경로를 틀리게 적어 `psql` 4번이 **맥 5432(Homebrew, 잠금)** 유닉스 소켓으로 붙으려 했다 — DB `summer` 가 없어 접속 단계에서 끝났고 질의는 실행되지 않았다. 그 뒤 명령마다 `PGPORT=5434` 확인을 넣었다.
+
+**CI**: run 52326145382(`557efe0`) **success** — 744 passed, 빈 DB 에 V001~V063 재현 63·0·0, API 스모크 통과.
 
 **확인하지 못한 것**: launchd 가 실제로 검사·가져오기까지 하는 자동 실행(위 이유), 자동 실행 실패 알림, 운영 화면에서 새 처리 건·`/unfixed` 를 직접 본 것(운영 로그인 안 함 — 화면은 시험에서만), 클라우드 `cloud_test.sh`(맥 라운드).
 
