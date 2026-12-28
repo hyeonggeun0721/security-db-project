@@ -9,7 +9,7 @@
 
 ## 현재 상태
 
-_최종 갱신: 2026-12-28 18:25 KST — **2단계 완료**(2-6 보안 점검·마무리 반영). 따로 적지 않은 값은 이 시각 운영 기준_
+_최종 갱신: 2026-12-28 19:30 KST — **2단계 완료**(2-6 보안 점검·마무리, 2-7 문서 정정·클라우드 준비 반영). 운영 값은 12-28 18:25 기준_
 
 ### 1. 위치 · 환경
 - 경로 **`~/security_db_project/`**. GitHub **공개(PUBLIC)** 저장소 `origin` → `github.com/hyeonggeun0721/security-db-project`. 비밀번호·키·인증서·덤프는 절대 커밋 금지(`.gitignore`: `.env*`, `secrets/`, `deploy/certs/`, `db_backups/`, `logs/`, `*.dump`, `reports/private/` 등). 매 라운드 commit + push.
@@ -76,6 +76,7 @@ _최종 갱신: 2026-12-28 18:25 KST — **2단계 완료**(2-6 보안 점검·�
 - pytest **632개**(`run_tests.sh`, 12-28 18:15 전체 통과) — 실제 브라우저(Playwright Chromium) 시험 포함. 2-6 추가: `test_api_web_fixes.py` 7(A) · `test_login_watch_db.py` 8 · `test_docker_watch.py` 4(B) · `test_api_web_hardening.py` 14(C).
 - CI(`migrate-check.yml`, 매 push): DB·워커·API 이미지 빌드 → pip-audit(API 실패 처리, 워커 경고) → 빈 DB 에 V001~최신 → `미적용 0 · drift 0` → API 컨테이너 스모크 → pytest. 최근 성공 run 52269106473(`467f0d4`, 2-6) — 632 passed, V001~V060 재현 60·0·0, API 스모크 통과, pip-audit API 0건·워커 1건(pillow 13.0.0, 고친 판 없음, 경고).
 - CI·pytest 가 대신하지 않는 검증: `RUN_ORDER.md` 「CI 에서 빠지는 검증」.
+- 시험 스크립트 두 개: 맥 `scripts/run_tests.sh`(db-test 컨테이너, 전체) · 클라우드 `scripts/cloud_test.sh`(Docker 없이 PG 16, 브라우저·Docker 시험 제외, 맥에서는 종료 코드 2). 작업 규칙은 루트 `CLAUDE.md`.
 
 ### 6. 완료된 기능 (누적)
 - 0단계 이전: 핵심 스키마·pgvector·감사로그 해시체인·RBAC/RLS·CVSS/EPSS·NVD·KISA 스캐너·실시간 알림·유사 사례 매칭·SOC 대시보드(V001~V037).
@@ -110,7 +111,7 @@ _최종 갱신: 2026-12-28 18:25 KST — **2단계 완료**(2-6 보안 점검·�
 - **노트북 잠자기·재시동 중 정지** — 잡·WAL 보관·알림이 멈춘다. 놓친 일일 잡만 깨어난 뒤 채운다. → 상시 서버로 옮길 때.
 - **백업·키가 같은 맥에 있음** — pgBackRest 저장소·덤프·`secrets/pgbackrest_cipher`·`secrets/api_mfa_key`. → 원격 저장소(repo2), 사용자가 비밀번호 관리자에 사본.
 - **`secrets/roles_*.txt` 평문 5개 남음** — 사용자가 비밀번호 관리자로 옮긴 뒤 지운다(Claude 는 지우지 않음).
-- **옛 V016 role 비밀번호와 지금 값 비교는 "확인 안 함"** — 자동 권한 판정에 막힘.
+- **옛 V016 role 비밀번호** — 2026-12-22(1-2 C) 운영 컨테이너 클러스터에서 6개 role 모두 거부 확인, 그 뒤 pytest 는 운영과 분리. 2-6 에서는 다시 확인하지 않음(2-7 정정).
 - **실제 데이터 수집 없음** — 실제 이벤트 42건, 나머지는 합성. 여러 사람이 실제 업무에 써 본 적 없음. → **3단계**
 - **기존 이벤트 1,173건은 `legacy`** — 담당자·종료 사유 없이 옮김(지어내지 않음).
 - **할 일의 '종료할 수 있는 확인 대기'는 건마다 규칙 함수** — 확인 대기 600건에서 분석가 할 일 로컬 226 ms, CI 1.08초·1.12초(2-6A 에서 합성 건도 세어 `fn_case_can` 호출 약 400 → 600, CI 기계는 약 5배 느림). 응답 시간 시험 기준은 **로컬 1초 미만 그대로, CI(`CI` 환경변수)에서만 2초 미만**(2-6E, 사용자 결정). 수천 건이면 더 느려진다(4단계).
@@ -123,6 +124,7 @@ _최종 갱신: 2026-12-28 18:25 KST — **2단계 완료**(2-6 보안 점검·�
 - **합성 이벤트를 `[SIM]` 제목 글자로만 구분함** — 실제 수집이 들어오면 출처 컬럼(또는 별도 표)으로 나눌지, 합성 생성을 끌지.
 - **`fds-integration` 브랜치의 V038·V039 번호 충돌** — 그 브랜치의 `V038__fds_fraud_events.sql`·`V039__fds_alert_digest.sql` 이 main 의 V038(헬스체크)·V039(서비스 role)와 번호가 겹친다(마지막 커밋 2026-11-06). 합치려면 새 번호로 다시 써야 하고, 합칠지부터 정한다.
 - `svc_auth` 구조(위 R-1), 스케줄러 비밀번호 나누기, 실제 수집 경로의 인증.
+- **사람용 DB 계정(`security_analyst`·`security_admin`·`security_manager`)을 NOLOGIN 으로 바꿀지** — 지금 운영에서 로그인하는 곳은 없고, 남은 곳은 대시보드 직접 실행 기본값·옛 문서 예시·비밀번호 교체 스크립트(2-7 조사).
 
 ### 8. 다음 단계 로드맵
 | 단계 | 내용 |
@@ -135,6 +137,47 @@ _최종 갱신: 2026-12-28 18:25 KST — **2단계 완료**(2-6 보안 점검·�
 ---
 
 ## 히스토리
+
+### 2026-12-28 KST — 2단계(2-7): 문서 정정 + 클라우드 준비
+
+지시서 `reports/prompts/2-7_문서정정_클라우드준비.md`. **운영 DB·API·컨테이너는 바꾸지 않았다. 새 마이그레이션 없음.** 운영에는 접속하지 않았다(GRANT·POLICY 는 `sql/schema_dump.sql` 로 확인).
+
+**1. 사실과 다른 설명 고침**
+
+| 문서 | 고치기 전 | 고친 뒤 | 근거 |
+|---|---|---|---|
+| README 「권한 경계」 2 · DEMO 예상 질문 | `svc_api` 는 표를 직접 못 읽는다 / 읽을 권한이 없다 | 필요한 열만 SELECT(V046·V050·V054·V055), 그 표는 모두 RLS → 유효한 세션 토큰이 없으면 업무 데이터 0행. **예외: `departments`(이름·설명)는 RLS 없음.** INSERT·UPDATE·DELETE 권한 없음, 바꾸는 일은 DB 함수로만 | `schema_dump.sql`: `GRANT SELECT(열) … TO svc_api` 11개 표, `p_*_svc_api` 정책 10개, 쓰기 GRANT 0 |
+| README 구조 그림 | `svc_api → 함수 → RLS → 표` 한 길, `svc_auth: 로그인 함수만`, `svc_dashboard: 뷰 읽기만`, 잡은 `함수 몇 개씩` | `svc_api` 읽기는 RLS 를 거쳐 표로, 쓰기는 함수로 두 길. `svc_auth: 로그인 함수 + 사용자 표 읽기`, `svc_dashboard: 읽기만(표·뷰 일부)`, 잡은 `필요한 표·함수만` + 일부 잡의 표 직접 읽기·추가 | `svc_auth` 는 `app_users` SELECT(정책 `USING true`) + 함수 17개. `svc_dashboard` 는 표 7개·뷰 5개 SELECT. 잡 role 9개에 표 권한(alertpoll 19 · nvd 24 · healthcheck 18 …), 함수만인 것은 maintenance·deadline·loginwatch·pgbackrest |
+| README 「권한 경계」 3 | 잡 계정은 필요한 함수만 실행 | 필요한 표·열·함수에만 권한, 함수만인 계정도 있음 | 위와 같음 |
+| README 설계 결정 표 | API DB 계정은 슈퍼유저·소유자·RLS 우회 아님 | + 읽기는 열 권한 + RLS, 쓰기는 함수로만 | 위와 같음 |
+| README 설계 결정 · DEMO 0:50 | 합성은 할 일·현황에서 기본으로 뺌 | 많이 쌓이는 숫자에서만 빼고, 배정된 건·내가 종료할 확인 대기는 '합성' 표시로 보임 | 2-6A(`pages_work.todo`) |
+| DEMO 1:10 | 그 부서 담당자이거나 활성 관리자·분석가 | 활성 사용자 중 그 부서 담당자이거나 관리자·분석가 | `fn_case_eligible`(모두 `is_active`) |
+| DEMO Q 실제 사용 | 개발자가 역할별 계정으로 | 제가 역할별 시험 계정으로 | README 「만든 방법」(사용자 문안) |
+| SECURITY_REVIEW · 2-6C 보고서 | 로그인 응답 시간 27·28 ms | 최종 실행 26·26 ms(고치기 전 27·28) | `probe_final` 18:15 결과 |
+| SECURITY_REVIEW | 일회용 API 이미지는 운영과 같음 | 운영과 같은 Dockerfile·같은 코드에서 만든 이미지 | `pentest_env.sh`(`security-db/api:pentest`) |
+
+- 그대로 둔 것(코드·기록과 맞음): 이벤트 3,911/실제 42/합성 3,869, RTO 2.2초, 헬스체크 8개 항목, 잡 16개, 시험 632, 직접 공격 시험 20가지, 8번 동시 종료 → 1건, 기한 7/30/90/180·1/3/7/14·EPSS 0.95, 5회 → 15분 잠금, 화면 문구 2개(`routes_cases.py`), 매니저 조회만(`fn_flow_rule` `read_only`), bandit 21·gitleaks 72커밋, C-5 취약점 2건, R-4 문장. README 첫머리 "대학 데이터베이스 강의 기말 프로젝트에서 시작" 은 저장소에 근거가 없어 물었고 **사용자가 사실이라고 답해 그대로 둠**.
+- 구조 그림은 mermaid-cli 로 다시 그려 오류 없이 그려지는 것을 확인.
+
+**2. 옛 V016 비밀번호 "확인 안 함" 정정**
+- 1-2 C(2026-12-22) 표: 운영 컨테이너 클러스터에서 6개 role 모두 V016 옛 비밀번호 **거부**, 새 비밀번호 접속. 12-25 전환(1-5B)은 같은 클러스터 안에 `createdb` + `pg_restore` 로 DB 만 복원해 role 비밀번호는 12-22 값 그대로(roles 덤프는 `--no-role-passwords`). 그 뒤 pytest 는 운영과 분리된 db-test 에서만.
+- `docs/SECURITY_REVIEW.md`·`reports/security_review_2-6C.md`·「현재 상태」를 "12-22 에 거부 확인, 그 뒤 pytest 는 운영과 분리, 2-6 에서는 다시 확인하지 않음"으로. 2-6 히스토리의 "확인 안 함" 줄은 규칙대로 고치지 않음(이 항목이 정정).
+- 운영에 다시 로그인하거나 권한 판정을 우회하지 않았다.
+- **사람용 DB 계정(`security_analyst`·`security_admin`·`security_manager`) 쓰는 곳 조사**(코드·설정만):
+  - 지금 운영에서 이 계정으로 로그인하는 곳 **없음**: API 는 `svc_api`·`svc_auth`, 잡은 `svc_*`, 대시보드는 compose 가 `SOC_DASHBOARD_DB_USER=svc_dashboard`. `secrets/pgpass`·`pgpass_container`·`pgpass_api` 에 이 계정 줄 0개(사용자 이름 열만 셈).
+  - 남은 곳: `scripts/soc_dashboard.py` 기본값과 `.env.example` 의 `SOC_DASHBOARD_DB_USER=security_manager`(compose 밖에서 직접 띄울 때), `RUN_ORDER.md` 의 옛 `streamlit run`(security_manager 접속) 안내·`TLS_SSL_GUIDE.md` psql 예시, `bootstrap_role_passwords.py`(이 계정 비밀번호 교체), 시험(`SET ROLE` 만 — 로그인 불필요).
+  - 아직 LOGIN + 비밀번호가 있다. NOLOGIN 으로 바꿀지는 **3단계에서 사용자가 정함**(「현재 상태」 3단계 항목에 추가).
+
+**3. 클라우드 준비**
+- `CLAUDE.md`·`scripts/cloud_test.sh` 를 저장소 규칙과 대조해 고침(두 파일 모두 이번에 처음 커밋):
+  - `cloud_test.sh`: `deploy/postgres/postgresql.conf` 를 그대로 붙여 `listen_addresses='*'`(컨테이너용)가 됐다 → `-c listen_addresses=localhost`(127.0.0.1 규칙). `migrate.py` 가 부르는 `psql` 을 서버와 같은 판으로 `PATH` 앞에 PG 16 bin 추가. 실행 권한 755(run_tests.sh 와 같게).
+  - `CLAUDE.md`: 맥 5432(Homebrew 잠금)·5433(다른 프로젝트) 접속 금지와 접속법, 운영 적용은 끝까지 할 수 있을 때만, 새 잡은 재시작 직후 손으로 한 번, `run_tests.sh` 가 db-test 를 지우는 점 추가.
+  - 맞는 것 확인: 건너뛰는 시험(브라우저 2파일은 `SKIP_BROWSER_TESTS=1` 을 지킴, Docker 가 필요한 것은 `test_catchup.py` 잠금 3개뿐), conftest 의 `cluster_name=security_db_test` 확인, 인증서 SAN(localhost·127.0.0.1), 설치 패키지가 시험 import 를 덮음, CI 이름 `migrate-check`.
+- 맥에서 `bash scripts/cloud_test.sh` → 안내 한 줄, **종료 코드 2**, 아무것도 만들지 않음(고친 뒤 다시 확인).
+- README 시험 항목과 `RUN_ORDER.md` 「테스트」에 두 시험 스크립트 차이 한 줄.
+- **확인 안 함**: 클라우드 세션에서 실제로 끝까지 도는지(PG 16 + pgvector 0.8.0 설치, `runuser`·`/opt` 권한)는 맥에서 확인할 수 없다.
+
+**지시서와 다르게 한 것**: 없음. 지시서 밖으로 README 「설계 결정」의 합성 문장·DEMO 문장 3개, 2-6C 보고서의 V016·응답 시간 줄도 같은 기준으로 고침.
 
 ### 2026-12-28 KST — 2단계(2-6): 화면 수정(V058) · 대시보드 끄기·로그인 이상 알림(V059) · 보안 점검(V060) · README — **2단계 완료**
 

@@ -110,6 +110,7 @@ python3 scripts/migrate.py baseline --up-to NNN   # 기존 DB 채택: V001~VNNN 
 2026-12-22(1-2) 추가: V039 서비스 role — 각 role 이 자기 잡의 SQL 은 성공하고 다른 테이블 쓰기·DELETE·DDL·
 감사로그 수정·role 생성은 `42501` 로 거부, superuser 는 `postgres` 하나 → `tests/test_service_roles.py`(70건).
 테스트는 `scripts/run_tests.sh` 로 테스트 전용 클러스터(`db-test`)에서만 돈다.
+(클라우드 세션 전용 `scripts/cloud_test.sh` 는 Docker 없이 PG 16 일회용 클러스터로 브라우저·Docker 시험을 뺀 빠른 확인만 한다 — 맥에서는 종료 코드 2 로 아무것도 하지 않고 끝난다. 최종 판정은 CI.)
 
 ### CI 에서 빠지는 검증 (2026-12-22, CI `migrate.py up --skip-verify`)
 
