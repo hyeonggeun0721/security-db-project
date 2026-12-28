@@ -587,17 +587,18 @@ def test_event_deadlines(su):
     assert c["has_deadline"] and c["due_period"] == dt.timedelta(days=1)
     cur.execute("SELECT %s - now()", (c["due_at"],))
     assert cur.fetchone()[0] == dt.timedelta(days=1)
-    # [SIM] · 흐름 밖(처음부터 IN_PROGRESS) · V055 이전 이벤트는 기한 없음
+    # 합성 · 예시(3-1: 출처 종류가 COLLECTED 가 아님) · 흐름 밖(처음부터 IN_PROGRESS) · V055 이전 이벤트는 기한 없음
     cur.execute("SELECT asset_id FROM assets WHERE department = %s LIMIT 1", (DEPT,))
     aid = cur.fetchone()[0]
     cur.execute("SELECT event_type_name FROM event_types LIMIT 1")
     et = cur.fetchone()[0]
-    for desc, status in (("[SIM] 합성", "OPEN"), ("스크립트 입력", "IN_PROGRESS")):
-        cur.execute("INSERT INTO security_events (asset_id, event_type, severity, status, description, detected_at) "
-                    "VALUES (%s, %s, 'CRITICAL', %s, %s, now()) RETURNING event_id", (aid, et, status, desc))
+    for desc, status, src in (("[SIM] 합성", "OPEN", "synthetic_generator"), ("손으로 쓴 예시", "OPEN", "example_seed"),
+                              ("[SIM] 처럼 보이지만 수집", "IN_PROGRESS", "pytest_collected")):
+        cur.execute("INSERT INTO security_events (asset_id, event_type, severity, status, description, detected_at, source_code) "
+                    "VALUES (%s, %s, 'CRITICAL', %s, %s, now(), %s) RETURNING event_id", (aid, et, status, desc, src))
         assert ecase(cur, cur.fetchone()[0])["has_deadline"] is False, desc
     cur.execute("SELECT count(*), count(*) FILTER (WHERE c.has_deadline) FROM event_cases c JOIN security_events e USING (event_id) "
-                "WHERE e.detected_at < '2026-01-01'")                               # 마이그레이션 시드(실제 이벤트 42건)
+                "WHERE e.detected_at < '2026-01-01'")                               # 마이그레이션 시드(손으로 쓴 예시 42건 중 일부)
     seeded, with_deadline = cur.fetchone()
     assert seeded > 0 and with_deadline == 0
     # 등급이 낮아지면 그대로, 높아지면 줄어듦(이력)

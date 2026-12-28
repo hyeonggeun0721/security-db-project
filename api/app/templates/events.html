@@ -1,5 +1,5 @@
 {% extends "base.html" %}
-{% from "_macros.html" import ev_table, pager %}
+{% from "_macros.html" import ev_table, pager, kind_bar, hidden_note %}
 {% block title %}이벤트 · security_db{% endblock %}
 {% block content %}
 <h1>이벤트</h1>
@@ -21,8 +21,8 @@
     {% for d in departments %}<option value="{{ d }}"{% if f.department == d %} selected{% endif %}>{{ d }}</option>{% endfor %}
   </select></label>
   <label>자산 번호 <input name="asset_id" value="{{ f.asset_id or '' }}" inputmode="numeric" pattern="[0-9]*" maxlength="9" size="6"></label>
-  <label>합성([SIM]) <select name="sim">
-    {% for k, t in [('hide','빼기'),('show','포함'),('only','합성만')] %}<option value="{{ k }}"{% if f.sim == k %} selected{% endif %}>{{ t }}</option>{% endfor %}
+  <label>데이터 종류 <select name="kind">
+    {% for k, t in kinds.items() %}<option value="{{ k }}"{% if f.kind == k %} selected{% endif %}>{{ t }}</option>{% endfor %}
   </select></label>
   <label>순서 <select name="sort">
     {% for k, t in [('','최신순'),('due','기한 급한 순')] %}<option value="{{ k }}"{% if (f.sort or '') == k %} selected{% endif %}>{{ t }}</option>{% endfor %}
@@ -31,7 +31,10 @@
   <button type="submit">거르기</button> <a href="/events">처음 값으로</a>
 </form>
 {% if f.closable %}<p class="hint">내가 지금 종료할 수 있는 확인 대기 건만 보고 있습니다. <a href="/events{{ qs(f, closable='', page=none) }}">이 조건 빼기</a></p>{% endif %}
-{% if f.sim == 'hide' %}<p class="hint">합성 이벤트([SIM])는 뺐습니다(거르기의 ‘합성’에서 포함).</p>{% endif %}
-{% if out.total == 0 %}<p class="empty">조건에 맞는 이벤트가 없습니다.</p>
+{% macro kurl(k) %}/events{{ qs(f, kind=k, page=none) }}{% endmacro %}
+{{ kind_bar(f.kind, kinds, kurl) }}
+{{ hidden_note(f.kind, out.by_kind, kurl) }}
+{% if out.total == 0 and f.kind == 'real' and out.by_kind and not out.by_kind.real %}<p class="empty">아직 수집한 이벤트가 없습니다. 예시·합성은 거르기의 ‘데이터 종류’에서 볼 수 있습니다.</p>
+{% elif out.total == 0 %}<p class="empty">조건에 맞는 이벤트가 없습니다.</p>
 {% else %}{{ ev_table(out['items'], '이벤트 목록') }}{{ pager('/events', f, out.page, pages, out.total, qs) }}{% endif %}
 {% endblock %}

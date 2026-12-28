@@ -147,16 +147,16 @@ def test_list_filters_and_event_deadline_fields(env, adb, people):
     # 이벤트: 기한 있는 건과 없는 건을 구분
     eid = new_event(adb, "HIGH")
     with adb.cursor() as cur:
-        cur.execute("SELECT event_id FROM security_events WHERE description LIKE '[SIM]%%' OR detected_at < '2026-01-01' "
+        cur.execute("SELECT event_id FROM security_events WHERE source_code <> 'pytest_collected' "   # 예시·합성(3-1: 기한 없음)
                     "ORDER BY event_id LIMIT 1")
         old = cur.fetchone()[0]
     ev = cs["an1"].get(f"/api/v1/events/{eid}").json()
     assert ev["case"]["deadline"]["basis_severity"] == "HIGH" and ev["case"]["deadline"]["overdue"] is False
     assert cs["an1"].get(f"/api/v1/events/{old}").json()["case"]["deadline"] is None
-    items = cs["an1"].get("/api/v1/events", params={"deadline": "any", "page_size": 100}).json()["items"]
+    items = cs["an1"].get("/api/v1/events", params={"deadline": "any", "page_size": 100}).json()["items"]   # 기본 = 실제만
     mine = next(i for i in items if i["event_id"] == eid)
     assert mine["has_deadline"] is True and mine["due_at"] and mine["overdue"] is False
-    none = cs["an1"].get("/api/v1/events", params={"deadline": "none", "page_size": 5}).json()["items"]
+    none = cs["an1"].get("/api/v1/events", params={"deadline": "none", "page_size": 5, "kind": "all"}).json()["items"]
     assert none and all(i["has_deadline"] is False and i["due_at"] is None and i["overdue"] is None for i in none)
 
 

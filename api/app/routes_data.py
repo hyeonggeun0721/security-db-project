@@ -19,6 +19,24 @@ MAX_PAGE_SIZE = 100
 Severity = Literal["LOW", "MEDIUM", "HIGH", "CRITICAL"]
 
 
+# 데이터 종류(3-1, V061 data_sources.kind). 화면·JSON 이 같은 규칙을 쓴다 — 기본은 '실제만'(수집한 것).
+Kind = Literal["real", "example", "synthetic", "all"]
+KIND_DB = {"real": "COLLECTED", "example": "EXAMPLE", "synthetic": "SYNTHETIC"}
+# 옛 sim= 주소(2-5~2-7) → 종류. 화면: hide/show/only, JSON: exclude/all/only. 모르는 값은 기본(실제만)
+_SIM_TO_KIND = {"hide": "real", "exclude": "real", "show": "all", "all": "all", "only": "synthetic"}
+
+
+def resolve_kind(kind: str | None, sim: str | None) -> str:
+    if kind:
+        return kind
+    return _SIM_TO_KIND.get(sim or "", "real")
+
+
+def kind_cond(kind: str, alias: str = "ds") -> list[str]:
+    """종류 조건(고정 문자열만 — 값은 KIND_DB 의 상수)."""
+    return [] if kind == "all" else [f"{alias}.kind = '{KIND_DB[kind]}'"]
+
+
 def sev_rank(col: str) -> str:
     """등급을 긴급 → 높음 → 보통 → 낮음 순으로 세우는 정렬 식(2-6A). 글자 순(DESC)이면 MEDIUM·LOW·HIGH·CRITICAL 이 된다.
     col 은 코드 안의 고정 열 이름만 넣는다(사용자 입력 아님)."""
@@ -96,9 +114,10 @@ def asset_vulnerabilities(asset_id: int, request: Request, s: Session = Depends(
 
 
 _EVENT_FROM = ("security_events e JOIN assets a ON a.asset_id = e.asset_id "
+               "JOIN data_sources ds ON ds.source_code = e.source_code "
                "LEFT JOIN event_cases c ON c.event_id = e.event_id")
 _EVENT_SELECT = ("SELECT e.event_id, e.asset_id, a.asset_name, a.department, e.vuln_id, e.event_type, e.severity, "
-                 "e.detected_at, e.status, e.description, c.state AS case_state, c.assignee_user_id, c.version AS case_version, "
+                 "e.detected_at, e.status, e.description, e.source_code, ds.kind AS source_kind, c.state AS case_state, c.assignee_user_id, c.version AS case_version, "
                  # 기한(2-4): 기한이 없는 건은 has_deadline=false, due_at·overdue·due_soon 은 null
                  "c.has_deadline, CASE WHEN c.has_deadline THEN c.due_at END AS due_at, "
                  "CASE WHEN c.has_deadline THEN c.state <> 'CLOSED' AND c.due_at <= now() END AS overdue, "
@@ -116,7 +135,8 @@ def events(request: Request, s: Session = Depends(deps.require_user),
            asset_id: int | None = Query(None, ge=1),
            event_type: str | None = Query(None, max_length=30),
            since: datetime | None = None, until: datetime | None = None,
-           sim: Literal["all", "exclude", "only"] = "all",
+           kind: Kind | None = Query(None, description="데이터 종류: real(수집한 실제, 기본) · example(예시) · synthetic(합성) · all(전부)"),
+           sim: Literal["all", "exclude", "only"] | None = Query(None, description="옛 이름(3-1 전). exclude=real, all=all, only=synthetic"),
            case_state: CaseState | None = None,
            department: str | None = Query(None, max_length=50),
            assignee: str | None = Query(None, pattern=r"^(me|none|[1-9][0-9]{0,17})$",
@@ -166,15 +186,21 @@ def events(request: Request, s: Session = Depends(deps.require_user),
     if until is not None:
         where.append("e.detected_at < %s")
         args.append(until)
-    if sim == "exclude":
-        where.append("coalesce(e.description, '') NOT LIKE '[SIM]%%'")
-    elif sim == "only":
-        where.append("e.description LIKE '[SIM]%%'")
     if closable:
         where.append("c.state = 'PENDING_REVIEW' AND fn_case_can(c.event_id, 'CLOSE')")
+    kind = resolve_kind(kind, sim)
     order = (f"c.due_at NULLS LAST, {sev_rank('e.severity')}, e.event_id" if sort == "due"
              else f"e.detected_at DESC, {sev_rank('e.severity')}, e.event_id DESC")
-    out = _list(request, s, _EVENT_SELECT, _EVENT_FROM, where, args, order, page, page_size)
+    out = _list(request, s, _EVENT_SELECT, _EVENT_FROM, where + kind_cond(kind), args, order, page, page_size)
+    out["kind"] = kind
+    # 같은 조건에서 종류만 다른 건수(빈 화면 안내·'예시 N건 숨김' 표시용). 종료 가능 거르기(건마다 규칙 함수)는 세지 않는다
+    out["by_kind"] = None
+    if not closable:
+        with request.app.state.db.api_tx(s.token) as cur:
+            cond = (" WHERE " + " AND ".join(where)) if where else ""
+            cur.execute(f"SELECT ds.kind, count(*) AS n FROM {_EVENT_FROM}{cond} GROUP BY 1", args)
+            got = {r["kind"]: r["n"] for r in cur.fetchall()}
+        out["by_kind"] = {k: got.get(v, 0) for k, v in KIND_DB.items()}
     if out["items"]:
         with request.app.state.db.api_tx(s.token) as cur:
             n = routes_cases.names(cur, [i["assignee_user_id"] for i in out["items"]])

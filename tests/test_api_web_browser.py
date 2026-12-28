@@ -117,8 +117,8 @@ def new_event(adb, severity, desc):
         aid = cur.fetchone()[0]
         cur.execute("SELECT event_type_name FROM event_types ORDER BY 1 LIMIT 1")
         et = cur.fetchone()[0]
-        cur.execute("INSERT INTO security_events (asset_id, event_type, severity, status, description, detected_at) "
-                    "VALUES (%s, %s, %s, 'OPEN', %s, now() - interval '3 hours') RETURNING event_id", (aid, et, severity, desc))
+        cur.execute("INSERT INTO security_events (asset_id, event_type, severity, status, description, detected_at, source_code) "
+                    "VALUES (%s, %s, %s, 'OPEN', %s, now() - interval '3 hours', 'pytest_collected') RETURNING event_id", (aid, et, severity, desc))
         return cur.fetchone()[0]
 
 

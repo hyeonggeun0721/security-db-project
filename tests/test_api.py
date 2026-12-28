@@ -405,7 +405,7 @@ def test_dept_user_scope_idor_and_no_ip(env, adb):
     assert dept.get(f"/api/v1/assets/{other_asset}").status_code == 404
     assert dept.get(f"/api/v1/assets/{other_asset}/vulnerabilities").status_code == 404
     assert dept.get(f"/api/v1/events/{other_event}").status_code == 404
-    r = dept.get("/api/v1/events", params={"asset_id": other_asset})
+    r = dept.get("/api/v1/events", params={"asset_id": other_asset, "kind": "all"})
     assert r.status_code == 200 and r.json()["total"] == 0
     r = dept.get("/api/v1/assets", params={"department": OTHER_DEPT})
     assert r.json()["total"] == 0
@@ -414,7 +414,7 @@ def test_dept_user_scope_idor_and_no_ip(env, adb):
     assert items and {i["department"] for i in items} == {DEPT}
     assert all(i["ip_address"] is None for i in items)
     assert dept.get(f"/api/v1/assets/{own_asset}").json()["ip_address"] is None
-    ev = dept.get("/api/v1/events", params={"page_size": 100}).json()["items"]
+    ev = dept.get("/api/v1/events", params={"page_size": 100, "kind": "all"}).json()["items"]   # 3-1: 기본은 실제만(시드는 예시)
     assert ev and {e["department"] for e in ev} == {DEPT}
     # 분석가는 다른 부서도·IP 도 보임
     assert ana.get(f"/api/v1/assets/{other_asset}").json()["ip_address"] is not None

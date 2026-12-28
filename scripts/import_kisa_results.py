@@ -137,8 +137,8 @@ def main():
             print(f"\nasset '{asset_name}' 기존 사용 (asset_id={asset_id})")
         else:
             cur.execute(
-                "INSERT INTO assets (asset_name, asset_type, ip_address, department, importance_level) "
-                "VALUES (%s, 'SERVER', NULL, %s, %s) RETURNING asset_id",
+                "INSERT INTO assets (asset_name, asset_type, ip_address, department, importance_level, source_code) "
+                "VALUES (%s, 'SERVER', NULL, %s, %s, 'kisa_u_scan') RETURNING asset_id",   # V061 출처(KISA 점검)
                 (asset_name, a.asset_department, a.asset_importance))
             asset_id = cur.fetchone()[0]
             print(f"\nasset '{asset_name}' 신규 생성 (asset_id={asset_id}, dept={a.asset_department}, importance={a.asset_importance})")

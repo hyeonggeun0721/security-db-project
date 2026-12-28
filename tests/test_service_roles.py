@@ -69,6 +69,9 @@ def test_svc_threatlink_can_embed_and_insert_matches(su):
         "SELECT event_id, description FROM security_events WHERE description IS NOT NULL AND embedding IS NULL",
         "UPDATE security_events SET embedding = embedding WHERE event_id = (SELECT min(event_id) FROM security_events)",
         "SELECT report_id, title FROM threat_reports WHERE embedding IS NOT NULL",
+        # 3-1: THREAT_REPORT 대상에서 합성을 출처로 뺀다(event_threat_linker.link_threat_reports)
+        "SELECT e.event_id FROM security_events e WHERE e.embedding IS NOT NULL AND NOT EXISTS (SELECT 1 FROM data_sources s "
+        "WHERE s.source_code = e.source_code AND s.kind = 'SYNTHETIC')",
         "INSERT INTO event_threat_matches (event_id, match_type, matched_report_id, matched_event_id, similarity) "
         "SELECT min(event_id), 'PAST_EVENT', NULL, max(event_id), 0.9 FROM security_events "
         "ON CONFLICT (event_id, match_type, COALESCE(matched_report_id,-1), COALESCE(matched_event_id,-1)) DO NOTHING",
@@ -105,8 +108,9 @@ def test_v040_cosine_operator_still_denied_for_other_service_roles(su):
 
 def test_svc_alertpoll_reads_events_and_records_alerts(su):
     rows = run_as(su, "svc_alertpoll", [
-        "SELECT e.event_id, e.event_type, e.severity, e.detected_at, e.status, coalesce(e.description,''), a.asset_name "
-        "FROM security_events e JOIN assets a ON a.asset_id = e.asset_id LIMIT 1",
+        "SELECT e.event_id, e.event_type, e.severity, e.detected_at, e.status, coalesce(e.description,''), a.asset_name, s.kind "
+        "FROM security_events e JOIN assets a ON a.asset_id = e.asset_id "
+        "JOIN data_sources s ON s.source_code = e.source_code LIMIT 1",
         "SELECT audit_id, problem FROM fn_verify_audit_chain()",
         "INSERT INTO alert_log (alert_type, ref_key, severity, summary, is_synthetic, payload) "
         "VALUES ('CRITICAL_EVENT', 'pytest-svc', 'CRITICAL', 's', false, '{}') "
@@ -139,8 +143,9 @@ def test_svc_nvd_upserts_nvd_columns_and_watch_candidates(su):
 
 def test_svc_healthcheck_reads_freshness_and_records_health(su):
     run_as(su, "svc_healthcheck", [
-        "SELECT max(detected_at) FROM security_events WHERE description LIKE '[SIM]%'",
-        "SELECT max(matched_at) FROM event_threat_matches",
+        # 3-1 fresh_match: 임베딩 안 된 채 오래 남은 이벤트
+        "SELECT count(*) FILTER (WHERE ingested_at < now()), now() - min(ingested_at), count(*) "
+        "FROM security_events WHERE description IS NOT NULL AND embedding IS NULL",
         "SELECT max(epss_model_date) FROM nvd_cve_details",
         "SELECT count(*) FROM fn_verify_audit_chain()",
         "INSERT INTO alert_log (alert_type, ref_key, severity, summary, channels, payload) "
@@ -167,8 +172,8 @@ def test_svc_kisa_import_upserts_scan_results(su):
     su.rollback()
     rows = run_as(su, "svc_kisa_import", [
         "SELECT asset_id FROM assets WHERE asset_name = 'pytest-kisa-host'",
-        sql.SQL("INSERT INTO assets (asset_name, asset_type, ip_address, department, importance_level) "
-                "VALUES ('pytest-kisa-host', 'SERVER', NULL, {}, {}) RETURNING asset_id").format(
+        sql.SQL("INSERT INTO assets (asset_name, asset_type, ip_address, department, importance_level, source_code) "
+                "VALUES ('pytest-kisa-host', 'SERVER', NULL, {}, {}, 'kisa_u_scan') RETURNING asset_id").format(
                     sql.Literal(dept), sql.Literal(importance)),
         "INSERT INTO vulnerabilities (cve_id, description, cvss_score, severity, published_date, source, finding_ref, remediation) "
         "VALUES (NULL, 'pytest', 5.0, 'MEDIUM', NULL, 'SCAN', 'KISA-U-99', 'r') "
@@ -284,13 +289,17 @@ def test_v042_svc_pgbackrest_has_backup_functions_only(su):
 # ---------------------------------------------------------------------------
 # soc_dashboard.py 가 실제로 내는 쿼리와 같은 형태(합성 데이터 필터 포함)
 DASHBOARD_QUERIES = [
-    "SELECT count(*) FROM security_events WHERE description LIKE '[SIM]%'",
-    "SELECT count(*) FROM responses WHERE action_taken LIKE '[SIM]%'",
-    "SELECT count(*) FROM security_events WHERE status='OPEN' AND coalesce(description,'') NOT LIKE '[SIM]%'",
+    # 3-1: 합성은 설명 글자가 아니라 출처 종류로 가린다(soc_dashboard._SYN_SRC/_SYN_EV)
+    "SELECT count(*) FROM security_events WHERE source_code IN (SELECT source_code FROM data_sources WHERE kind = 'SYNTHETIC')",
+    "SELECT count(*) FROM responses WHERE event_id IN (SELECT event_id FROM security_events WHERE source_code IN "
+    "(SELECT source_code FROM data_sources WHERE kind = 'SYNTHETIC'))",
+    "SELECT count(*) FROM security_events e WHERE status='OPEN' AND e.source_code NOT IN "
+    "(SELECT source_code FROM data_sources WHERE kind = 'SYNTHETIC')",
     "SELECT count(*) FROM vw_asset_risk_score WHERE risk_label='CRITICAL'",
     "SELECT count(*) FROM audit_log WHERE NOT (table_name='security_events' AND row_pk::int IN "
-    "(SELECT event_id FROM security_events WHERE description LIKE '[SIM]%')) AND NOT (table_name='responses' "
-    "AND row_pk::int IN (SELECT response_id FROM responses WHERE action_taken LIKE '[SIM]%'))",
+    "(SELECT event_id FROM security_events WHERE source_code IN (SELECT source_code FROM data_sources WHERE kind = 'SYNTHETIC'))) "
+    "AND NOT (table_name='responses' AND row_pk::int IN (SELECT response_id FROM responses WHERE event_id IN "
+    "(SELECT event_id FROM security_events WHERE source_code IN (SELECT source_code FROM data_sources WHERE kind = 'SYNTHETIC'))))",
     "SELECT severity, count(*) FROM security_events GROUP BY severity",
     "SELECT COALESCE(v.attack_tactic, '(미매핑)'), count(*) FROM security_events e "
     "LEFT JOIN vulnerabilities v ON v.vuln_id = e.vuln_id GROUP BY 1",

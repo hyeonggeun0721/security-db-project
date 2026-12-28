@@ -25,11 +25,12 @@ router = APIRouter(include_in_schema=False)
 # 거르기 폼은 '전부'를 빈 값으로 보낸다
 Severity = Literal["", "LOW", "MEDIUM", "HIGH", "CRITICAL"]
 CaseStateQ = Literal["", "NEW", "ASSIGNED", "IN_PROGRESS", "PENDING_REVIEW", "CLOSED", "OPEN"]
-SimQ = Literal["hide", "show", "only"]
+KindQ = Literal["", "real", "example", "synthetic", "all"]
+# 옛 sim= 주소(3-1 전)도 오류 없이 받는다 — 모르는 값은 기본(실제만). 길이만 제한
+OldSim = Query(None, max_length=10)
 PAGE_SIZE = 50
 TODO_LIMIT = 15
-SIM_COND = "coalesce(e.description, '') NOT LIKE '[SIM]%%'"
-_SIM_JSON = {"hide": "exclude", "show": "all", "only": "only"}
+KIND_LABEL = {"real": "실제만", "example": "예시", "synthetic": "합성", "all": "전부"}
 
 # 이유를 글로 보여 줄 만한 것만(단순 상태 불일치는 DB 함수가 이미 뺌)
 _BLOCK_SHOWN = ("read_only", "needs_other_reviewer", "risk_accept_admin_only", "high_needs_review",
@@ -84,12 +85,13 @@ def _section(cur, select, frm, where: list[str], args: list, order: str, limit: 
 
 
 @router.get("/todo")
-def todo(request: Request, s: Session = Depends(views.page_user), sim: Literal["hide", "show"] = "hide"):
+def todo(request: Request, s: Session = Depends(views.page_user), kind: KindQ = "", sim: str | None = OldSim):
     t0 = time.monotonic()
     reviewer = s.role in ("ADMIN", "ANALYST")
-    # 2-6A: 합성([SIM])을 빼는 것은 많이 쌓이는 것(담당자 없음·확인 대기 숫자·열린 건수)만.
-    #       나에게 배정된 건과 내가 종료할 확인 대기는 합성이어도 항상 보이고 숫자에 들어간다(목록에 '합성' 표시).
-    ev_sim = [] if sim == "show" else [SIM_COND]
+    kind = routes_data.resolve_kind(kind or None, sim)
+    # 3-1(2-6A 규칙 유지): 데이터 종류로 거르는 것은 많이 쌓이는 것(담당자 없음·확인 대기 숫자·기한·열린 건수)만.
+    #       나에게 배정된 건과 내가 종료할 확인 대기는 종류와 관계없이 항상 보이고 숫자에 들어간다(목록에 '예시'·'합성' 표시).
+    ev_sim = routes_data.kind_cond(kind)
     ev_order = f"c.due_at NULLS LAST, {routes_data.sev_rank('e.severity')}, e.event_id"
     vu_order = f"c.due_date NULLS LAST, {routes_data.sev_rank('v.severity')}, c.asset_id, c.vuln_id"
     sec: dict[str, dict] = {}
@@ -116,9 +118,10 @@ def todo(request: Request, s: Session = Depends(views.page_user), sim: Literal["
                                         limit=TODO_LIMIT if s.role == "MANAGER" else 0)
         sec["ev_due"] = _section(cur, _EV_SEL, _EV_FROM, [_EV_DUE, *ev_sim], [], ev_order)
         sec["vu_due"] = _section(cur, _VU_SEL, _VU_FROM, [_VU_DUE], [], vu_order)
-        cur.execute(f"SELECT count(*) FILTER (WHERE NOT ({SIM_COND})) AS sim_open, count(*) AS open "
-                    f"FROM {_EV_FROM} WHERE c.state <> 'CLOSED'")
-        counts = cur.fetchone()
+        cur.execute(f"SELECT ds.kind, count(*) AS n FROM {_EV_FROM} WHERE c.state <> 'CLOSED' GROUP BY 1")
+        got = {r["kind"]: r["n"] for r in cur.fetchall()}
+        by_kind = {k: got.get(v, 0) for k, v in routes_data.KIND_DB.items()}
+        counts = {}
         cur.execute(f"SELECT count(*) AS open FROM {_VU_FROM} WHERE c.state <> 'CLOSED'")
         counts["vu_open"] = cur.fetchone()["open"]
         n_ev = routes_cases.names(cur, [i["assignee_user_id"] for k, v in sec.items() if k.startswith("ev") for i in v["items"]])
@@ -127,24 +130,23 @@ def todo(request: Request, s: Session = Depends(views.page_user), sim: Literal["
         names = n_ev if k.startswith("ev") else n_vu
         for i in v["items"]:
             i["assignee_name"] = names.get(i["assignee_user_id"])
-    ev_open = counts["open"] - (0 if sim == "show" else counts["sim_open"])
-    return render(request, "todo.html", {"nav": "todo", "sec": sec, "sim": sim, "reviewer": reviewer,
-                                         "sim_open": counts["sim_open"], "ev_open": ev_open, "vu_open": counts["vu_open"],
-                                         "links": _todo_links(sim, reviewer),
+    ev_open = sum(by_kind.values()) if kind == "all" else by_kind[kind]
+    return render(request, "todo.html", {"nav": "todo", "sec": sec, "kind": kind, "kinds": KIND_LABEL, "reviewer": reviewer,
+                                         "by_kind": by_kind, "ev_open": ev_open, "vu_open": counts["vu_open"],
+                                         "links": _todo_links(kind, reviewer),
                                          "elapsed_ms": int((time.monotonic() - t0) * 1000)})
 
 
-def _todo_links(sim: str, reviewer: bool) -> dict[str, tuple[str, str]]:
+def _todo_links(kind: str, reviewer: bool) -> dict[str, tuple[str, str]]:
     """할 일의 숫자·'모두 보기'가 여는 목록(2-6A). 숫자와 **같은 조건**이어야 한다 — 시험이 개수를 맞춰 본다.
-    합성 포함 여부는 지금 고른 것(sim)을 그대로 넘기고, 합성도 항상 세는 칸(내 담당·내가 종료할 확인 대기)은 sim=show."""
-    ev_sim = "show" if sim == "show" else "hide"
+    데이터 종류는 지금 고른 것(kind)을 그대로 넘기고, 종류와 관계없이 세는 칸(내 담당·내가 종료할 확인 대기)은 kind=all."""
     return {
-        "mine": ("/events?state=OPEN&assignee=me&sim=show&sort=due", "/vulns?state=OPEN&assignee=me"),
-        "review": (("/events?state=PENDING_REVIEW&closable=1&sim=show&sort=due", "/vulns?state=PENDING_REVIEW&closable=1")
-                   if reviewer else (f"/events?state=PENDING_REVIEW&sim={ev_sim}&sort=due", "/vulns?state=PENDING_REVIEW")),
-        "due": (f"/events?state=OPEN&deadline=urgent&sim={ev_sim}&sort=due", "/vulns?state=OPEN&deadline=urgent"),
-        "unassigned": (f"/events?state=NEW&assignee=none&sim={ev_sim}&sort=due", "/vulns?state=NEW&assignee=none"),
-        "open": (f"/events?state=OPEN&sim={ev_sim}", "/vulns?state=OPEN"),
+        "mine": ("/events?state=OPEN&assignee=me&kind=all&sort=due", "/vulns?state=OPEN&assignee=me"),
+        "review": (("/events?state=PENDING_REVIEW&closable=1&kind=all&sort=due", "/vulns?state=PENDING_REVIEW&closable=1")
+                   if reviewer else (f"/events?state=PENDING_REVIEW&kind={kind}&sort=due", "/vulns?state=PENDING_REVIEW")),
+        "due": (f"/events?state=OPEN&deadline=urgent&kind={kind}&sort=due", "/vulns?state=OPEN&deadline=urgent"),
+        "unassigned": (f"/events?state=NEW&assignee=none&kind={kind}&sort=due", "/vulns?state=NEW&assignee=none"),
+        "open": (f"/events?state=OPEN&kind={kind}", "/vulns?state=OPEN"),
     }
 
 
@@ -168,17 +170,19 @@ def events_page(request: Request, s: Session = Depends(views.page_user),
                 deadline: Literal["", "overdue", "due_soon", "urgent", "none", "any"] | None = None,
                 department: str | None = Query(None, max_length=50),
                 asset_id: str | None = Query(None, pattern=r"^([1-9][0-9]{0,8})?$"),
-                sim: SimQ = "hide", closable: Literal["", "1"] = "", sort: Literal["", "recent", "due"] = "",
+                kind: KindQ = "", sim: str | None = OldSim,
+                closable: Literal["", "1"] = "", sort: Literal["", "recent", "due"] = "",
                 page: int = Query(1, ge=1, le=10_000)):
+    kind = routes_data.resolve_kind(kind or None, sim)
     params = {"state": state, "severity": severity, "assignee": assignee, "deadline": deadline,
-              "department": department, "asset_id": asset_id, "sim": sim, "closable": closable, "sort": sort}
+              "department": department, "asset_id": asset_id, "kind": kind, "closable": closable, "sort": sort}
     out = routes_data.events(request, s, severity=severity or None, status=None, asset_id=int(asset_id) if asset_id else None,
-                             event_type=None, since=None, until=None, sim=_SIM_JSON[sim], case_state=state or None,
+                             event_type=None, since=None, until=None, kind=kind, sim=None, case_state=state or None,
                              department=department or None, assignee=_assignee_q(assignee), pending_review=False,
                              deadline=deadline or None, closable=closable == "1", sort=sort or "recent",
                              page=page, page_size=PAGE_SIZE)
     pages = max(1, -(-out["total"] // PAGE_SIZE))
-    return render(request, "events.html", {"nav": "events", "out": out, "f": params, "pages": pages,
+    return render(request, "events.html", {"nav": "events", "out": out, "f": params, "pages": pages, "kinds": KIND_LABEL,
                                            "departments": _departments(request, s), "qs": views.qs})
 
 
@@ -430,8 +434,9 @@ def vuln_act(asset_id: int, vuln_id: int, request: Request, s: Session = Depends
 # 현황
 # ---------------------------------------------------------------------------
 @router.get("/stats")
-def stats_page(request: Request, s: Session = Depends(views.page_user), sim: Literal["hide", "show"] = "hide",
+def stats_page(request: Request, s: Session = Depends(views.page_user), kind: KindQ = "", sim: str | None = OldSim,
                days: Literal["", "30", "90", "365"] | None = None):
-    data = routes_vulns.stats(request, s, sim="all" if sim == "show" else "exclude", days=int(days) if days else None)
-    return render(request, "stats.html", {"nav": "stats", "data": data, "sim": sim, "days": days or "",
+    kind = routes_data.resolve_kind(kind or None, sim)
+    data = routes_vulns.stats(request, s, kind=kind, sim=None, days=int(days) if days else None)
+    return render(request, "stats.html", {"nav": "stats", "data": data, "kind": kind, "kinds": KIND_LABEL, "days": days or "",
                                           "states": routes_vulns._STATES})

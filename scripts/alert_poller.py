@@ -21,7 +21,9 @@ alert_poller.py — 폴링 방식 알림 트리거 (launchd 로 1~2분 주기 �
   python3 scripts/alert_poller.py --source audit        # 감사체인만 (verify_audit_chain.sh 가 호출)
   python3 scripts/alert_poller.py --source events --window-hours 6
   python3 scripts/alert_poller.py --dry-run             # 발송 없이 대상만 출력
-환경변수: PGDATABASE, ALERT_INCLUDE_SIM(기본 1; 0 이면 [SIM] CRITICAL 은 알림 제외)
+환경변수: PGDATABASE, ALERT_INCLUDE_SIM(기본 1; 0 이면 수집(실제)이 아닌 CRITICAL — 합성·예시 — 은 알림 제외)
+  V061(3-1): 합성·예시는 설명 글자가 아니라 출처(security_events.source_code → data_sources.kind)로 가린다.
+  알림 제목·본문에 [합성]·[예시] 를 붙여 실제 사건처럼 보이지 않게 한다.
 """
 import argparse
 import datetime as dt
@@ -39,6 +41,7 @@ DB_NAME = os.environ.get("PGDATABASE", "security_db")
 # 잡 전용 최소권한 role(V039). 없으면 libpq 기본(PGUSER/OS 사용자) — 비밀번호는 PGPASSFILE(secrets/pgpass)
 DB_USER = os.environ.get("ALERTPOLL_DB_USER") or None
 INCLUDE_SIM = os.environ.get("ALERT_INCLUDE_SIM", "1").strip() not in ("0", "false", "no", "")
+KIND_TAG = {"COLLECTED": "", "EXAMPLE": "[예시]", "SYNTHETIC": "[합성]"}   # V061 출처 종류 → 알림 표시
 
 
 def _record_and_notify(cur, alert_type, ref_key, summary, severity, is_syn, payload, url):
@@ -52,7 +55,7 @@ def _record_and_notify(cur, alert_type, ref_key, summary, severity, is_syn, payl
     if not row:
         return (False, [])                      # 이미 알림 보냄
     title = "🛑 security_db SOC — 감사로그 무결성" if alert_type == "AUDIT_CHAIN" \
-            else ("🔴 security_db SOC — CRITICAL 이벤트" + (" [SIM]" if is_syn else ""))
+            else ("🔴 security_db SOC — CRITICAL 이벤트" + (f" {payload.get('tag')}" if payload.get("tag") else ""))
     channels = notify(title, summary, subtitle=severity or alert_type, url=url)
     cur.execute("UPDATE alert_log SET channels = %s WHERE alert_id = %s", (channels, row[0]))
     return (True, channels)
@@ -62,9 +65,10 @@ def check_events(cur, window_hours, dry_run):
     cur.execute(
         """
         SELECT e.event_id, e.event_type, e.severity, e.detected_at, e.status,
-               coalesce(e.description,'') AS descr, a.asset_name
+               coalesce(e.description,'') AS descr, a.asset_name, s.kind
         FROM security_events e
         JOIN assets a ON a.asset_id = e.asset_id
+        JOIN data_sources s ON s.source_code = e.source_code
         WHERE e.severity = 'CRITICAL'
           AND e.detected_at >= now() - (%s || ' hours')::interval
           AND NOT EXISTS (SELECT 1 FROM alert_log al
@@ -73,13 +77,13 @@ def check_events(cur, window_hours, dry_run):
         """, (window_hours,))
     rows = cur.fetchall()
     sent = skipped = 0
-    for eid, etype, sev, det, status, descr, asset in rows:
-        is_syn = descr.startswith("[SIM]")
-        if is_syn and not INCLUDE_SIM:
+    for eid, etype, sev, det, status, descr, asset, kind in rows:
+        is_syn = kind == "SYNTHETIC"
+        if kind != "COLLECTED" and not INCLUDE_SIM:
             skipped += 1
             continue
-        tag = "[SIM] " if is_syn else ""
-        summary = (f"{tag}CRITICAL '{etype}' @ {asset} "
+        tag = KIND_TAG.get(kind, "[출처 확인]")
+        summary = (f"{tag + ' ' if tag else ''}CRITICAL '{etype}' @ {asset} "
                    f"(event #{eid}, {det:%Y-%m-%d %H:%M}, status={status})"
                    + (f" — {descr[:120]}" if descr else ""))
         if dry_run:
@@ -89,7 +93,7 @@ def check_events(cur, window_hours, dry_run):
         did, ch = _record_and_notify(
             cur, "CRITICAL_EVENT", str(eid), summary, "CRITICAL", is_syn,
             {"event_id": eid, "event_type": etype, "asset": asset,
-             "detected_at": det.isoformat(), "synthetic": is_syn}, None)
+             "detected_at": det.isoformat(), "synthetic": is_syn, "kind": kind, "tag": tag}, None)
         if did:
             sent += 1
             print(f"  notified: {summary}  -> {','.join(ch) or 'NONE'}")

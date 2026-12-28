@@ -42,8 +42,8 @@ def new_event(cur, severity="LOW", dept=DEPT, status="OPEN"):
     asset = cur.fetchone()[0]
     cur.execute("SELECT event_type_name FROM event_types ORDER BY 1 LIMIT 1")
     etype = cur.fetchone()[0]
-    cur.execute("INSERT INTO security_events (asset_id, event_type, severity, status, description, detected_at) "
-                "VALUES (%s, %s, %s, %s, 'pytest 처리 흐름', now() - interval '2 hours') RETURNING event_id",
+    cur.execute("INSERT INTO security_events (asset_id, event_type, severity, status, description, detected_at, source_code) "
+                "VALUES (%s, %s, %s, %s, 'pytest 처리 흐름', now() - interval '2 hours', 'pytest_collected') RETURNING event_id",
                 (asset, etype, severity, status))
     return cur.fetchone()[0]
 
@@ -540,8 +540,8 @@ def test_synthetic_ingest_creates_case(su, status, state, legacy):
                 "nextval(pg_get_serial_sequence('responses', 'response_id'))")
     eid, rid = cur.fetchone()
     cur.execute("SET LOCAL ROLE svc_event_ingest")
-    cur.execute("INSERT INTO security_events (event_id, asset_id, event_type, severity, detected_at, status, description) "
-                "VALUES (%s, %s, %s, 'LOW', now() - interval '1 hour', %s, '[SIM] pytest')", (eid, asset, et, status))
+    cur.execute("INSERT INTO security_events (event_id, asset_id, event_type, severity, detected_at, status, description, source_code) "
+                "VALUES (%s, %s, %s, 'LOW', now() - interval '1 hour', %s, '[SIM] pytest', 'synthetic_generator')", (eid, asset, et, status))
     if status != "OPEN":
         cur.execute("INSERT INTO responses (response_id, event_id, staff_id, action_taken, action_date, status) "
                     "VALUES (%s, %s, %s, '[SIM] 합성 조치', now(), %s)",

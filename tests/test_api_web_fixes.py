@@ -74,7 +74,7 @@ def test_severity_order_when_deadline_ties_and_over_limit(env, adb, people):
         vu_rows = re.findall(r'href="/vulns/(\d+)/(\d+)"', sec)
         assert tuple(map(int, vu_rows[0])) == vcrit, sid
     # 목록(기한 급한 순)도 같은 기준
-    lst = page(cs["an1"], "/events?state=NEW&assignee=none&sim=hide&sort=due")
+    lst = page(cs["an1"], "/events?state=NEW&assignee=none&kind=real&sort=due")
     assert [int(x) for x in re.findall(r'href="/events/(\d+)"', lst)][:3] == [crit, high, med]
     vl = page(cs["an1"], "/vulns?state=NEW&assignee=none")
     assert tuple(map(int, re.findall(r'href="/vulns/(\d+)/(\d+)"', vl)[0])) == vcrit
@@ -118,8 +118,8 @@ def _sim_event(adb, dept=DEPT, sev="LOW"):
         asset = cur.fetchone()[0]
         cur.execute("SELECT event_type_name FROM event_types ORDER BY 1 LIMIT 1")
         et = cur.fetchone()[0]
-        cur.execute("INSERT INTO security_events (asset_id, event_type, severity, status, description, detected_at) "
-                    "VALUES (%s, %s, %s, 'OPEN', %s, now()) RETURNING event_id",
+        cur.execute("INSERT INTO security_events (asset_id, event_type, severity, status, description, detected_at, source_code) "
+                    "VALUES (%s, %s, %s, 'OPEN', %s, now(), 'synthetic_generator') RETURNING event_id",
                     (asset, et, sev, "[SIM] 화면 시험 " + secrets.token_hex(3)))
         return cur.fetchone()[0]
 
@@ -129,7 +129,7 @@ def test_todo_numbers_open_lists_with_same_criteria(env, adb, people):
     _setup_variety(adb, us, cs)
     checked = 0
     for who in ("an1", "an2", "admin", "mgr", "dept"):
-        for q in ("", "?sim=show"):
+        for q in ("", "?kind=all", "?kind=example", "?kind=synthetic"):
             t = page(cs[who], "/todo" + q)
             ts = tiles(t)
             assert ts, who
@@ -137,13 +137,13 @@ def test_todo_numbers_open_lists_with_same_criteria(env, adb, people):
                 assert list_total(page(cs[who], ev_link)) == ev_n, (who, q, title, ev_link)
                 assert list_total(page(cs[who], vu_link)) == vu_n, (who, q, title, vu_link)
                 checked += 1
-            # '모두 보기'도 같은 주소(합성 포함 선택이 사라지지 않음)
+            # '모두 보기'도 같은 주소(데이터 종류 선택이 사라지지 않음)
             for more in re.findall(r'· <a href="([^"]+)">모두 보기</a>', t):
                 more = htmllib.unescape(more)
                 assert more in [x[2] for x in ts] + [x[4] for x in ts], (who, q, more)
                 if q:
-                    assert "sim=show" in more or more.startswith("/vulns"), more
-    assert checked >= 30
+                    assert q[1:] in more or "kind=all" in more or more.startswith("/vulns"), more
+    assert checked >= 60
 
 
 # ---------------------------------------------------------------------------
@@ -155,23 +155,24 @@ def test_assigned_sim_event_visible_in_my_todo(env, adb, people):
     sim = _sim_event(adb, sev="HIGH")
     before = tiles(page(dept, "/todo"))[0]
     submit(an1, f"/events/{sim}/act", ev_act(an1, sim, "ASSIGN", assignee_user_id=us["dept"].uid))
-    t = page(dept, "/todo")                                     # 기본(합성 빼기) 화면
+    t = page(dept, "/todo")                                     # 기본(실제만) 화면
     mine = section(t, "h-mine")
     assert f'href="/events/{sim}"' in mine and "합성</span>" in mine
     after = tiles(t)[0]
     assert after[0] == "내 담당" and after[1] == before[1] + 1
-    assert "내 담당는" not in t and "합성이어도 늘 보입니다" in t
+    assert "내 담당는" not in t and "종류와 관계없이 늘 보입니다" in t
     # 부서 담당자가 처리 → 완료 요청 → 다른 분석가의 '내가 종료할 확인 대기'에 합성이어도 보인다
     submit(dept, f"/events/{sim}/act", ev_act(dept, sim, "START"))
     submit(dept, f"/events/{sim}/act", ev_act(dept, sim, "RESPOND", action_taken="조치", request_id=str(uuid.uuid4())))
     submit(dept, f"/events/{sim}/act", ev_act(dept, sim, "REQUEST_REVIEW"))
     rv = section(page(an2, "/todo"), "h-review")
     assert f'href="/events/{sim}"' in rv and "합성</span>" in rv
-    # 담당자 없는 합성 건은 여전히 기본 화면의 숫자에서 빠지고, '합성도 보기'에서만 센다(기한이 없어 목록 끝에 놓일 수 있어 숫자로 본다)
+    # 담당자 없는 합성 건은 여전히 기본 화면의 숫자에서 빠지고, '전부'·'합성'에서만 센다(기한이 없어 목록 끝에 놓일 수 있어 숫자로 본다)
     unassigned = lambda q: next(x for x in tiles(page(an1, "/todo" + q)) if x[0] == "담당자 없음")[1]  # noqa: E731
-    hide0, show0 = unassigned(""), unassigned("?sim=show")
+    real0, all0, syn0 = unassigned(""), unassigned("?kind=all"), unassigned("?kind=synthetic")
     _sim_event(adb)
-    assert unassigned("") == hide0 and unassigned("?sim=show") == show0 + 1
+    assert unassigned("") == real0 and unassigned("?kind=all") == all0 + 1 and unassigned("?kind=synthetic") == syn0 + 1
+    assert unassigned("?sim=show") == all0 + 1 and unassigned("?sim=hide") == real0      # 옛 주소
 
 
 def test_first_login_empty_todo_says_what_next(env, adb, people):
@@ -189,7 +190,7 @@ def test_first_login_empty_todo_says_what_next(env, adb, people):
 # ---------------------------------------------------------------------------
 def test_stats_department_bar_is_a_ratio(env, adb, people):
     us, cs = people
-    html = page(cs["an1"], "/stats?sim=show")
+    html = page(cs["an1"], "/stats?kind=all")
     rows = re.findall(r'<tr><th scope="row">[^<]+</th><td class="num">(\d+)</td><td class="num">\d+</td>'
                       r'<td class="num">\d+</td><td class="num">(\d+)</td>\s*<td class="bar"><meter min="0" max="(\d+)" value="(\d+)"', html)
     assert rows
@@ -207,7 +208,7 @@ def test_no_dangling_dot_and_no_same_state_arrow(env, adb, people):
     eid = new_event(adb, "LOW")
     with adb.cursor() as cur:
         cur.execute("UPDATE security_events SET description = NULL WHERE event_id = %s", (eid,))
-    lst = page(an1, f"/events?state=OPEN&sim=show&sort=due&severity=LOW")
+    lst = page(an1, f"/events?state=OPEN&kind=all&sort=due&severity=LOW")
     with adb.cursor() as cur:
         cur.execute("SELECT event_type FROM security_events WHERE event_id = %s", (eid,))
         et = cur.fetchone()[0]

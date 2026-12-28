@@ -152,30 +152,32 @@ st.title("🛡️ security_db · SOC 대시보드")
 # 시나리오가 있는 큐레이션된 이벤트)를 보여주는 게 1차 목적이다. 합성 이벤트는
 # 파이프라인이 살아있음을 보여주는 스캐폴딩이라 vuln_id/ATT&CK 가 없어 e/f 섹션을
 # "(미매핑)" 으로 희석시킨다. 데모에서 "피드가 흐른다"를 보이고 싶을 때만 켠다.
+_SYN_SRC = "(SELECT source_code FROM data_sources WHERE kind = 'SYNTHETIC')"
+_SYN_EV = f"(SELECT event_id FROM security_events WHERE source_code IN {_SYN_SRC})"
 with st.sidebar:
     st.header("표시 옵션")
     include_sim = st.checkbox(
         "합성(시뮬레이션) 데이터 포함 보기", value=False,
-        help="끄면 description / action_taken 이 '[SIM]' 로 시작하는 행을 "
-             "모든 집계·차트·표에서 제외합니다.")
+        help="끄면 출처 종류가 '합성'(V061 data_sources)인 이벤트와 그 대응을 "
+             "모든 집계·차트·표에서 제외합니다. 손으로 적은 예시 이벤트는 '예시'로 남습니다.")
     try:
-        _sim_e = int(q("SELECT count(*) c FROM security_events WHERE description LIKE '[SIM]%'")["c"][0])
-        _sim_r = int(q("SELECT count(*) c FROM responses WHERE action_taken LIKE '[SIM]%'")["c"][0])
+        _sim_e = int(q(f"SELECT count(*) c FROM security_events WHERE source_code IN {_SYN_SRC}")["c"][0])
+        _sim_r = int(q(f"SELECT count(*) c FROM responses WHERE event_id IN {_SYN_EV}")["c"][0])
         st.caption(f"합성 이벤트 {_sim_e}건 / 대응 {_sim_r}건 · 현재 "
                    + (":green[**포함**]" if include_sim else ":orange[**제외**]"))
     except Exception:
         pass
 
-# 필터 조각 (description 은 NULL 가능 → coalesce 필수)
-_EVT = "" if include_sim else " AND coalesce(e.description,'') NOT LIKE '[SIM]%'"
-_EVT_BARE = "" if include_sim else " AND coalesce(description,'') NOT LIKE '[SIM]%'"
-_EVT_W = "" if include_sim else " WHERE coalesce(description,'') NOT LIKE '[SIM]%'"
-# audit_log: 대상이 SIM 이벤트/대응인 변경행을 제외 (현재 SIM 행은 삭제 안 됨)
+# 필터 조각 — 3-1(V061): 설명 글자('[SIM]') 대신 출처 종류로 가린다
+_EVT = "" if include_sim else f" AND e.source_code NOT IN {_SYN_SRC}"
+_EVT_BARE = "" if include_sim else f" AND source_code NOT IN {_SYN_SRC}"
+_EVT_W = "" if include_sim else f" WHERE source_code NOT IN {_SYN_SRC}"
+# audit_log: 대상이 합성 이벤트/그 대응인 변경행을 제외 (합성 행은 삭제 안 됨)
 _AUD_W = "" if include_sim else (
     " WHERE NOT (table_name='security_events' AND row_pk::int IN "
-    "(SELECT event_id FROM security_events WHERE description LIKE '[SIM]%'))"
+    f"{_SYN_EV})"
     "   AND NOT (table_name='responses' AND row_pk::int IN "
-    "(SELECT response_id FROM responses WHERE action_taken LIKE '[SIM]%'))")
+    f"(SELECT response_id FROM responses WHERE event_id IN {_SYN_EV}))")
 
 st.caption(f"접속 계정: `{DB_DSN['user']}` (전사 조회 · 읽기 전용) · "
            f"합성데이터 {'포함' if include_sim else '제외'} · "

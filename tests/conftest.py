@@ -106,6 +106,22 @@ def _drop_scratch(dbname=SCRATCH_DB):
         maint.close()
 
 
+# 3-1(V061): 시험에서 '수집(실제)' 이벤트가 필요할 때 쓰는 출처. 시험 DB 에만 만든다(운영에는 가짜 수집 출처를 두지 않음).
+# writer_role 이 없어 superuser(시험 픽스처)만 이 출처로 넣을 수 있다.
+TEST_SRC = "pytest_collected"
+
+
+def _add_test_source(dbname):
+    c = _connect(dbname)
+    c.autocommit = True
+    try:
+        with c.cursor() as cur:
+            cur.execute("INSERT INTO data_sources (source_code, kind, writer_role, label, description) "
+                        "VALUES (%s, 'COLLECTED', NULL, '시험 수집', 'pytest 전용 수집 출처 — 시험 DB 에만 있음')", (TEST_SRC,))
+    finally:
+        c.close()
+
+
 def _provision(dbname):
     """빈 스크래치 DB 를 만들고 전체 마이그레이션(본문만)을 적용한다."""
     _drop_scratch(dbname)
@@ -133,6 +149,7 @@ def _provision(dbname):
             f"migrate.py up ({dbname}) 실패 (exit {r.returncode}):\n"
             f"--- stdout ---\n{r.stdout[-4000:]}\n--- stderr ---\n{r.stderr[-4000:]}"
         )
+    _add_test_source(dbname)
 
 
 @pytest.fixture(scope="session")
@@ -221,6 +238,7 @@ def scratch_db():
             f"migrate.py up (스크래치 DB) 실패 (exit {r.returncode}):\n"
             f"--- stdout ---\n{r.stdout[-4000:]}\n--- stderr ---\n{r.stderr[-4000:]}"
         )
+    _add_test_source(SCRATCH_DB)
 
     try:
         yield SCRATCH_DB

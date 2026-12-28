@@ -1,3 +1,19 @@
+{#- 3-1: 데이터 종류 표시(V061 출처). 실제(수집)는 표시 없음 -#}
+{% macro kind_tag(k) -%}
+  {%- if k == 'EXAMPLE' %} <span class="tag" title="손으로 적어 넣은 예시 — 실제로 일어나거나 수집한 것이 아님">예시</span>
+  {%- elif k == 'SYNTHETIC' %} <span class="tag" title="생성 스크립트가 만든 합성 데이터([SIM])">합성</span>{% endif -%}
+{%- endmacro %}
+{#- 데이터 종류 고르기(링크). url(k) 는 지금 조건에 kind 만 바꾼 주소 -#}
+{% macro kind_bar(kind, kinds, url) %}
+<p class="hint kinds">데이터 종류:
+{%- for k, t in kinds.items() %} {% if k == kind %}<strong aria-current="true">{{ t }}</strong>{% else %}<a href="{{ url(k) }}">{{ t }}</a>{% endif %}{% if not loop.last %} ·{% endif %}{% endfor %}</p>
+{% endmacro %}
+{#- 실제만 보는데 비었을 때: 고장이 아니라 아직 수집한 것이 없다는 안내 + 숨긴 건수와 보는 링크 -#}
+{% macro hidden_note(kind, by_kind, url, what='이벤트') %}
+{%- if by_kind and kind != 'all' %}{% set hidden = by_kind.items()|rejectattr(0, 'equalto', kind)|selectattr(1)|list %}
+{%- if hidden %}<p class="hint">숨긴 {{ what }}: {% for k, n in hidden %}<a href="{{ url(k) }}">{{ {'real': '실제', 'example': '예시', 'synthetic': '합성'}[k] }} {{ n }}건</a>{% if not loop.last %} · {% endif %}{% endfor %} · <a href="{{ url('all') }}">전부 보기</a></p>{% endif %}
+{%- endif %}
+{% endmacro %}
 {% macro sev(s) %}<span class="sev sev-{{ (s or '')|lower }}">{{ label(SEVERITY, s) }}</span>{% endmacro %}
 {% macro state(s) %}<span class="state st-{{ (s or '')|lower }}">{{ label(STATE, s) }}</span>{% endmacro %}
 {% macro ev_due(i) -%}
@@ -20,7 +36,7 @@
   <tbody>
   {% for i in items %}
   <tr>
-    <td><a href="/events/{{ i.event_id }}">#{{ i.event_id }}</a>{% if (i.description or '').startswith('[SIM]') %} <span class="tag" title="합성 이벤트([SIM])">합성</span>{% endif %}</td>
+    <td><a href="/events/{{ i.event_id }}">#{{ i.event_id }}</a>{{ kind_tag(i.source_kind) }}</td>
     <td>{{ sev(i.severity) }}</td>
     <td>{{ state(i.case_state) }}</td>
     <td>{{ ev_due(i) }}</td>
@@ -39,7 +55,7 @@
   <tbody>
   {% for i in items %}
   <tr>
-    <td><a href="/vulns/{{ i.asset_id }}/{{ i.vuln_id }}">{{ i.cve_id or i.finding_ref or ('#' ~ i.vuln_id) }}</a></td>
+    <td><a href="/vulns/{{ i.asset_id }}/{{ i.vuln_id }}">{{ i.cve_id or i.finding_ref or ('#' ~ i.vuln_id) }}</a>{{ kind_tag(i.source_kind) }}</td>
     <td>{{ sev(i.severity) }}</td>
     <td>{{ state(i.state) }}</td>
     <td>{{ vu_due(i) }}</td>

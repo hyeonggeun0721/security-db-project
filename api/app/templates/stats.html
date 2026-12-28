@@ -3,9 +3,9 @@
 {% block content %}
 <h1>처리 현황</h1>
 <p class="hint">ⓘ 숫자는 <strong>내가 볼 수 있는 범위</strong>만 셉니다{% if session.role == 'DEPT_USER' %}({{ session.department }} 자산){% endif %}.
-{% if sim == 'hide' %}이벤트 숫자에서 합성([SIM]) 이벤트는 뺐습니다.{% else %}합성([SIM]) 이벤트를 포함했습니다.{% endif %}</p>
+이벤트 숫자는 데이터 종류 ‘{{ kinds[kind] }}’만 셉니다{% if kind == 'real' %}(손으로 적은 예시·합성은 뺌){% endif %}. 취약점 숫자는 종류를 거르지 않습니다.</p>
 <form method="get" action="/stats" class="filters" aria-label="현황 조건">
-  <label>합성([SIM]) <select name="sim"><option value="hide"{% if sim == 'hide' %} selected{% endif %}>빼기</option><option value="show"{% if sim == 'show' %} selected{% endif %}>포함</option></select></label>
+  <label>데이터 종류(이벤트) <select name="kind">{% for k, t in kinds.items() %}<option value="{{ k }}"{% if kind == k %} selected{% endif %}>{{ t }}</option>{% endfor %}</select></label>
   <label>준수율 기간 <select name="days"><option value="">전체</option>{% for dd in ['30','90','365'] %}<option value="{{ dd }}"{% if days == dd %} selected{% endif %}>최근 {{ dd }}일</option>{% endfor %}</select></label>
   <button type="submit">보기</button>
 </form>

@@ -243,8 +243,8 @@ def main():
                 eid = cur.fetchone()[0]
                 cur.execute(
                     "INSERT INTO security_events "
-                    "(event_id, asset_id, event_type, severity, detected_at, status, description) "
-                    "VALUES (%s, %s, %s, %s, %s, %s, %s)",
+                    "(event_id, asset_id, event_type, severity, detected_at, status, description, source_code) "
+                    "VALUES (%s, %s, %s, %s, %s, %s, %s, 'synthetic_generator')",   # V061 출처(합성)
                     (eid, e["asset_id"], e["event_type"], e["severity"],
                      e["detected_at"], e["status"], e["description"]),
                 )

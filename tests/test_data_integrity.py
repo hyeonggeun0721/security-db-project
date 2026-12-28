@@ -51,8 +51,8 @@ def test_v023_hash_chain_detects_tampering(su):
     asset_id = cur.fetchone()[0]
     for i in range(3):
         cur.execute(
-            "INSERT INTO security_events (asset_id, event_type, severity, detected_at, description) "
-            "VALUES (%s, '침입시도', 'LOW', now(), %s)",
+            "INSERT INTO security_events (asset_id, event_type, severity, detected_at, description, source_code) "
+            "VALUES (%s, '침입시도', 'LOW', now(), %s, 'pytest_collected')",
             (asset_id, f"pytest-chain-{i}"),
         )
 
@@ -84,8 +84,8 @@ def _make_event(cur, detected_at):
     cur.execute("SELECT asset_id FROM assets LIMIT 1")
     asset_id = cur.fetchone()[0]
     cur.execute(
-        "INSERT INTO security_events (asset_id, event_type, severity, detected_at, description) "
-        "VALUES (%s, '침입시도', 'HIGH', %s, 'pytest-v028') RETURNING event_id",
+        "INSERT INTO security_events (asset_id, event_type, severity, detected_at, description, source_code) "
+        "VALUES (%s, '침입시도', 'HIGH', %s, 'pytest-v028', 'pytest_collected') RETURNING event_id",
         (asset_id, detected_at),
     )
     return cur.fetchone()[0]
@@ -193,8 +193,8 @@ def test_v036_sim_events_excluded_from_threat_report_matches(su):
     real_ev = cur.fetchone()[0]
 
     cur.execute(
-        "INSERT INTO security_events (asset_id, event_type, severity, detected_at, description) "
-        "VALUES (%s, '침입시도', 'LOW', now(), '[SIM] pytest v036') RETURNING event_id",
+        "INSERT INTO security_events (asset_id, event_type, severity, detected_at, description, source_code) "
+        "VALUES (%s, '침입시도', 'LOW', now(), '[SIM] pytest v036', 'synthetic_generator') RETURNING event_id",
         (asset_id,),
     )
     sim_ev = cur.fetchone()[0]

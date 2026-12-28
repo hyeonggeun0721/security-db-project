@@ -105,27 +105,58 @@ def test_sim_hidden_by_default_and_counted_same_way(env, adb, people):
         asset = cur.fetchone()[0]
         cur.execute("SELECT event_type_name FROM event_types LIMIT 1")
         et = cur.fetchone()[0]
-        cur.execute("INSERT INTO security_events (asset_id, event_type, severity, status, description, detected_at) "
-                    "VALUES (%s, %s, 'LOW', 'OPEN', '[SIM] 합성 화면시험', now()) RETURNING event_id", (asset, et))
+        cur.execute("INSERT INTO security_events (asset_id, event_type, severity, status, description, detected_at, source_code) "
+                    "VALUES (%s, %s, 'LOW', 'OPEN', '[SIM] 합성 화면시험', now(), 'synthetic_generator') RETURNING event_id", (asset, et))
         sim_id = cur.fetchone()[0]
     c = cs["an1"]
-    hidden = page(c, "/events?state=OPEN")
-    shown = page(c, "/events?state=OPEN&sim=show")
-    only = page(c, "/events?state=OPEN&sim=only")
-    assert f"/events/{sim_id}\"" not in hidden and "합성 이벤트([SIM])는 뺐습니다" in hidden
-    assert f"/events/{sim_id}\"" in only
-    total = lambda h: int(re.search(r"모두 (\d+)건", h).group(1))  # noqa: E731
-    assert total(shown) == total(hidden) + total(only)
+    real = page(c, "/events?state=OPEN")                         # 3-1: 기본은 '실제만'(출처 종류 COLLECTED)
+    every = page(c, "/events?state=OPEN&kind=all")
+    synth = page(c, "/events?state=OPEN&kind=synthetic")
+    example = page(c, "/events?state=OPEN&kind=example")
+    assert f"/events/{sim_id}\"" not in real and f"/events/{sim_id}\"" in synth
+    assert '<strong aria-current="true">실제만</strong>' in real and "숨긴 이벤트:" in real
+    total = lambda h: int(re.search(r"모두 (\d+)건", h).group(1)) if "모두 " in h else 0  # noqa: E731
+    assert total(every) == total(real) + total(synth) + total(example)
+    assert '<span class="tag" title="생성 스크립트가 만든 합성 데이터([SIM])">합성</span>' in synth
+    # 옛 주소(sim=)도 오류 없이 같은 뜻으로 — hide=실제만, show=전부, only=합성. 모르는 값은 기본
+    assert total(page(c, "/events?state=OPEN&sim=hide")) == total(real)
+    assert total(page(c, "/events?state=OPEN&sim=show")) == total(every)
+    assert total(page(c, "/events?state=OPEN&sim=only")) == total(synth)
+    assert total(page(c, "/events?state=OPEN&sim=zzz")) == total(real)
+    page(c, "/todo?sim=show"), page(c, "/stats?sim=hide"), page(c, "/events?kind=nope", 422)
+    # JSON 도 같은 규칙(기본 실제만, 옛 sim= 받음)
+    j = c.get("/api/v1/events?case_state=OPEN&page_size=1").json()
+    assert j["kind"] == "real" and j["total"] == total(real)
+    assert j["by_kind"]["synthetic"] == total(synth) and j["by_kind"]["example"] == total(example)
+    assert c.get("/api/v1/events?case_state=OPEN&sim=exclude&page_size=1").json()["total"] == total(real)
+    assert c.get("/api/v1/events?case_state=OPEN&sim=all&page_size=1").json()["total"] == total(every)
     t = page(c, "/todo")
-    assert re.search(r"합성 이벤트\(\[SIM\]\) 열린 건 \d+건은 담당자 없음·열린 이벤트 숫자에서 뺐습니다", t)
-    assert "/todo?sim=show" in t
+    assert '<strong aria-current="true">실제만</strong>' in t and "/todo?kind=all" in t
+    assert "담당자 없음·확인 대기·기한·열린 이벤트는 ‘실제만’만 셉니다" in t
+
+
+def test_empty_real_list_explains_and_links_hidden(env, adb, people):
+    """3-1: 실제(수집) 이벤트가 없는 조건에서는 고장처럼 보이지 않게 안내 + 숨긴 예시·합성 건수와 링크."""
+    us, cs = people
+    aid = sql1(adb, "SELECT e.asset_id FROM security_events e JOIN data_sources s USING (source_code) GROUP BY 1 "
+                    "HAVING count(*) FILTER (WHERE s.kind = 'COLLECTED') = 0 AND count(*) FILTER (WHERE s.kind = 'EXAMPLE') > 0 "
+                    "ORDER BY 1 LIMIT 1")[0]
+    n_ex = sql1(adb, "SELECT count(*) FROM security_events WHERE asset_id = %s AND source_code = 'example_seed'", (aid,))[0]
+    html = page(cs["admin"], f"/events?state=&asset_id={aid}")
+    assert "아직 수집한 이벤트가 없습니다. 예시·합성은 거르기의 ‘데이터 종류’에서 볼 수 있습니다." in html
+    assert f">예시 {n_ex}건</a>" in html and "kind=example" in html
+    ex = page(cs["admin"], f"/events?state=&asset_id={aid}&kind=example")
+    assert f"모두 {n_ex}건" in ex and '>예시</span>' in ex
+    eid = re.search(r'href="/events/(\d+)"', ex).group(1)
+    d = page(cs["admin"], f"/events/{eid}")
+    assert "손으로 적어 넣은 <strong>예시</strong> 이벤트입니다" in d
 
 
 def test_list_filters_kept_in_url_and_paging(env, adb, people):
     us, cs = people
     for _ in range(3):
         new_event(adb, "MEDIUM")
-    html = page(cs["an1"], "/events?state=OPEN&severity=MEDIUM&department=" + DEPT + "&sim=hide")
+    html = page(cs["an1"], "/events?state=OPEN&severity=MEDIUM&department=" + DEPT + "&kind=real")
     assert 'value="MEDIUM" selected' in html and f'value="{DEPT}" selected' in html
     body = html.split("<tbody>")[1].split("</tbody>")[0]
     assert "■ 보통" in body and "▽ 낮음" not in body and "▲ 높음" not in body
@@ -134,9 +165,9 @@ def test_list_filters_kept_in_url_and_paging(env, adb, people):
     # 50건이 넘으면 다음 쪽 주소에 필터가 그대로
     for _ in range(51):
         new_event(adb, "LOW")
-    html = page(cs["an1"], "/events?state=OPEN&severity=LOW&sim=hide")
+    html = page(cs["an1"], "/events?state=OPEN&severity=LOW&kind=real")
     nxt = re.search(r'href="(/events\?[^"]*page=2[^"]*)"', html).group(1).replace("&amp;", "&")
-    assert "severity=LOW" in nxt and "state=OPEN" in nxt and "sim=hide" in nxt
+    assert "severity=LOW" in nxt and "state=OPEN" in nxt and "kind=real" in nxt
     page(cs["an1"], nxt)
     page(cs["an1"], "/events?severity=NOPE", 422)
     page(cs["an1"], "/vulns?state=OPEN&severity=LOW")
@@ -267,8 +298,8 @@ def test_stored_text_is_escaped_everywhere(env, adb, people):
         asset = cur.fetchone()[0]
         cur.execute("SELECT event_type_name FROM event_types LIMIT 1")
         et = cur.fetchone()[0]
-        cur.execute("INSERT INTO security_events (asset_id, event_type, severity, status, description, detected_at) "
-                    "VALUES (%s, %s, 'LOW', 'OPEN', %s, now()) RETURNING event_id", (asset, et, "설명" + XSS))
+        cur.execute("INSERT INTO security_events (asset_id, event_type, severity, status, description, detected_at, source_code) "
+                    "VALUES (%s, %s, 'LOW', 'OPEN', %s, now(), 'pytest_collected') RETURNING event_id", (asset, et, "설명" + XSS))
         eid = cur.fetchone()[0]
     ec = login_full(app, adb, evil_user)
     submit(ec, f"/events/{eid}/act", ev_act(ec, eid, "CLAIM"))
@@ -279,7 +310,7 @@ def test_stored_text_is_escaped_everywhere(env, adb, people):
     with adb.cursor() as cur:
         cur.execute("UPDATE asset_vulnerabilities SET observed_detail = %s WHERE asset_id = %s AND vuln_id = %s",
                     ("관측" + XSS, aid, vid))
-    for c, path in [(cs["an1"], f"/events/{eid}"), (cs["an1"], "/events?state=OPEN&sim=show"), (cs["an1"], "/todo"),
+    for c, path in [(cs["an1"], f"/events/{eid}"), (cs["an1"], "/events?state=OPEN&kind=all"), (cs["an1"], "/todo"),
                     (cs["an1"], f"/vulns/{aid}/{vid}"), (cs["admin"], "/admin/users"),
                     (cs["admin"], f"/admin/users/{evil_user.uid}"), (ec, "/me")]:
         html = page(c, path)
@@ -306,9 +337,9 @@ def test_dept_user_url_tampering(env, adb, people):
     data = ev_act(cs["an1"], other_ev, "CLAIM")
     data["csrf"] = form_token(page(dept, "/todo"))
     assert dept.post(f"/events/{other_ev}/act", data=data, headers=HTML, follow_redirects=False).status_code == 404
-    lst = page(dept, f"/events?state=&department={OTHER_DEPT}&sim=show")
+    lst = page(dept, f"/events?state=&department={OTHER_DEPT}&kind=all")
     assert "조건에 맞는 이벤트가 없습니다." in lst
-    st = page(dept, "/stats?sim=show")
+    st = page(dept, "/stats?kind=all")
     assert OTHER_DEPT not in st and "내가 볼 수 있는 범위" in st
     mine = sql1(adb, "SELECT count(*) FROM event_cases c JOIN security_events e USING (event_id) JOIN assets a USING (asset_id) "
                      "WHERE a.department = %s", (DEPT,))[0]
@@ -318,10 +349,15 @@ def test_dept_user_url_tampering(env, adb, people):
 def test_stats_page_numbers_match_json(env, adb, people):
     us, cs = people
     c = cs["an1"]
-    j = c.get("/api/v1/stats/cases?sim=exclude").json()
+    j = c.get("/api/v1/stats/cases").json()
+    assert j["kind"] == "real"
     html = page(c, "/stats")
     assert f"상태별 건수(모두 {sum(j['events']['by_state'].values())}건)" in html
-    assert "<meter" in html and "합성([SIM]) 이벤트는 뺐습니다" in html
+    assert "<meter" in html and "데이터 종류 ‘실제만’만 셉니다" in html
+    assert c.get("/api/v1/stats/cases?sim=exclude").json()["events"] == j["events"]       # 옛 이름
+    every = c.get("/api/v1/stats/cases?kind=all").json()["events"]["by_state"]
+    parts = [c.get(f"/api/v1/stats/cases?kind={k}").json()["events"]["by_state"] for k in ("real", "example", "synthetic")]
+    assert all(every[st] == sum(p[st] for p in parts) for st in every)
 
 
 # ---------------------------------------------------------------------------
@@ -522,10 +558,11 @@ def test_screen_response_time_with_thousands_of_events(env, adb, people):
         need = max(0, 5000 - have)
         if need:
             cur.execute("""
-                INSERT INTO security_events (asset_id, event_type, severity, status, description, detected_at)
+                INSERT INTO security_events (asset_id, event_type, severity, status, description, detected_at, source_code)
                 SELECT a.asset_id, (SELECT event_type_name FROM event_types ORDER BY 1 LIMIT 1),
                        (ARRAY['LOW','MEDIUM','HIGH','CRITICAL'])[1 + g %% 4], 'OPEN',
-                       CASE WHEN g %% 3 = 0 THEN '[SIM] 부하 ' ELSE '부하 ' END || g, now() - (g || ' minutes')::interval
+                       CASE WHEN g %% 3 = 0 THEN '[SIM] 부하 ' ELSE '부하 ' END || g, now() - (g || ' minutes')::interval,
+                       CASE WHEN g %% 3 = 0 THEN 'synthetic_generator' ELSE 'pytest_collected' END
                 FROM generate_series(1, %s) g
                 JOIN LATERAL (SELECT asset_id FROM assets ORDER BY asset_id OFFSET (g %% 5) LIMIT 1) a ON true""", (need,))
         cur.execute("SELECT count(*) FROM security_events")
@@ -540,7 +577,7 @@ def test_screen_response_time_with_thousands_of_events(env, adb, people):
     assert n >= 5000 and pending >= 600
     out = {}
     for who in ("an1", "mgr", "dept"):
-        for path in ("/todo", "/events?state=OPEN", "/events?state=&sim=show&page=40", "/vulns", "/stats"):
+        for path in ("/todo", "/events?state=OPEN", "/events?state=&kind=all&page=40", "/vulns", "/stats"):
             page(cs[who], path)                                   # 첫 요청(풀 준비) 제외
             ts = []
             for _ in range(5):

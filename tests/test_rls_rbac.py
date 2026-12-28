@@ -20,9 +20,9 @@ def test_v029_svc_ingest_rejects_non_sim_description(su, set_role):
     with set_role(su, "svc_event_ingest") as cur:
         with pytest.raises(psycopg2.errors.InsufficientPrivilege) as ei:
             cur.execute(
-                "INSERT INTO security_events (event_id, asset_id, event_type, severity, description, detected_at) "
+                "INSERT INTO security_events (event_id, asset_id, event_type, severity, description, detected_at, source_code) "
                 "VALUES (nextval('security_events_event_id_seq'), 2, '비정상접근', 'LOW', "
-                "        '태그 없는 실제처럼 보이는 이벤트', now())"
+                "        '태그 없는 실제처럼 보이는 이벤트', now(), 'synthetic_generator')"
             )
         assert ei.value.pgcode == RLS_VIOLATION
         assert "row-level security" in str(ei.value).lower()
@@ -31,9 +31,9 @@ def test_v029_svc_ingest_rejects_non_sim_description(su, set_role):
 def test_v029_svc_ingest_allows_sim_description(su, set_role):
     with set_role(su, "svc_event_ingest") as cur:
         cur.execute(
-            "INSERT INTO security_events (event_id, asset_id, event_type, severity, description, detected_at) "
+            "INSERT INTO security_events (event_id, asset_id, event_type, severity, description, detected_at, source_code) "
             "VALUES (nextval('security_events_event_id_seq'), 2, '비정상접근', 'LOW', "
-            "        '[SIM] pytest 합성 이벤트', now())"
+            "        '[SIM] pytest 합성 이벤트', now(), 'synthetic_generator')"
         )
         assert cur.rowcount == 1
 

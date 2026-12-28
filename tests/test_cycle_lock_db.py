@@ -141,8 +141,8 @@ def _event(cur, sev="LOW"):
     a = cur.fetchone()[0]
     cur.execute("SELECT event_type_name FROM event_types ORDER BY 1 LIMIT 1")
     t = cur.fetchone()[0]
-    cur.execute("INSERT INTO security_events (asset_id, event_type, severity, status, description, detected_at) "
-                "VALUES (%s,%s,%s,'OPEN','잠금 시험',now()) RETURNING event_id", (a, t, sev))
+    cur.execute("INSERT INTO security_events (asset_id, event_type, severity, status, description, detected_at, source_code) "
+                "VALUES (%s,%s,%s,'OPEN','잠금 시험',now(),'pytest_collected') RETURNING event_id", (a, t, sev))
     return cur.fetchone()[0]
 
 

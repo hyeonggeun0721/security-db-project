@@ -1,12 +1,13 @@
 {% extends "base.html" %}
-{% from "_macros.html" import sev, state %}
+{% from "_macros.html" import sev, state, kind_tag %}
 {% from "_actions.html" import actions with context %}
 {% from "_history.html" import history %}
 {% block title %}취약점 {{ d.cve_id or d.finding_ref or d.vuln_id }} · security_db{% endblock %}
 {% block content %}
 {% set c = d.case %}
 <p><a href="/vulns">← 취약점 목록</a></p>
-<h1>{{ d.cve_id or d.finding_ref or ('취약점 #' ~ d.vuln_id) }} {{ sev(d.severity) }} {{ state(c.state) }}</h1>
+<h1>{{ d.cve_id or d.finding_ref or ('취약점 #' ~ d.vuln_id) }} {{ sev(d.severity) }} {{ state(c.state) }}{{ kind_tag(d.source_kind) }}</h1>
+{% if d.source_kind == 'EXAMPLE' %}<p class="hint">이 자산에 이 취약점이 있다는 것은 손으로 적은 <strong>예시</strong>입니다(실제 점검 결과 아님). CVE 정보가 실제라는 것과 이 자산에 실제로 있다는 것은 다릅니다.</p>{% endif %}
 <dl class="facts">
   <dt>자산</dt><dd>{{ d.asset_name }} (#{{ d.asset_id }}) · {{ d.department }}</dd>
   <dt>출처·점수</dt><dd>{{ d.source or '—' }}{% if d.cvss_score is not none %} · CVSS {{ d.cvss_score }}{% endif %}</dd>

@@ -1,12 +1,14 @@
 {% extends "base.html" %}
-{% from "_macros.html" import sev, state %}
+{% from "_macros.html" import sev, state, kind_tag %}
 {% from "_actions.html" import actions with context %}
 {% from "_history.html" import history %}
 {% block title %}이벤트 #{{ d.event_id }} · security_db{% endblock %}
 {% block content %}
 {% set c = d.case %}
 <p><a href="/events">← 이벤트 목록</a></p>
-<h1>이벤트 #{{ d.event_id }} {{ sev(d.severity) }} {% if c %}{{ state(c.state) }}{% endif %}</h1>
+<h1>이벤트 #{{ d.event_id }} {{ sev(d.severity) }} {% if c %}{{ state(c.state) }}{% endif %}{{ kind_tag(d.source_kind) }}</h1>
+{% if d.source_kind == 'EXAMPLE' %}<p class="hint">손으로 적어 넣은 <strong>예시</strong> 이벤트입니다. 실제로 일어나거나 수집한 것이 아니고 처리 기한도 없습니다.</p>
+{% elif d.source_kind == 'SYNTHETIC' %}<p class="hint">생성 스크립트가 만든 <strong>합성</strong> 이벤트입니다. 실제 사건이 아니고 처리 기한도 없습니다.</p>{% endif %}
 <dl class="facts">
   <dt>종류</dt><dd>{{ d.event_type }}</dd>
   <dt>탐지</dt><dd>{{ d.detected_at|kst }}</dd>
