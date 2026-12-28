@@ -75,7 +75,7 @@ _최종 갱신: 2026-12-28 20:40 KST — **3단계 시작: 3-1 데이터 출처 
 
 ### 5. 테스트 · CI
 - pytest **649개**(`run_tests.sh`, 12-28 20:26 전체 통과) — 실제 브라우저(Playwright Chromium) 시험 포함. 3-1 추가: `test_data_sources_db.py` 15 + 화면·헬스체크 시험 2. 시험의 '수집' 이벤트는 시험 DB 에만 있는 출처 `pytest_collected`(conftest)로 넣는다.
-- CI(`migrate-check.yml`, 매 push): DB·워커·API 이미지 빌드 → pip-audit(API 실패 처리, 워커 경고) → 빈 DB 에 V001~최신 → `미적용 0 · drift 0` → API 컨테이너 스모크 → pytest. 최근 성공 run 52269106473(`467f0d4`, 2-6) — 632 passed, V001~V060 재현 60·0·0, API 스모크 통과, pip-audit API 0건·워커 1건(pillow 13.0.0, 고친 판 없음, 경고).
+- CI(`migrate-check.yml`, 매 push): DB·워커·API 이미지 빌드 → pip-audit(API 실패 처리, 워커 경고) → 빈 DB 에 V001~최신 → `미적용 0 · drift 0` → API 컨테이너 스모크 → pytest. 최근 성공 run 52286224718(`6dfdfda`, 3-1) — 649 passed, V001~V061 재현 61·0·0, API 스모크 통과, pip-audit API 0건·워커 1건(pillow 13.0.0, 고친 판 없음, 경고).
 - CI·pytest 가 대신하지 않는 검증: `RUN_ORDER.md` 「CI 에서 빠지는 검증」.
 - 시험 스크립트 두 개: 맥 `scripts/run_tests.sh`(db-test 컨테이너, 전체) · 클라우드 `scripts/cloud_test.sh`(Docker 없이 PG 16, 브라우저·Docker 시험 제외, 맥에서는 종료 코드 2). 작업 규칙은 루트 `CLAUDE.md`.
 
@@ -193,6 +193,8 @@ _최종 갱신: 2026-12-28 20:40 KST — **3단계 시작: 3-1 데이터 출처 
 - 사람 계정(`security_admin` 등)도 이제 이벤트·자산을 넣을 수 없다(writer 가 아니므로). 지금 그렇게 넣는 곳은 없다.
 
 **확인하지 못한 것**: 클라우드 `cloud_test.sh` 로는 돌리지 않음(맥 전용 라운드). 실제 수집 이벤트가 들어왔을 때의 기본 화면은 시험 DB 의 `pytest_collected` 로만 봤다(운영에는 아직 없음). 20:50 에 synth 가 돌지 않는 것은 crontab(15줄, synth 없음)으로 확인했다 — 실제 20:50 기록 확인은 아래 CI 기록에 덧붙인다.
+
+**CI·확인 추가(20:51)**: run 52286224718(`6dfdfda`) **success** — 649 passed, 빈 DB 에 V001~V061 재현 61·0·0, API 스모크 통과, pip-audit API 0건·워커 1건(pillow, 고친 판 없음, 경고). 20:50 이 지난 뒤 synth 실행 기록 0, 이벤트 3,923 그대로. 20:31~20:51 잡(alertpoll 10·loginwatch 4·threatlink 2·deadline_refresh 1) 모두 exit 0.
 
 ### 2026-12-28 KST — 2단계(2-7): 문서 정정 + 클라우드 준비
 
