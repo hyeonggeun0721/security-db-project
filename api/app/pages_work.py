@@ -91,7 +91,9 @@ def todo(request: Request, s: Session = Depends(views.page_user), kind: KindQ = 
     kind = routes_data.resolve_kind(kind or None, sim)
     # 3-1(2-6A 규칙 유지): 데이터 종류로 거르는 것은 많이 쌓이는 것(담당자 없음·확인 대기 숫자·기한·열린 건수)만.
     #       나에게 배정된 건과 내가 종료할 확인 대기는 종류와 관계없이 항상 보이고 숫자에 들어간다(목록에 '예시'·'합성' 표시).
+    #       취약점도 3-2 부터 같은 규칙(실제 = 이미지·취약점 점검 결과, 예시 = 손으로 적은 것).
     ev_sim = routes_data.kind_cond(kind)
+    vu_kind = routes_vulns.kind_cond(kind)
     ev_order = f"c.due_at NULLS LAST, {routes_data.sev_rank('e.severity')}, e.event_id"
     vu_order = f"c.due_date NULLS LAST, {routes_data.sev_rank('v.severity')}, c.asset_id, c.vuln_id"
     sec: dict[str, dict] = {}
@@ -108,22 +110,20 @@ def todo(request: Request, s: Session = Depends(views.page_user), kind: KindQ = 
                                                  "fn_vcase_can(c.asset_id, c.vuln_id, 'CLOSE')"], [], vu_order)
             sec["ev_unassigned"] = _section(cur, _EV_SEL, _EV_FROM, ["c.state = 'NEW'", "c.assignee_user_id IS NULL",
                                             *ev_sim], [], ev_order)
-            sec["vu_unassigned"] = _section(cur, _VU_SEL, _VU_FROM, ["c.state = 'NEW'", "c.assignee_user_id IS NULL"],
-                                            [], vu_order)
+            sec["vu_unassigned"] = _section(cur, _VU_SEL, _VU_FROM, ["c.state = 'NEW'", "c.assignee_user_id IS NULL",
+                                            *vu_kind], [], vu_order)
         else:
             # 매니저·부서 담당자: 확인 대기는 숫자만(종료는 관리자·분석가가 함)
             sec["ev_review"] = _section(cur, _EV_SEL, _EV_FROM, ["c.state = 'PENDING_REVIEW'", *ev_sim], [], ev_order,
                                         limit=TODO_LIMIT if s.role == "MANAGER" else 0)
-            sec["vu_review"] = _section(cur, _VU_SEL, _VU_FROM, ["c.state = 'PENDING_REVIEW'"], [], vu_order,
+            sec["vu_review"] = _section(cur, _VU_SEL, _VU_FROM, ["c.state = 'PENDING_REVIEW'", *vu_kind], [], vu_order,
                                         limit=TODO_LIMIT if s.role == "MANAGER" else 0)
         sec["ev_due"] = _section(cur, _EV_SEL, _EV_FROM, [_EV_DUE, *ev_sim], [], ev_order)
-        sec["vu_due"] = _section(cur, _VU_SEL, _VU_FROM, [_VU_DUE], [], vu_order)
+        sec["vu_due"] = _section(cur, _VU_SEL, _VU_FROM, [_VU_DUE, *vu_kind], [], vu_order)
         cur.execute(f"SELECT ds.kind, count(*) AS n FROM {_EV_FROM} WHERE c.state <> 'CLOSED' GROUP BY 1")
         got = {r["kind"]: r["n"] for r in cur.fetchall()}
         by_kind = {k: got.get(v, 0) for k, v in routes_data.KIND_DB.items()}
-        counts = {}
-        cur.execute(f"SELECT count(*) AS open FROM {_VU_FROM} WHERE c.state <> 'CLOSED'")
-        counts["vu_open"] = cur.fetchone()["open"]
+        vu_by_kind = routes_vulns.count_by_kind(cur, " WHERE c.state <> 'CLOSED'", None)
         n_ev = routes_cases.names(cur, [i["assignee_user_id"] for k, v in sec.items() if k.startswith("ev") for i in v["items"]])
         n_vu = routes_vulns._names(cur, [i["assignee_user_id"] for k, v in sec.items() if k.startswith("vu") for i in v["items"]])
     for k, v in sec.items():
@@ -131,8 +131,9 @@ def todo(request: Request, s: Session = Depends(views.page_user), kind: KindQ = 
         for i in v["items"]:
             i["assignee_name"] = names.get(i["assignee_user_id"])
     ev_open = sum(by_kind.values()) if kind == "all" else by_kind[kind]
+    vu_open = sum(vu_by_kind.values()) if kind == "all" else vu_by_kind[kind]
     return render(request, "todo.html", {"nav": "todo", "sec": sec, "kind": kind, "kinds": KIND_LABEL, "reviewer": reviewer,
-                                         "by_kind": by_kind, "ev_open": ev_open, "vu_open": counts["vu_open"],
+                                         "by_kind": by_kind, "ev_open": ev_open, "vu_open": vu_open, "vu_by_kind": vu_by_kind,
                                          "links": _todo_links(kind, reviewer),
                                          "elapsed_ms": int((time.monotonic() - t0) * 1000)})
 
@@ -141,12 +142,12 @@ def _todo_links(kind: str, reviewer: bool) -> dict[str, tuple[str, str]]:
     """할 일의 숫자·'모두 보기'가 여는 목록(2-6A). 숫자와 **같은 조건**이어야 한다 — 시험이 개수를 맞춰 본다.
     데이터 종류는 지금 고른 것(kind)을 그대로 넘기고, 종류와 관계없이 세는 칸(내 담당·내가 종료할 확인 대기)은 kind=all."""
     return {
-        "mine": ("/events?state=OPEN&assignee=me&kind=all&sort=due", "/vulns?state=OPEN&assignee=me"),
-        "review": (("/events?state=PENDING_REVIEW&closable=1&kind=all&sort=due", "/vulns?state=PENDING_REVIEW&closable=1")
-                   if reviewer else (f"/events?state=PENDING_REVIEW&kind={kind}&sort=due", "/vulns?state=PENDING_REVIEW")),
-        "due": (f"/events?state=OPEN&deadline=urgent&kind={kind}&sort=due", "/vulns?state=OPEN&deadline=urgent"),
-        "unassigned": (f"/events?state=NEW&assignee=none&kind={kind}&sort=due", "/vulns?state=NEW&assignee=none"),
-        "open": (f"/events?state=OPEN&kind={kind}", "/vulns?state=OPEN"),
+        "mine": ("/events?state=OPEN&assignee=me&kind=all&sort=due", "/vulns?state=OPEN&assignee=me&kind=all"),
+        "review": (("/events?state=PENDING_REVIEW&closable=1&kind=all&sort=due", "/vulns?state=PENDING_REVIEW&closable=1&kind=all")
+                   if reviewer else (f"/events?state=PENDING_REVIEW&kind={kind}&sort=due", f"/vulns?state=PENDING_REVIEW&kind={kind}")),
+        "due": (f"/events?state=OPEN&deadline=urgent&kind={kind}&sort=due", f"/vulns?state=OPEN&deadline=urgent&kind={kind}"),
+        "unassigned": (f"/events?state=NEW&assignee=none&kind={kind}&sort=due", f"/vulns?state=NEW&assignee=none&kind={kind}"),
+        "open": (f"/events?state=OPEN&kind={kind}", f"/vulns?state=OPEN&kind={kind}"),
     }
 
 
@@ -193,16 +194,29 @@ def vulns_page(request: Request, s: Session = Depends(views.page_user),
                deadline: Literal["", "overdue", "due_soon", "urgent"] | None = None,
                department: str | None = Query(None, max_length=50),
                asset_id: str | None = Query(None, pattern=r"^([1-9][0-9]{0,8})?$"),
-               closable: Literal["", "1"] = "", page: int = Query(1, ge=1, le=10_000)):
+               kind: KindQ = "", closable: Literal["", "1"] = "", page: int = Query(1, ge=1, le=10_000)):
+    kind = routes_data.resolve_kind(kind or None, None)
     params = {"state": state, "severity": severity, "assignee": assignee, "deadline": deadline,
-              "department": department, "asset_id": asset_id, "closable": closable}
+              "department": department, "asset_id": asset_id, "kind": kind, "closable": closable}
     out = routes_vulns.vuln_cases(request, s, state=state or None, assignee=_assignee_q(assignee), pending_review=False,
                                   deadline=deadline or None, severity=severity or None, source=None,
-                                  asset_id=int(asset_id) if asset_id else None, department=department or None,
+                                  asset_id=int(asset_id) if asset_id else None, department=department or None, kind=kind,
                                   closable=closable == "1", page=page, page_size=PAGE_SIZE)
     pages = max(1, -(-out["total"] // PAGE_SIZE))
-    return render(request, "vulns.html", {"nav": "vulns", "out": out, "f": params, "pages": pages,
+    return render(request, "vulns.html", {"nav": "vulns", "out": out, "f": params, "pages": pages, "kinds": KIND_LABEL,
                                           "departments": _departments(request, s), "qs": views.qs})
+
+
+@router.get("/unfixed")
+def unfixed_page(request: Request, s: Session = Depends(views.page_user),
+                 asset_id: str | None = Query(None, pattern=r"^([1-9][0-9]{0,8})?$"),
+                 severity: Literal["", "HIGH", "CRITICAL"] = "", page: int = Query(1, ge=1, le=10_000)):
+    """수정본 없는 취약점(3-2): 처리 건이 아니라 보기만 한다 — 버튼·기한 없음."""
+    out = routes_data.unfixed_findings(request, s, asset_id=int(asset_id) if asset_id else None, severity=severity or None,
+                                       page=page, page_size=PAGE_SIZE)
+    return render(request, "unfixed.html", {"nav": "vulns", "out": out, "scans": routes_data.latest_image_scans(request, s),
+                                            "f": {"asset_id": asset_id, "severity": severity},
+                                            "pages": max(1, -(-out["total"] // PAGE_SIZE)), "qs": views.qs})
 
 
 # ---------------------------------------------------------------------------

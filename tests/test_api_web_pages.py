@@ -60,7 +60,7 @@ def ev_act(c, eid, action, **fields):
 # ---------------------------------------------------------------------------
 # 로그인·역할별 접근
 # ---------------------------------------------------------------------------
-SCREENS = ["/todo", "/events", "/vulns", "/stats", "/me"]
+SCREENS = ["/todo", "/events", "/vulns", "/unfixed", "/stats", "/me"]
 
 
 def test_login_required_and_role_screens(env, adb, people):
@@ -132,7 +132,7 @@ def test_sim_hidden_by_default_and_counted_same_way(env, adb, people):
     assert c.get("/api/v1/events?case_state=OPEN&sim=all&page_size=1").json()["total"] == total(every)
     t = page(c, "/todo")
     assert '<strong aria-current="true">실제만</strong>' in t and "/todo?kind=all" in t
-    assert "담당자 없음·확인 대기·기한·열린 이벤트는 ‘실제만’만 셉니다" in t
+    assert "담당자 없음·기한·열린 건수는 ‘실제만’만 셉니다" in t
 
 
 def test_empty_real_list_explains_and_links_hidden(env, adb, people):
@@ -355,9 +355,10 @@ def test_stats_page_numbers_match_json(env, adb, people):
     assert f"상태별 건수(모두 {sum(j['events']['by_state'].values())}건)" in html
     assert "<meter" in html and "데이터 종류 ‘실제만’만 셉니다" in html
     assert c.get("/api/v1/stats/cases?sim=exclude").json()["events"] == j["events"]       # 옛 이름
-    every = c.get("/api/v1/stats/cases?kind=all").json()["events"]["by_state"]
-    parts = [c.get(f"/api/v1/stats/cases?kind={k}").json()["events"]["by_state"] for k in ("real", "example", "synthetic")]
-    assert all(every[st] == sum(p[st] for p in parts) for st in every)
+    for part in ("events", "vulnerabilities"):                                                # 3-2: 취약점도 종류로 거른다
+        every = c.get("/api/v1/stats/cases?kind=all").json()[part]["by_state"]
+        parts = [c.get(f"/api/v1/stats/cases?kind={k}").json()[part]["by_state"] for k in ("real", "example", "synthetic")]
+        assert sum(every.values()) > 0 and all(every[st] == sum(p[st] for p in parts) for st in every)
 
 
 # ---------------------------------------------------------------------------

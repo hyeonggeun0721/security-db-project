@@ -23,8 +23,9 @@
 {{ kind_bar(kind, kinds, kurl) }}
 {% if kind == 'real' and not by_kind.real and (by_kind.example or by_kind.synthetic) %}<p class="empty">아직 수집한 이벤트가 없습니다. 예시·합성은 위 ‘데이터 종류’에서 볼 수 있습니다.</p>{% endif %}
 {{ hidden_note(kind, by_kind, kurl, '열린 이벤트') }}
+{{ hidden_note(kind, vu_by_kind, kurl, '열린 취약점') }}
 <p class="hint">
-{% if kind != 'all' %}이벤트 숫자 중 {{ '담당자 없음·확인 대기·기한·열린 이벤트' if reviewer else '확인 대기·기한·열린 이벤트' }}는 ‘{{ kinds[kind] }}’만 셉니다.
+{% if kind != 'all' %}{{ '담당자 없음·기한·열린 건수' if reviewer else '확인 대기·기한·열린 건수' }}는 ‘{{ kinds[kind] }}’만 셉니다.
 {% if 'ev_mine' in sec %}{% if reviewer %}내 담당·내가 종료할 확인 대기는{% else %}내 담당은{% endif %} 종류와 관계없이 늘 보입니다(‘예시’·‘합성’ 표시).{% endif %}{% endif %}
 숫자는 내가 볼 수 있는 범위만 셉니다.</p>
 </section>

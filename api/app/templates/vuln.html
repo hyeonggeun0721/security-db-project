@@ -23,6 +23,15 @@
 {% if d.observed_detail %}<h2>관측 내용</h2><p class="text">{{ d.observed_detail }}</p>{% endif %}
 {% if d.remediation %}<h2>조치 방법</h2><p class="text">{{ d.remediation }}</p>{% endif %}
 
+{% if d.packages %}<h2>영향받는 패키지</h2>
+<div class="scroll"><table>
+  <caption class="sr">영향받는 패키지와 고친 버전</caption>
+  <thead><tr><th scope="col">패키지</th><th scope="col">설치된 버전</th><th scope="col">고친 버전</th><th scope="col">마지막 점검</th></tr></thead>
+  <tbody>{% for p in d.packages %}
+  <tr><td>{{ p.pkg_name }} <span class="muted">{{ p.pkg_type }}</span></td><td>{{ p.installed_version }}</td><td>{{ p.fixed_version or '아직 없음' }}</td><td>{{ '나옴' if p.in_last_scan else '안 나옴' }}</td></tr>{% endfor %}
+  </tbody>
+</table></div>{% endif %}
+
 {% if blocked %}<div class="notice" role="note"><p><strong>ⓘ 지금 못 하는 것</strong></p><ul>{% for b in blocked %}<li>{{ b }}</li>{% endfor %}</ul></div>{% endif %}
 {{ actions('vuln', '/vulns/' ~ d.asset_id ~ '/' ~ d.vuln_id ~ '/act', c, d.allowed_actions or [], keep, request_id, assignable, c.proposed_reason, accept_min, accept_max) }}
 {{ history(d.history, d.responses) }}

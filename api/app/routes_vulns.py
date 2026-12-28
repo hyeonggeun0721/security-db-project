@@ -164,11 +164,24 @@ _DUE_SQL = ("CASE WHEN c.state <> 'CLOSED' THEN fn_vuln_due_end(c.due_date) <= n
 _LIST_FROM = ("vuln_cases c JOIN assets a ON a.asset_id = c.asset_id "
               "JOIN fn_api_vulnerabilities() v ON v.vuln_id = c.vuln_id "
               "LEFT JOIN asset_vulnerabilities av ON av.asset_id = c.asset_id AND av.vuln_id = c.vuln_id")
-# 3-1: 자산×취약점의 종류 — 실제 점검(scan_runs) 결과면 COLLECTED, 손으로 적은 것이면 EXAMPLE(표시만, 거르기는 3-2)
-_VKIND_SQL = "CASE WHEN av.scan_run_id IS NULL THEN 'EXAMPLE' ELSE 'COLLECTED' END AS source_kind"
+# 3-1: 자산×취약점의 종류 — 실제 점검(scan_runs) 결과면 COLLECTED, 손으로 적은 것이면 EXAMPLE. 거르기도 같은 식으로 한다(3-2)
+_VKIND = "CASE WHEN av.scan_run_id IS NULL THEN 'EXAMPLE' ELSE 'COLLECTED' END"
+_VKIND_SQL = _VKIND + " AS source_kind"
+_AV_JOIN = "LEFT JOIN asset_vulnerabilities av ON av.asset_id = c.asset_id AND av.vuln_id = c.vuln_id"
 _LIST_SELECT = ("SELECT c.asset_id, a.asset_name, a.department, c.vuln_id, v.cve_id, v.finding_ref, v.source, v.severity, "
                 "c.state, c.assignee_user_id, c.due_date, fn_vuln_due_end(c.due_date) AS due_at, c.due_tier, c.due_epss_bump, "
                 "c.accepted_until, c.legacy, c.version, c.last_seen_at, " + _VKIND_SQL + ", " + _DUE_SQL + " FROM " + _LIST_FROM)
+
+
+def kind_cond(kind: str) -> list[str]:
+    """데이터 종류 조건(이벤트의 routes_data.kind_cond 와 같은 규칙, 값은 상수). 취약점에는 합성이 없어 synthetic 은 0건."""
+    return [] if kind == "all" else [f"{_VKIND} = '{routes_data.KIND_DB[kind]}'"]
+
+
+def count_by_kind(cur, cond: str, args) -> dict[str, int]:
+    cur.execute(f"SELECT {_VKIND} AS kind, count(*) AS n FROM {_LIST_FROM}{cond} GROUP BY 1", args)
+    got = {r["kind"]: r["n"] for r in cur.fetchall()}
+    return {k: got.get(v, 0) for k, v in routes_data.KIND_DB.items()}
 
 
 @router.get("/vulnerability-cases", summary="취약점 처리 건 목록(기한 급한 순)")
@@ -182,7 +195,8 @@ def vuln_cases(request: Request, s: Session = Depends(deps.require_user),
                    None, description="overdue(기한 초과) · due_soon(24시간 안) · urgent(초과 또는 24시간 안)"),
                closable: bool = Query(False, description="내가 지금 종료할 수 있는 건만"),
                severity: Severity | None = None,
-               source: Literal["NVD", "SCAN", "MANUAL"] | None = None,
+               source: Literal["NVD", "SCAN", "MANUAL", "TRIVY"] | None = None,
+               kind: routes_data.Kind | None = Query(None, description="데이터 종류: real(실제 점검, 기본) · example(예시) · synthetic(없음) · all(전부)"),
                asset_id: int | None = Query(None, ge=1),
                department: str | None = Query(None, max_length=50),
                page: int = Query(1, ge=1, le=10_000), page_size: int = Query(50, ge=1, le=MAX_PAGE_SIZE)):
@@ -217,6 +231,9 @@ def vuln_cases(request: Request, s: Session = Depends(deps.require_user),
             args.append(val)
     if closable:
         where.append("c.state = 'PENDING_REVIEW' AND fn_vcase_can(c.asset_id, c.vuln_id, 'CLOSE')")
+    kind = routes_data.resolve_kind(kind, None)
+    base = (" WHERE " + " AND ".join(where)) if where else ""
+    where = where + kind_cond(kind)
     cond = (" WHERE " + " AND ".join(where)) if where else ""
     limit, offset = page_size, (page - 1) * page_size
     with request.app.state.db.api_tx(s.token) as cur:
@@ -226,9 +243,11 @@ def vuln_cases(request: Request, s: Session = Depends(deps.require_user),
                     "LIMIT %s OFFSET %s", [*args, limit, offset])
         items = cur.fetchall()
         n = _names(cur, [i["assignee_user_id"] for i in items])
+        # 같은 조건에서 종류만 다른 건수('예시 N건 숨김' 안내용). 종료 가능 거르기(건마다 규칙 함수)는 세지 않는다
+        by_kind = None if closable else count_by_kind(cur, base, args)
     for i in items:
         i["assignee"] = person(n, i.pop("assignee_user_id"))
-    return {"page": page, "page_size": page_size, "total": total, "items": items}
+    return {"page": page, "page_size": page_size, "total": total, "items": items, "kind": kind, "by_kind": by_kind}
 
 
 @router.get(P, summary="취약점 처리 건 하나 + 상태·담당자·조치·이력·기한·지금 할 수 있는 동작")
@@ -258,6 +277,12 @@ def vuln_case(asset_id: int, vuln_id: int, request: Request, s: Session = Depend
         actions = cur.fetchone()["a"]
         cur.execute("SELECT fn_vcase_missing_since(%s, %s) AS m", (asset_id, row["scan_run_id"]))
         missing = cur.fetchone()["m"]
+        # 3-2: 이미지 점검이 찾은 것이면 어느 패키지를 어느 버전으로 올리면 되는지
+        cur.execute("SELECT f.pkg_type, f.pkg_name, f.installed_version, f.fixed_version, f.fix_status, f.severity, f.last_seen_at, "
+                    "f.last_scan_run_id = (SELECT i.scan_run_id FROM image_scans i WHERE i.asset_id = f.asset_id "
+                    "ORDER BY i.scanned_at DESC LIMIT 1) AS in_last_scan "
+                    "FROM image_findings f WHERE f.asset_id = %s AND f.vuln_id = %s ORDER BY f.pkg_type, f.pkg_name", (asset_id, vuln_id))
+        row["packages"] = cur.fetchall()
         ids = [c["assignee_user_id"], c["proposed_by"], c["closed_by"]]
         ids += [h[k] for h in hist for k in ("actor_user_id", "from_assignee", "to_assignee")]
         ids += [r["app_user_id"] for r in resp]
@@ -298,11 +323,12 @@ _STATES = ("NEW", "ASSIGNED", "IN_PROGRESS", "PENDING_REVIEW", "CLOSED")
 
 @router.get("/stats/cases", summary="처리 현황: 상태별·부서별 건수, 기한 초과·임박, 기한 준수율(볼 수 있는 범위만)")
 def stats(request: Request, s: Session = Depends(deps.require_user),
-          kind: routes_data.Kind | None = Query(None, description="이벤트 데이터 종류: real(기본) · example · synthetic · all"),
+          kind: routes_data.Kind | None = Query(None, description="데이터 종류(이벤트·취약점 모두): real(기본) · example · synthetic · all"),
           sim: Literal["all", "exclude"] | None = Query(None, description="옛 이름(3-1 전). exclude=real, all=all"),
           days: int | None = Query(None, ge=1, le=3650, description="준수율을 셀 기간(최근 N일 종료분). 없으면 전체")):
     kind = routes_data.resolve_kind(kind, sim)
     ev_sim = "".join(" AND " + c for c in routes_data.kind_cond(kind))
+    vu_kind = "".join(" AND " + c for c in kind_cond(kind))
     since = "" if days is None else " AND h.occurred_at >= now() - make_interval(days => %(days)s)"
     q = {"days": days}
     with request.app.state.db.api_tx(s.token) as cur:
@@ -323,16 +349,18 @@ def stats(request: Request, s: Session = Depends(deps.require_user),
             WHERE h.on_time IS NOT NULL{ev_sim}{since}""", q)
         ev_comp = cur.fetchone()
         # 취약점
-        cur.execute("""
+        cur.execute(f"""
             SELECT a.department, c.state, count(*) AS n,
                    count(*) FILTER (WHERE c.state <> 'CLOSED' AND fn_vuln_due_end(c.due_date) <= now()) AS overdue,
                    count(*) FILTER (WHERE c.state <> 'CLOSED' AND fn_vuln_due_end(c.due_date) > now()
                                     AND fn_vuln_due_end(c.due_date) <= now() + fn_deadline_due_soon()) AS due_soon
-            FROM vuln_cases c JOIN assets a ON a.asset_id = c.asset_id GROUP BY 1, 2""")
+            FROM vuln_cases c JOIN assets a ON a.asset_id = c.asset_id {_AV_JOIN}
+            WHERE true{vu_kind} GROUP BY 1, 2""")
         vu_rows = cur.fetchall()
         cur.execute(f"""
             SELECT count(*) AS closed, count(*) FILTER (WHERE h.on_time) AS on_time
-            FROM vuln_case_history h WHERE h.on_time IS NOT NULL{since}""", q)
+            FROM vuln_case_history h LEFT JOIN asset_vulnerabilities av ON av.asset_id = h.asset_id AND av.vuln_id = h.vuln_id
+            WHERE h.on_time IS NOT NULL{vu_kind}{since}""", q)
         vu_comp = cur.fetchone()
     return {"events": _summary(ev_rows, ev_comp), "vulnerabilities": _summary(vu_rows, vu_comp),
             "compliance_days": days, "kind": kind}

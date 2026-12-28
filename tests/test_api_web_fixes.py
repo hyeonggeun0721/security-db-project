@@ -142,7 +142,7 @@ def test_todo_numbers_open_lists_with_same_criteria(env, adb, people):
                 more = htmllib.unescape(more)
                 assert more in [x[2] for x in ts] + [x[4] for x in ts], (who, q, more)
                 if q:
-                    assert q[1:] in more or "kind=all" in more or more.startswith("/vulns"), more
+                    assert q[1:] in more or "kind=all" in more, more
     assert checked >= 60
 
 

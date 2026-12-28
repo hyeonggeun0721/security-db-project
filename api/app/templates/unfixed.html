@@ -1,0 +1,54 @@
+{% extends "base.html" %}
+{% from "_macros.html" import sev, pager %}
+{% block title %}수정본 없는 취약점 · security_db{% endblock %}
+{% block content %}
+<p><a href="/vulns">← 취약점 목록</a></p>
+<h1>수정본 없는 취약점</h1>
+<p class="hint">아직 고친 버전이 나오지 않아 지금 할 수 있는 조치가 없으므로 할 일이 아닙니다. 고친 버전이 나오면 다음 점검 때 자동으로 처리 건과 기한이 생깁니다.</p>
+{% if not scans %}<p class="empty">볼 수 있는 이미지 점검 기록이 없습니다.</p>
+{% else %}
+<h2>이미지별</h2>
+<div class="scroll"><table>
+  <caption class="sr">이미지별 마지막 점검과 건수</caption>
+  <thead><tr><th scope="col">이미지</th><th scope="col" class="num">수정본 없음</th><th scope="col" class="num">그중 긴급</th><th scope="col" class="num">고친 버전 있음</th><th scope="col">마지막 점검</th><th scope="col">취약점 DB 날짜</th><th scope="col">OS</th><th scope="col">digest</th></tr></thead>
+  <tbody>
+  {% for i in scans %}
+  <tr>
+    <td><a href="/unfixed?asset_id={{ i.asset_id }}">{{ i.image_ref }}</a>{% if i.unfixed_not_in_last_scan %}<br><span class="muted">전에 나왔지만 마지막 점검에는 없음 {{ i.unfixed_not_in_last_scan }}건</span>{% endif %}</td>
+    <td class="num">{{ i.unfixed }}</td><td class="num">{{ i.unfixed_critical }}</td><td class="num"><a href="/vulns?state=&amp;asset_id={{ i.asset_id }}">{{ i.fixable }}</a></td>
+    <td>{{ i.scanned_at|kst }}</td><td>{{ i.vuln_db_updated_at|kst }}</td>
+    <td>{{ i.os_name }}{% if i.os_eosl %} <span class="tag">지원 끝남</span>{% endif %}</td>
+    <td><span title="{{ i.image_digest }}">{{ i.image_digest[7:19] }}</span></td>
+  </tr>
+  {% endfor %}
+  </tbody>
+</table></div>
+<h2>내용</h2>
+<form method="get" action="/unfixed" class="filters" aria-label="수정본 없는 취약점 거르기">
+  <label>이미지 <select name="asset_id"><option value="">전부</option>
+    {% for i in scans %}<option value="{{ i.asset_id }}"{% if f.asset_id == i.asset_id|string %} selected{% endif %}>{{ i.image_name }}</option>{% endfor %}
+  </select></label>
+  <label>심각도 <select name="severity"><option value="">전부</option>
+    {% for k in ['CRITICAL','HIGH'] %}<option value="{{ k }}"{% if f.severity == k %} selected{% endif %}>{{ SEVERITY_PLAIN[k] }}</option>{% endfor %}
+  </select></label>
+  <button type="submit">거르기</button>
+</form>
+{% if out.total == 0 %}<p class="empty">마지막 점검에 수정본 없는 높음·긴급 취약점이 없습니다.</p>
+{% else %}
+<div class="scroll"><table>
+  <caption class="sr">수정본 없는 취약점 목록</caption>
+  <thead><tr><th scope="col">취약점</th><th scope="col">심각도</th><th scope="col">이미지</th><th scope="col">패키지(설치된 버전)</th><th scope="col">배포판 상태</th><th scope="col">처음 발견</th><th scope="col">제목</th></tr></thead>
+  <tbody>
+  {% for i in out['items'] %}
+  <tr>
+    <td>{{ i.vuln_ref }}</td><td>{{ sev(i.severity) }}</td><td>{{ i.asset_name }}</td>
+    <td class="desc">{% for p in i.packages[:5] %}{{ p.name }} {{ p.installed }}{% if not loop.last %}, {% endif %}{% endfor %}{% if i.packages|length > 5 %} 외 {{ i.packages|length - 5 }}개{% endif %}</td>
+    <td>{{ i.fix_status or '—' }}</td><td>{{ i.first_seen_at|kst }}</td><td class="desc">{{ i.title or '—' }}</td>
+  </tr>
+  {% endfor %}
+  </tbody>
+</table></div>
+{{ pager('/unfixed', f, out.page, pages, out.total, qs) }}
+{% endif %}
+{% endif %}
+{% endblock %}
