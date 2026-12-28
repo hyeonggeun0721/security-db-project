@@ -9,150 +9,167 @@
 
 ## 현재 상태
 
-_최종 갱신: 2026-12-28 14:05 KST (2-5: 종료 확인 회차 기준·잠금 순서 V056 + 웹 화면·관리 재확인 V057 반영. 따로 적지 않은 값은 2026-12-25 확인)_
-
-> **2-6 진행 중** — A `aa7b967`(V058 운영 14:33) · B `d7415ff`(V059 운영 14:45) · **C 끝남**(V060 운영 18:17, API 재배포 18:18, 결과 `reports/security_review_2-6C.md`) · D·E 진행 중. 이 블록은 E 에서 「현재 상태」 전체를 다시 쓸 때 정리한다.
+_최종 갱신: 2026-12-28 18:25 KST — **2단계 완료**(2-6 보안 점검·마무리 반영). 따로 적지 않은 값은 이 시각 운영 기준_
 
 ### 1. 위치 · 환경
-- 경로 **`~/security_db_project/`**. GitHub **공개(PUBLIC)** 저장소 `origin` → `github.com/hyeonggeun0721/security-db-project`. 비밀번호·키·인증서·덤프는 절대 커밋 금지(`.gitignore`: `.env*`, `secrets/`, `deploy/certs/`, `db_backups/`, `logs/`, `*.dump` 등). 매 라운드 commit + push.
-- **운영 = Docker Compose(`compose.yaml`)**, 2026-12-25 00:07 전환. 상시 서비스 5개:
+- 경로 **`~/security_db_project/`**. GitHub **공개(PUBLIC)** 저장소 `origin` → `github.com/hyeonggeun0721/security-db-project`. 비밀번호·키·인증서·덤프는 절대 커밋 금지(`.gitignore`: `.env*`, `secrets/`, `deploy/certs/`, `db_backups/`, `logs/`, `*.dump`, `reports/private/` 등). 매 라운드 commit + push.
+- **운영 = Docker Compose(`compose.yaml`)**, 2026-12-25 00:07 전환. 맥 한 대, 모든 포트 127.0.0.1 만(외부 공개한 적 없음).
   | 서비스 | 이미지 | 하는 일 |
   |---|---|---|
-  | `db` (`security-db-postgres`) | 자체 `security-db/postgres:15.20-pgvector0.8.0-pgbackrest2.60.2` | **PostgreSQL 15.20** (Debian 15.20-1.pgdg12+1) + **pgvector 0.8.0**, `127.0.0.1:5434`, WAL 보관 |
-  | `scheduler` | `security-db/worker:2-2` (python 3.11, supercronic) | 잡 15개 + 밀린 잡 확인, 비root(uid 10001). 12-28 13:15 2-5A 배포(threatlink)로 다시 빌드·재시작 |
+  | `db` (`security-db-postgres`) | 자체 `security-db/postgres:15.20-pgvector0.8.0-pgbackrest2.60.2` | **PostgreSQL 15.20** + **pgvector 0.8.0**, `127.0.0.1:5434`, WAL 보관 |
+  | `scheduler` | `security-db/worker:2-2` (python 3.11, supercronic) | 잡 16개 + 밀린 잡 확인, 비root(uid 10001) |
   | `backup` | DB 이미지와 같음 | pgBackRest, 네트워크 없음, pgdata 읽기 전용 |
-  | `dashboard` | `security-db/worker:2-2` | Streamlit, `127.0.0.1:8501`, 읽기 전용 FS, 로그인 비밀번호 설정됨(12-25 22:48) |
-  | `api` (`security-db-api`) | `security-db/api:2-2` (python 3.11-slim, 64 MB, 해시 검증 lock) | FastAPI — **웹 화면(할 일·이벤트·취약점·현황·사용자 관리·내 정보)** + JSON, **`https://localhost:8443`(127.0.0.1 만)**, uid 10001·읽기 전용 FS·cap_drop ALL. 2026-12-26 13:16 기동, 12-28 13:52 2-5B 배포로 재시작. **앱 사용자 1명**(사용자가 만든 관리자 — 손대지 않음) |
-- 맥 launchd 에는 **바깥 감시 `com.security-db.dockerwatch` 하나**만(5분, 알림만). 옛 launchd 7종은 `~/Library/LaunchAgents/disabled_security_db/` 로 옮김(지우지 않음).
-- **Homebrew PostgreSQL 15.20(5432)**: 같은 서버에 다른 DB(`secdb_course`·`security_db_fds` 등)가 있어 계속 돈다. 이 프로젝트의 `security_db` 는 **`default_transaction_read_only=on` 으로 잠금**(전환 직전 00:06 상태, 되돌리기용). 스키마 44 · 미적용 0 · drift 0.
-- 포트: 5434 운영 · 8443 API(HTTPS) · 8501 대시보드 · 5432 Homebrew(잠금) · 5435 `db-test`(pytest 전용) · 5433 다른 프로젝트(aegis-postgres, 접속 금지). **설정 없이 스크립트를 돌리면 5432 로 붙는다** — 접속법은 `sql/RUN_ORDER.md` 맨 앞.
-- 호스트 도구: 프로젝트 전용 **`.venv`**(Homebrew `python@3.11`) + `requirements.lock` + `api/requirements.lock`(API·`api_admin.py`·시험용). `brew pin`: `postgresql@15`, `python@3.11`.
+  | `api` (`security-db-api`) | `security-db/api:2-2` (python 3.11-slim, 해시 검증 lock, setuptools·wheel 없음) | FastAPI 웹 화면 + JSON, **`https://localhost:8443`**, `python -m app.serve`(받기 시한 10초·처리 중 요청 64개·해시 경로 16개), uid 10001·읽기 전용 FS·cap_drop ALL. 12-28 18:18 2-6C 배포로 재시작. **앱 사용자 2명**(사용자가 만든 계정 — 손대지 않음) |
+  | `dashboard` | `security-db/worker:2-2` | Streamlit, **평소 꺼 둠**(profile `dashboard`, 2-6B). 켜면 `127.0.0.1:8501`, 8시간 뒤 스스로 멈춤 |
+- 대시보드 켜기 `docker compose --profile dashboard up -d dashboard` · 끄기 `docker compose --profile dashboard stop dashboard`.
+- 맥 launchd 에는 **바깥 감시 `com.security-db.dockerwatch` 하나**만(5분, 알림만). 옛 launchd 7종은 `~/Library/LaunchAgents/disabled_security_db/`(지우지 않음).
+- **Homebrew PostgreSQL 15.20(5432)**: 같은 서버에 다른 DB 가 있어 계속 돈다. 이 프로젝트의 `security_db` 는 `default_transaction_read_only=on` 으로 잠금(되돌리기용).
+- 포트: 5434 운영 · 8443 API · 8501 대시보드(켤 때만) · 5432 Homebrew(잠금) · 5435 `db-test`(pytest·공격 시험 전용, 평소 없음) · 5433 다른 프로젝트(접속 금지). **설정 없이 스크립트를 돌리면 5432 로 붙는다** — 접속법은 `sql/RUN_ORDER.md` 맨 앞.
+- 호스트 도구: 프로젝트 전용 **`.venv`**(Homebrew `python@3.11`) + `requirements.lock` + `api/requirements.lock`. `brew pin`: `postgresql@15`, `python@3.11`.
 - 임베딩 모델 `jhgan/ko-sroberta-multitask`(768차원) — 컨테이너는 `hfcache` 볼륨, `HF_HUB_OFFLINE=1`.
-- 맥 디스크 여유 약 78 GB(12-28 00:40, `df`).
+- 맥 디스크 여유 약 69 GB(12-28 17:45, `df`).
 
 ### 2. 스키마
-- `migrate.py status`(컨테이너 5434) → **적용됨 57 · 미적용 0 · drift 0**. 최신 **`V057__admin_reauth.sql`**(2-5B, 12-28 13:51)(2-5A: V056 종료 확인 회차 기준·잠금 순서 / 2-5B: V057 관리 재확인·화면용 함수 / 2-1: V045~V047 사용자·세션·RLS·감사 보강 / 2-2A: V048 부서 role 차단, V049 app_users 조회 제한, V050 세션 만료·2단계·잠금·인증 기록, V051 사용자 관리 / 2-2A 보완: V052 잠금 규칙 / 2-2B: V053 API 취약점 조회 함수 / 2-3: V054 이벤트 처리 흐름 / 2-4: V055 취약점 처리 흐름·처리 기한). 새 마이그레이션은 **컨테이너에만** 적용한다. `sql/schema_dump.sql` 은 컨테이너 기준(`pg_dump --schema-only --no-owner`, 12-28 13:55).
-- **forward-only**: 적용된 `V###` 는 불변(sha256 drift), 변경은 새 `V###` 로만. 새 테이블·시퀀스는 필요한 role 에만 명시적으로 GRANT(V044 이후 자동 권한 없음 — `RUN_ORDER.md` 「마이그레이션 작성 방법」).
-- 구조(1-5B 기준): 테이블 19 · 뷰 8 · 매트뷰 1 · 함수 12 · 트리거 5 · 인덱스 43 · RLS 정책 15(RLS 테이블 3) · FK 17 · CHECK 26 · 시퀀스 11 · HNSW 2(valid).
-  2-5 추가: `app_sessions.reauth_at`(관리 재확인 5분·1회), 함수 `fn_auth_reauth_ok`(svc_auth)·`fn_admin_consume_reauth`, 화면용 `fn_case_blocked`·`fn_vcase_blocked`·`fn_case_can`·`fn_vcase_can`·`fn_admin_target_flags`(svc_api), 회차 함수 `fn_case_cycle_floor`·`fn_vcase_cycle_floor`, 체인 잠금 `fn_audit_chain_lock_now` + 문장 트리거 4개(asset_vulnerabilities·vulnerabilities·nvd_cve_details·assets), `auth_events` 종류 `REAUTH_OK`.
-  2-4 추가: 테이블 `vuln_cases`(자산×취약점당 1행, 처리 상태·기한)·`vuln_case_history`·`vuln_case_responses`(덧붙이기만), 정책 `deadline_policy`·`deadline_settings`(감사), 공통 규칙 함수 `fn_flow_rule`, 동작 함수 `fn_vcase_*`(svc_api 만), 기한 잡 함수 3개(svc_deadline 만), `asset_vulnerabilities.status` 에 `FALSE_POSITIVE`, `event_cases` 기한 컬럼, `alert_log` 종류 `DEADLINE_DIGEST`. 구조는 `RUN_ORDER.md` 「취약점 처리 흐름 + 처리 기한 (2-4)」.
-  2-3 추가: 테이블 `event_cases`(이벤트당 1행, 처리 상태)·`event_case_history`(덧붙이기만), `responses.app_user_id`·`client_request_id`(staff_id NULL 허용, 둘 중 하나 필수), 동작 함수 `fn_case_*`(svc_api 만 EXECUTE), 상태 동기화·담당자 자격 트리거. 구조는 `RUN_ORDER.md` 「이벤트 처리 흐름 (2-3)」.
-  2-1 추가: 테이블 `app_users`·`app_sessions`, RLS 테이블 4(asset_vulnerabilities 추가), svc_api 정책 4 · asset_vulnerabilities 기존 role 정책 5, 함수 `fn_app_session_user` 등 9, 감사 체인 잠금·archive 보호 트리거. 구조는 `RUN_ORDER.md` 「사용자·권한 구조」.
-- 데이터(전환 직후 = Homebrew 최종 덤프): `security_events` 3,759(`[SIM]` 3,717 / 실제 42) · `responses` 1,137 · `event_threat_matches` PAST_EVENT 11,245 / THREAT_REPORT 98 · `audit_log` 8,768(해시체인 0행) · `vulnerabilities` NVD 12 / SCAN 14 / MANUAL 2 · `job_runs` 1,649행(그림자 운영 기록을 옮김).
+- `migrate.py status`(컨테이너 5434) → **적용됨 60 · 미적용 0 · drift 0**. 최신 **`V060__maintenance_retention_floor.sql`**(2-6C, 12-28 18:17). `sql/schema_dump.sql` 은 컨테이너 기준(12-28 18:19).
+- 2단계 마이그레이션: V045~V047 사용자·세션·RLS·감사(2-1) · V048~V052 로그인·2단계·잠금·사용자 관리(2-2A) · V053 API 조회(2-2B) · V054 이벤트 처리(2-3) · V055 취약점 처리·기한(2-4) · V056 회차 기준·잠금 순서, V057 관리 재확인(2-5) · **V058 직원 고르기(2-6A) · V059 로그인 이상 알림(2-6B) · V060 정리 함수 보존 하한(2-6C)**.
+- **forward-only**: 적용된 `V###` 는 불변(sha256 drift), 변경은 새 `V###` 로만. 새 테이블·시퀀스는 필요한 role 에만 명시적으로 GRANT(`RUN_ORDER.md` 「마이그레이션 작성 방법」).
+- 업무 표: 이벤트·처리 건(`event_cases`·이력)·조치, 자산·취약점·처리 건(`vuln_cases`·이력·응답), 기한 정책, 위협 보고서·매칭, NVD·EPSS, 앱 사용자·세션·2단계·인증 기록, 감사 로그(+보관), `job_runs`·`alert_log`. 구조 설명은 `RUN_ORDER.md` 각 단계 절.
+- 데이터(12-28 18:20): 이벤트 처리 건 3,913(신규 2,728 · 조치 중 588 · 종료 597) — **실제 이벤트는 42건, 나머지는 합성 `[SIM]`** · 자산 15 · 취약점 28(자산×취약점 41, 처리 건 신규 33·종료 8) · 위협 보고서 8 · 매칭 PAST_EVENT 11,707 / THREAT_REPORT 98 · 조치 1,178 · 감사 로그 9,127(해시체인 이상 0) · DB 78 MB.
 
 ### 3. 자동 실행 잡 (`scheduler` 컨테이너, TZ=Asia/Seoul, 결과는 `job_runs`)
 | 잡 | 주기 | DB role |
 |---|---|---|
-| alertpoll | 2분 | svc_alertpoll (알림: Discord, `[SIM]` CRITICAL 제외) |
+| alertpoll | 2분 | svc_alertpoll (Discord, `[SIM]` CRITICAL 제외) |
+| loginwatch | 5분 | svc_loginwatch (로그인 이상 알림, 2-6B) |
 | threatlink | 10분 | svc_threatlink |
 | synth | 25분(:00 :25 :50) | svc_event_ingest |
 | healthcheck | 30분 | svc_healthcheck |
 | refresh_risk | 매시 05분 | svc_maintenance |
-| deadline_refresh | 매시 35분 | svc_deadline (위험 수용 만료·기한 다시 맞춤, 2-4) |
-| archive_audit · purge_job_runs · purge_auth_events | 03:00 · 03:10 · 03:20 | svc_maintenance |
-| backup (pg_dump → 맥 폴더 `db_backups/container/`) | 03:30 | svc_backup |
+| deadline_refresh | 매시 35분 | svc_deadline |
+| archive_audit · purge_job_runs · purge_auth_events | 03:00 · 03:10 · 03:20 | svc_maintenance (V060: 보존 1년·90일 미만 거부) |
+| backup (pg_dump → `db_backups/container/`) | 03:30 | svc_backup |
 | auditverify | 04:00 | svc_auditverify |
 | nvd_sync · epss · nvd_watch | 04:30 · 05:00 · 05:15 | svc_nvd · svc_epss · svc_nvd |
-| deadline_digest | 09:00 | svc_deadline (처리 기한 요약 Discord 1건, 해당 없으면 안 보냄, 2-4) |
+| deadline_digest | 09:00 | svc_deadline (하루 1건, 해당 없으면 안 보냄) |
 | (backup 컨테이너) pgbackrest_full · diff · check · pitr_drill | 일 02:00 · 월~토 02:00 · 매시 20분 · 일 01:20 | svc_pgbackrest |
-| (두 컨테이너) **catchup** — 밀린 일일·주간 잡 1번씩 | 10분 | 판정 svc_jobmon(읽기), 실행은 각 잡 role |
-- **밀린 잡 자동 실행(1-6)**: 맥이 잠들거나 꺼져 놓친 일일·주간 잡(위 표의 03:00~05:15 잡·deadline_digest, full·diff·drill)을 깨어난 뒤 10분 안에 1번씩 돌린다. 예정 시각은 crontab 에서만 읽고,
-  재시도는 1시간 간격·예정당 3번, 외부 잡은 네트워크 확인 뒤. 밀린 실행은 `job_runs.message` 첫 줄 `[catchup] 예정 …`. 끄기 `CATCHUP_DISABLED=1`. 세부 `RUN_ORDER.md` 「밀린 잡 자동 실행」.
-- 같은 잡은 동시에 하나만(`run_job.sh` 잡별 잠금, 겹치면 건너뜀·기록 없음).
-- 12-25 23:10 첫 자동 실행: 밀려 있던 8개 전부 exit 0.
+| (두 컨테이너) catchup — 밀린 일일·주간 잡 1번씩 | 10분 | 판정 svc_jobmon, 실행은 각 잡 role |
+- 같은 잡은 동시에 하나만(`run_job.sh` 잡별 잠금). **새 잡을 넣으면 재시작 직후 손으로 한 번 돌린 뒤 healthcheck**(2-4 교훈).
+- 12-28 18:16 수동 backup(덤프 폴더 700 에서 정상)·pgbackrest_diff·purge 2개 exit 0.
 
 ### 4. 안전장치
-- **인증·전송**: 컨테이너 `pg_hba` 는 `local`·`hostssl` 만 scram-sha-256, 비SSL `host` 는 reject, `ssl=on`. 클라이언트는 `verify-full`(개발용 자체 서명 CA, `deploy/certs/`). superuser 는 `postgres` 하나(`summer` 는 NOSUPERUSER NOLOGIN).
-- **최소권한**: 로그인 가능한 서비스 role 14개(V039~V043, 2-4 `svc_deadline` V055 — 함수 3개 EXECUTE 만) — 잡마다 다른 role, 비밀번호는 compose `secrets:` 파일로만(이미지·`docker inspect` 환경변수에 없음). 대시보드는 읽기 전용 `svc_dashboard`.
-  API 용 `svc_api`(업무 조회, 앱 사용자 기준 RLS)·`svc_auth`(로그인·세션)는 2-2B 에서 비밀번호 설정 — **`secrets/pgpass_api` 에만**(다른 서비스 role 의 `secrets/pgpass` 와 섞지 않음), `api` 컨테이너만 받는다.
-- **앱 사용자 확인**: 토큰 원문은 저장하지 않고 sha256 만. API 는 `set_config('app.session', 토큰, true)` 만 넘기고 DB 가 사용자를 찾는다 — 무효면 업무 데이터 0건. DEPT_USER 는 자기 부서만, 자산 IP 는 안 보임.
-  2-2A 부터 DB 가 미사용 30분·최대 8시간·2단계(ADMIN·ANALYST 필수, 켠 사람 필수)·임시 비밀번호를 강제. 계정별 5회 실패 → 15분 잠금(주소별은 기록만). 인증 기록 `auth_events` 추가만·1년 보존, 없는 아이디는 HMAC 만.
-  로그인·관리 기능은 전부 SECURITY DEFINER 함수(svc_auth / svc_api), 관리 함수는 유효한 ADMIN 세션을 DB 가 확인, 마지막 관리자 보호. **2-5: 사용자 만들기·역할 변경·비밀번호·2단계 초기화는 현재 비밀번호 재확인(세션당 5분·1회)을 DB 가 요구**, 자기 자신에게 위험한 관리 동작 거부. 부서 DB role 3개는 NOLOGIN, `app.department` 우회 제거.
-- **API 서버(2-2B)**: 토큰은 서버 측 바인드 파라미터(`pg_stat_activity` 에 `$1` 만), 요청 하나 = 트랜잭션 하나, 풀 반납 때 신원 확인·롤백. 비밀번호 argon2id·12자 이상·흔한 것·아이디 포함 거부,
-  없는 아이디도 같은 시간·문구. 쿠키 `__Host-sid`(Secure·HttpOnly·SameSite=Strict), 2단계·비밀번호 변경 때 새 토큰, 쓰기 요청 CSRF(HMAC + Origin). 허용 Host 하나, 본문 64 KiB,
-  CSP(JS 없음)·nosniff·frame-ancestors none·no-store·`Referrer-Policy: same-origin`(2-2 수정 — `no-referrer` 는 모든 폼 403), 요청 로그는 경로·상태만, CSRF·Origin 거부는 종류만 기록. API 문서는 ADMIN 로그인 뒤 자체 표(외부 CDN 없음). 비밀 파일 목록·복구는 `RUN_ORDER.md` 「API 서버」.
-- **헬스체크**(container 모드, 30분): backup·jobs(19개 잡)·wal_archive·extension·fresh_sim·fresh_match·fresh_epss·audit_chain — **12-28 13:52 2-5 배포 뒤 FAIL 0**(jobs 는 맥 잠자기 뒤 재개 유예 SKIP, 나머지 7개 OK).
-  맥에서 접속 설정 없이(또는 잠긴 옛 DB 로) 돌리면 헬스체크·바깥 감시 모두 점검·알림 전에 거부(`db_target_guard.py`, 2-3). 알림은 하루 1회 + 복구 1회(`logs/healthcheck_state.json`, `alert_log` HEALTH).
-  깨어난 직후 60분은 오래된 항목만 SKIP(재개 시각 = `job_runs` 15분 이상 공백 뒤 첫 실행). 실패·기록 없음은 유예 없이 FAIL.
-- **바깥 감시** dockerwatch(launchd 5분): docker·containers(**api 포함 5개**)·scheduler(alertpoll 10분)·disk — 12-28 13:51 4개 OK.
-- **백업 2중**: pgBackRest(WAL 연속 보관 + full `20261225-000759F` 전환 직후, aes-256-cbc) / pg_dump 사본 `db_backups/container/`(700·600, 00:10 29,977,729 B). 전환 원본 `db_backups/cutover_20261225/`(덤프 + 지문 + SHA256SUMS, 400) 영구 보관.
-- **PITR 드릴**: 전환 직후 최신 시점 복원으로 새 DB 내용 확인 — RTO 2.0초, RPO≈3초, 해시체인·vector·HNSW·마이그레이션 OK. 주간 정기(일 01:20). 12-28 13:53(2-5 배포 뒤) OK, RTO 2.1초, RPO≈126초(마지막 보관 WAL 기준).
-- **해시체인**: `fn_verify_audit_chain()` 0행 — 매일 auditverify + 30분 헬스체크. 2-1 부터: 보관 테이블까지 하나의 체인, 새 행(v2)에 앱 사용자 포함, 동시 쓰기는 체인 잠금으로 직렬화, 사람용 role 의 `audit_log`·`audit_log_archive` 직접 쓰기 권한 없음, archive 는 보관 함수만 쓸 수 있음.
-- **이벤트 처리(2-3)**: 처리 상태는 DB 함수로만 바뀌고(svc_api 는 표·상태 직접 쓰기 없음) 함수가 세션 사용자·역할·담당 여부·상태·버전을 확인한다. HIGH·CRITICAL 은 조치·제안한 사람이 아닌 다른 ADMIN·ANALYST 가 종료, 위험 수용은 ADMIN 만, 부서 담당자 조치 건은 반드시 확인 절차.
-  `security_events.status` 는 처리 상태와 다르게 바꿀 수 없다(트리거). 이력은 덧붙이기만, 변경은 감사 로그에 실제 사용자로.
-- **취약점 처리·기한(2-4)**: 취약점도 같은 규칙. `asset_vulnerabilities.status` 는 처리 상태에서만 나온다(직접 바꾸면 거부) — 고치지 않은 건을 PATCHED 로 둘 수 없다. 위험 수용은 ADMIN 이 90일 안 만료일을 정하고, 지나면 자동으로 다시 열린다.
-  기한은 정책 표 한 곳, 줄어들기만, 재발견으로 늘어나지 않음. 나중 점검에 안 나와도 자동으로 닫지 않는다. 요약 알림은 IP 없이 하루 1건.
-- **처리 규칙·잠금(2-5A)**: 종료 확인 규칙은 이번 회차(마지막 다시 열기 뒤, `history_id` 경계)만 본다. 감사 체인 잠금 → 대상 행 → 처리 건 순서로 통일(재현한 교착 4가지 → 0).
-- **웹 화면(2-5B)**: JS 없음·CSP 그대로, 저장된 글자 전부 이스케이프(`safe` 는 QR 만), 쓰기 뒤 303·조치 요청 번호로 한 번만, 종료·비활성화 확인 화면, 버튼은 `allowed_actions` 만.
+- **인증·전송**: 컨테이너 `pg_hba` 는 `local`·`hostssl` 만 scram-sha-256, `ssl=on`, 클라이언트 `verify-full`(개발용 CA). superuser 는 `postgres` 하나.
+- **최소권한**: 로그인 가능한 서비스 role **17개**(잡마다 다름, `svc_api`·`svc_auth` 포함). 비밀번호는 compose `secrets:` 파일로만(이미지·`docker inspect` 에 없음 — 2-6C 확인). API role 은 superuser·BYPASSRLS·표 소유자 아님.
+- **앱 사용자**: 토큰은 sha256 만 저장, DB 가 세션 → 사용자 → RLS 를 정한다. 미사용 30분·최대 8시간, 2단계(ADMIN·ANALYST 필수), 계정별 5회 실패 → 15분 잠금, 인증 기록 1년. 관리 동작은 현재 비밀번호 재확인(5분·1회), 자기 자신에게 위험한 동작 거부, 마지막 관리자 보호.
+- **API 서버**: argon2id, 쿠키 `__Host-sid`(Secure·HttpOnly·SameSite=Strict), CSRF(HMAC + Origin), 허용 Host 하나, 본문 64 KiB, CSP(JS 없음)·no-store. 2-6C: 로그의 제어 문자 이스케이프, NUL·범위 밖 값 400·404(500 없음), 느린 연결 시한, 처리 중 요청 상한.
+- **처리 규칙**: 이벤트·취약점 상태는 DB 함수로만 바뀐다. HIGH·CRITICAL 은 조치한 사람이 아닌 사람이 종료(이번 회차 기준), 위험 수용은 ADMIN 만·90일 안 만료. 고치지 않은 취약점을 PATCHED 로 둘 수 없다. 기한은 줄어들기만.
+- **로그인 이상 알림(2-6B)**: 15분 안 실패 20회 초과·관리자 잠김 → Discord 1번. 아이디 원문·비밀번호·토큰·주소 없음, 늦게 돌아도 지난 일을 새로 보내지 않음.
+- **헬스체크**(30분): backup·jobs·wal_archive·extension·fresh_sim·fresh_match·fresh_epss·audit_chain — **12-28 18:18 FAIL 0**(jobs 는 깨어난 직후 유예 SKIP, 나머지 7개 OK). 알림은 하루 1회 + 복구 1회.
+- **바깥 감시** dockerwatch(5분): docker·containers·scheduler·disk — 12-28 18:18 4개 OK. 대시보드는 켜져 있을 때만 본다.
+- **백업 2중**: pgBackRest(WAL 연속 보관 + 주간 full, aes-256-cbc) / pg_dump 사본 `db_backups/container/`(폴더 700·파일 600 — 2-6C 에서 옛 덤프 12개 권한 바로잡음). 전환 원본 `db_backups/cutover_20261225/` 영구 보관.
+- **PITR 드릴**: 주간 정기(일 01:20). **12-28 18:18 최신 시점 OK, RTO 2.2초, RPO≈27초.**
+- **해시체인**: `fn_verify_audit_chain()` 0행 — 매일 auditverify + 30분 헬스체크.
+- **보안 점검(2-6C)**: 일회용 환경에서 직접 공격 시험 20가지(최종 문제 0·막힘 19·참고 1), ZAP 로그인 전·후(실패 0), Trivy·bandit·gitleaks(이력 비밀값 0). 결과 `reports/security_review_2-6C.md`, 공개 요약 `docs/SECURITY_REVIEW.md`. 재현 절차는 `scripts/pentest_env.sh`·`pentest_probe.py`(운영 주소 거부).
+- **키 교체**: 2단계 암호화 키(`scripts/rekey_mfa.py`)·CSRF/HMAC 키·서비스 비밀번호 절차를 db-test 에서 6단계 모두 해 봄(`RUN_ORDER.md` 「보안 점검 고친 것 (2-6C)」).
 - **테스트 격리**: pytest 는 `scripts/run_tests.sh` → 일회용 `db-test` 에서만(conftest 가 `cluster_name` 확인).
 
 ### 5. 테스트 · CI
-- pytest **599개**(`run_tests.sh`) — **2-5 `tests/test_cycle_lock_db.py` 7개**(회차 규칙·재현 교착·동시 반복)·**`tests/test_api_web_pages.py` 20개**(역할별 화면·폼 흐름·확인 화면·두 번 누르기·버전 충돌 입력 보존·XSS·부서 담당자 주소 바꾸기·재확인 화면/JSON·잠금·CSRF·응답 시간)·**실제 브라우저 `tests/test_api_web_browser.py` 4개**, **2-4 `tests/test_vuln_cases_db.py` 36개**(4역할 × 10동작 × 5상태 표·이벤트 규칙 회귀·재발견·기한·EPSS 0.9499/0.95·줄이기만·KST 자정·적용 전 항목·만료·요약·svc_deadline)·**`tests/test_api_vulns.py` 9개**(흐름·오류·위험 수용 날짜·필터·집계 범위·동시·잡 스크립트), 2-3 `tests/test_event_cases_db.py` 35개(4역할 × 10동작 × 5상태 표·HIGH 규칙·재배정 우회·동시·재전송·담당자 변경·중복 순환·상태 동기화·합성 생성 회귀·감사)·**`tests/test_api_cases.py` 9개**·`tests/test_db_target_guard.py` 5개, **실제 브라우저 `tests/test_api_browser.py` 2개**(Playwright Chromium, 2-2 수정), 2-1 `tests/test_app_auth.py` 88개, 2-2A `tests/test_auth_db.py` 130개(V052 9개 포함), **2-2B `tests/test_api.py` 39개**(로그인·잠금·만료·세션 고정·2단계 우회·코드 재사용·역할 4종 × API 표·IDOR·IP·CSRF·Host·크기·SQL 주입·오류 내용·동시 요청·pg_stat_activity·첫 관리자 스크립트, API 전용 스크래치 DB `security_db_pytest_api`).
-- CI(`migrate-check.yml`, 매 push): 자체 DB 이미지 빌드 → 워커 이미지 빌드 + 점검(`ci_worker_smoke.sh`) → **API 이미지 빌드** → **pip-audit**(API lock 은 실패 처리, 워커 lock 은 경고) → 빈 DB 에 V001~최신 → `미적용 0 · drift 0` → **API 컨테이너 스모크(`ci_api_smoke.sh`)** → pytest(브라우저 시험용 Chromium 설치 포함). 최근 성공 run 52227679051(`3e59741`, 2-5B) — 599 passed, 스모크 통과, pip-audit API 0건·워커 1건(pillow, 경고).
+- pytest **632개**(`run_tests.sh`, 12-28 18:15 전체 통과) — 실제 브라우저(Playwright Chromium) 시험 포함. 2-6 추가: `test_api_web_fixes.py` 7(A) · `test_login_watch_db.py` 8 · `test_docker_watch.py` 4(B) · `test_api_web_hardening.py` 14(C).
+- CI(`migrate-check.yml`, 매 push): DB·워커·API 이미지 빌드 → pip-audit(API 실패 처리, 워커 경고) → 빈 DB 에 V001~최신 → `미적용 0 · drift 0` → API 컨테이너 스모크 → pytest. 2-6 결과는 히스토리 끝의 CI 줄.
 - CI·pytest 가 대신하지 않는 검증: `RUN_ORDER.md` 「CI 에서 빠지는 검증」.
 
 ### 6. 완료된 기능 (누적)
-- 0단계 이전: 핵심 스키마·pgvector·감사로그 해시체인·RBAC/RLS·CVSS/EPSS·NVD·KISA 스캐너·실시간 알림·유사 사례 매칭·SOC 대시보드(V001~V037) — 세부는 각 히스토리.
-- 0단계(2026-12-22): 장애 복구(pgvector 재빌드), 재발 방지(헬스체크 V038·백업 실패본 처리·brew pin), 전용 `.venv`.
-- **1단계 운영 기반(2026-12-22~25)**:
-  - 1-1·1-2 컨테이너 DB(자체 이미지, scram + TLS), 테스트 전용 클러스터, role 비밀번호 재로테이션, 서비스 role 최소권한(V039·V040).
-  - 1-3 스케줄러 컨테이너 + `job_runs`(V041) + Discord 알림 — pg_cron 없이 `archive_audit`·`refresh_risk`, `nvd_sync`·`nvd_watch` 자동화.
-  - 1-4 pgBackRest 백업 컨테이너 + WAL 보관 + PITR 드릴(V042). 1-5 보완: 드릴 WAL 누적 결함 수정.
-  - 1-5A 대시보드 컨테이너(V043)·바깥 감시·Docker 밖 백업 사본·워커 CI. 1-5B 준비 V044(새 테이블 자동 권한 제거).
-  - **1-5B 최종 전환**: Homebrew → 컨테이너, launchd 7종 종료, Homebrew `security_db` 잠금.
-  - **1-6 놓친 잡 자동 실행**: 깨어난 뒤 밀린 일일·주간 잡 1회 실행, 잡별 잠금, 헬스체크 재개 유예.
-- **2단계 API·사용자(진행 중)**:
-  - **2-1 사용자·권한 DB**(2026-12-26): 사용자·세션 테이블, 세션 토큰 → 사용자 → svc_api RLS, asset_vulnerabilities RLS, 감사 로그 앱 사용자·동시성·보관 체인·직접 쓰기 제거.
-  - **2-2A 로그인 DB**(2026-12-26): 부서 role 우회 제거·NOLOGIN, app_users 조회 제한, 세션 만료(30분·8시간), 2단계(암호문·재사용 차단·복구 코드 해시), 계정 잠금, 인증 기록, 사용자 관리 함수. 보완 V052: 2단계 코드 무제한 시도 차단, 잠겨도 인증 세션 유지.
-  - **2-3 이벤트 처리**(2026-12-27): 배정·스스로 맡기·조치 시작·조치 등록·완료 요청·종료 제안·종료·바로 종료·돌려보내기·다시 열기(V054 + JSON API), 상세에 처리 상태·이력·지금 할 수 있는 동작, 목록 필터. 헬스체크·바깥 감시 엉뚱한 DB 거부, `api_admin.py` 대소문자 겹침 안내.
-  - **2-4 취약점 처리·기한**(2026-12-28): 자산×취약점 처리 흐름(V055 + API), 재발견 규칙, 처리 기한(취약점 날짜·이벤트 시각, EPSS 반영, 줄이기만), 위험 수용 만료, 처리 현황 집계, 기한 잡 2개·요약 알림.
-  - **2-5 화면**(2026-12-28): A — 종료 확인 규칙 회차 기준, 잠금 순서 통일(V056). B — 할 일·이벤트·취약점·현황·사용자 관리·내 정보 웹 화면, 관리 동작 재확인(V057), 스크린숏.
-  - **2-2B API 서버**(2026-12-26): `api` 컨테이너(로그인·2단계 QR·복구 코드·비밀번호 변경·내 세션·사용자 관리·자산/이벤트/취약점 조회·관리자 전용 문서), 첫 관리자·복구 스크립트 `api_admin.py`, 인증 기록 정리 잡, V053.
+- 0단계 이전: 핵심 스키마·pgvector·감사로그 해시체인·RBAC/RLS·CVSS/EPSS·NVD·KISA 스캐너·실시간 알림·유사 사례 매칭·SOC 대시보드(V001~V037).
+- 0단계(2026-12-22): 장애 복구, 재발 방지(헬스체크·백업 실패본 처리·brew pin), 전용 `.venv`.
+- **1단계 운영 기반(2026-12-22~25)**: 컨테이너 DB(scram + TLS)·테스트 전용 클러스터·서비스 role 최소권한, 스케줄러 + `job_runs` + Discord, pgBackRest + PITR 드릴, 대시보드 컨테이너·바깥 감시, Homebrew → 컨테이너 전환, 놓친 잡 자동 실행.
+- **2단계 API·사용자(2026-12-26~28, 완료)**:
+  - 2-1 사용자·권한 DB, 2-2A 로그인 DB(세션 만료·2단계·잠금·인증 기록·사용자 관리), 2-2B API 서버.
+  - 2-3 이벤트 처리 흐름, 2-4 취약점 처리 흐름·처리 기한·위험 수용 만료.
+  - 2-5 회차 기준·잠금 순서 통일, 웹 화면(할 일·이벤트·취약점·현황·사용자 관리·내 정보)·관리 재확인.
+  - **2-6** A 화면 정렬·현황·링크·직원 고르기, B 대시보드 평소 끄기·로그인 이상 알림, C 보안 점검과 수정 8건, D README·시연 순서·보안 점검 문서.
 
 ### 7. 알려진 한계
-**1단계에서 해결된 것**
-- ~~인증 trust·TLS 없음~~ → 운영 DB 는 scram + TLS verify-full.
-- ~~운영 계정 summer 가 SUPERUSER, 잡이 summer 로 접속(RLS 우회)~~ → 잡마다 서비스 role, superuser 는 `postgres` 만.
-- ~~pg_cron 없음(`fn_archive_audit_log`·`fn_refresh_risk_score` 미실행)~~ → scheduler 잡.
-- ~~`nvd_sync.py` 수동 실행~~ → 매일 04:30.
-- ~~백업이 pg_dump 하루 1번(시점 복구 불가)~~ → WAL 연속 보관 + PITR(RPO ≤ 5분 + push 지연), 주간 드릴.
-- ~~알림이 macOS 채널만~~ → Discord(비밀은 secret 파일).
+**해결된 것**
+- ~~인증 trust·TLS 없음, 운영 계정 SUPERUSER~~ → scram + TLS verify-full, 잡마다 서비스 role(1단계).
+- ~~pg_cron 없음·NVD 수동~~ → scheduler 잡(1단계). ~~백업 하루 1번~~ → WAL 연속 보관 + PITR 드릴(1단계).
+- ~~놓친 일일 잡이 그대로 사라짐~~ → catchup(1-6).
+- ~~부서 role 로 RLS 우회 가능~~ → NOLOGIN, `app.department` 우회 제거(2-2A).
+- ~~이벤트·취약점 상태를 아무나 표에서 바꿈~~ → DB 함수와 처리 규칙(2-3·2-4). ~~위험 수용이 영원히 남음~~ → 90일 안 만료(2-4).
+- ~~종료 확인이 옛 회차 조치까지 봄, 잠금 순서 교착~~ → 회차 기준·순서 통일(2-5A).
+- ~~할 일에서 긴급이 맨 뒤로 가 15건 밖으로 밀림, 배정받은 합성 이벤트가 안 보임~~ → 등급 순 정렬, 배정·확인 대기는 항상 표시(2-6A).
+- ~~대시보드가 공유 비밀번호로 늘 켜져 있음~~ → 평소 꺼 둠, 8시간 뒤 스스로 멈춤(2-6B).
+- ~~로그인 대량 시도를 아무도 모름~~ → 로그인 이상 알림(2-6B).
+- ~~느린 연결 64개로 전체 503, 로그인 대량 시도가 다른 사용자까지 막음, 정리용 role 로 인증 기록 전체 삭제 가능, 로그 주입, NUL 500, 세션이 끊기면 500, 옛 덤프 다른 사용자 읽기 가능~~ → 2-6C 수정(C-1~C-8).
 
 **남은 것**
-- **노트북 잠자기·재시동 중 정지** — 맥이 잠들면 Docker VM 이 멈추고 잡·WAL 보관·백업도 멈춘다. 2026-12-24 00:44 macOS 자동 업데이트 재시동 뒤 Docker 가 로그인 때 자동으로 뜨지 않아 10:19 까지 9시간 반 멈췄다(히스토리 1-5B). → 상시 서버로 옮길 때 해결.
-  - 1-6 으로 **놓친 일일·주간 잡은 깨어난 뒤 채워진다**(10분 안). 그러나 **잠든 동안의 WAL 보관·알림·짧은 주기 잡(alertpoll·synth 등)의 공백은 채워지지 않고**, Docker 가 아예 안 뜨면(로그인 항목 꺼짐) 채울 것도 없다. 이 정지 자체는 그대로 남은 한계.
-  - Docker 로그인 항목: 12-25 23:20 무렵 `osascript` 목록에 Docker 있음(12-25 00:00 에는 없었음). `sfltool` 로 활성 여부는 다시 확인 못 함 — 다음 재시동 뒤 확인.
-- **백업이 같은 맥에 있음** — pgBackRest 저장소·pg_dump 사본·DB 가 같은 디스크. 맥이 고장 나면 함께 잃는다. 암호 키 `secrets/pgbackrest_cipher` 도 같은 맥(비밀번호 관리자 보관 필요). → 원격 저장소(repo2).
-- **실제 데이터 수집 없음** — 실제 이벤트 42건은 마이그레이션으로 넣은 것, 나머지는 합성(`[SIM]` 3,717). KISA 스캐너는 수동. → **3단계**
-- **기존 이벤트 1,173건은 `legacy`** (조치 중 579·종료 594) — 담당자·종료 사유 없이 옮겼다(지어내지 않음). 화면에서는 담당자 '—'로 보이고, 조치 중 legacy 건은 관리자·분석가가 배정해 흐름에 넣는다.
-- **할 일 화면의 '종료할 수 있는 확인 대기'는 건마다 규칙 함수** — 확인 대기 600건에서 분석가 할 일 190~390 ms. 수천 건이 되면 느려진다(4단계 성능).
-- **재확인 표시가 실패한 관리 동작 뒤에 남음** — 관리 함수가 다른 이유(중복 아이디 등)로 실패하면 트랜잭션과 함께 표시 소비도 되돌아가 5분 안에서 남는다. 같은 세션·같은 관리자만 쓸 수 있다.
-  대시보드는 아직 공유 비밀번호 1개(bcrypt 해시) + `svc_dashboard` 고정 — API 로그인과 연결은 2-3 이후.
-- **취약점의 자산이 바뀌는 경우는 다루지 않음** — `asset_vulnerabilities.asset_id` 를 바꾸는 경로가 없다는 전제(처리 건 키가 자산×취약점). 생기면 처리 건을 옮기는 규칙이 필요하다.
-- **취약점 '나중 점검에 없음'은 참고만** — 점검이 그 항목을 실제로 봤는지(점검 범위)는 모른다. 자동으로 닫지 않고 상세에 날짜만 보여 준다.
-- **요약 알림 시각은 맥이 깨어 있을 때** — 09:00 에 잠들어 있으면 깨어난 뒤 catchup 이 보낸다(하루 1건은 그대로).
-- **API 비밀 파일이 DB 와 같은 맥** — `secrets/api_mfa_key`(TOTP 비밀키 암호화 키)를 잃으면 전원 2단계 재등록, DB 와 키를 함께 잃으면 암호문만 남는다. 사용자가 비밀번호 관리자에 사본을 둬야 한다.
-- **주소별 로그인 제한 없음** — 컨테이너 안에서는 모든 요청이 Docker 게이트웨이 주소로 보여 계정별 잠금만 건다(주소별은 기록만). 127.0.0.1 에만 열려 있어 지금은 맥 안의 프로그램만 시도할 수 있다.
-  비밀번호 해시는 동시 4개·연결 64개로 묶었지만 요청을 많이 보내 CPU 를 쓰게 하는 것은 막지 못한다.
-- **개발용 CA 신뢰** — 브라우저 경고를 없애려면 사용자가 `deploy/certs/ca.crt` 를 키체인에 넣어야 한다(자동으로 하지 않음). 그러면 `ca.key` 가 이 맥이 믿는 인증서를 만들 수 있게 된다.
-- **워커 lock 의 알려진 취약점 1개** — pip-audit: `pillow 13.0.0` GHSA-rr9w-vmjp-9cg9(워커 이미지, API 이미지에는 없음). **고친 판이 아직 없다**(12-27 PyPI 최신 13.0.0, pip-audit 수정 판 없음) → CI 의 워커 검사는 경고로 둔다. 판이 나오면 올리고 대시보드 9개 화면 확인 뒤 실패 처리로.
-- **감사 v1 해시가 세션 TimeZone 에 의존** — 옛 행(8,791)은 서버 기본 TimeZone(Asia/Seoul) 세션에서만 검증이 맞는다. 새 행(v2)은 무관.
-- **스케줄러 컨테이너 하나가 모든 서비스 role 비밀번호를 가짐** — 잡별로 role 은 나뉘었지만 같은 컨테이너의 `secrets/pgpass_container` 에 함께 있다. 컨테이너가 뚫리면 전부 노출.
-- 개발용 자체 서명 인증서(장비를 옮길 때 정식 CA 로 교체), Homebrew `security_db` 잠금은 세션에서 풀 수 있음(실수 방지용).
-- RLS 부서 정책의 행별 함수 호출(규모 확대 시 병목), `security_events` 파티셔닝 보류. → **4단계**
-- 결정 기록(한계 아님): bge-m3 미채택 — 현재 규모에서 ko-sroberta 로 충분(2026-09-08).
+- **`svc_auth` 비밀번호가 새면 어떤 계정으로든 세션을 만들 수 있음**(2-6C R-1, 높음·조건부) — 로그인 함수가 비밀번호 확인 결과를 API 에서 받는 구조라서다. 비밀번호는 api 컨테이너의 secret 파일에만 있다. 근본 해결은 확인을 DB 안으로 옮기는 구조 변경 → **3단계에서 결정**.
+- **스케줄러 컨테이너 하나가 모든 잡 role 비밀번호를 가짐** — 뚫리면 전부 노출(`svc_backup` 은 전체 읽기). 2-6C 에서 정리 role 은 하한으로 막았다(V060).
+- **같은 세션을 두 곳에서 동시에 쓸 수 있음** — 쿠키를 훔치면 세션도 훔친다(HttpOnly·Secure·SameSite=Strict·30분 미사용 만료로 줄임).
+- **주소별 로그인 제한 없음** — 컨테이너 안에서는 모든 요청이 게이트웨이 주소로 보인다. 계정별 잠금 + 해시 경로 상한 + 이상 알림까지만.
+- **이미지의 고치지 않은 패키지 취약점** — Trivy HIGH/CRITICAL api 91·worker 100·postgres 140, 대부분 Debian 기본 패키지에 고친 판 없음. 워커 lock `pillow` 1건(고친 판 없음, CI 경고). 판이 나오면 올린다.
+- **HSTS 헤더 없음(의도)** — 개발용 CA·localhost 라서. 정식 인증서로 옮길 때 켠다.
+- **노트북 잠자기·재시동 중 정지** — 잡·WAL 보관·알림이 멈춘다. 놓친 일일 잡만 깨어난 뒤 채운다. → 상시 서버로 옮길 때.
+- **백업·키가 같은 맥에 있음** — pgBackRest 저장소·덤프·`secrets/pgbackrest_cipher`·`secrets/api_mfa_key`. → 원격 저장소(repo2), 사용자가 비밀번호 관리자에 사본.
+- **`secrets/roles_*.txt` 평문 5개 남음** — 사용자가 비밀번호 관리자로 옮긴 뒤 지운다(Claude 는 지우지 않음).
+- **옛 V016 role 비밀번호와 지금 값 비교는 "확인 안 함"** — 자동 권한 판정에 막힘.
+- **실제 데이터 수집 없음** — 실제 이벤트 42건, 나머지는 합성. 여러 사람이 실제 업무에 써 본 적 없음. → **3단계**
+- **기존 이벤트 1,173건은 `legacy`** — 담당자·종료 사유 없이 옮김(지어내지 않음).
+- **할 일의 '종료할 수 있는 확인 대기'는 건마다 규칙 함수** — 분석가 할 일 190~390 ms. 수천 건이면 느려진다(4단계).
+- **재확인 표시가 실패한 관리 동작 뒤에 남음**(5분 안, 같은 세션·같은 관리자만).
+- **취약점의 자산이 바뀌는 경우는 다루지 않음**, **'나중 점검에 없음'은 참고만**(점검 범위를 모름).
+- **감사 v1 해시가 세션 TimeZone 에 의존**(옛 행만), 개발용 자체 서명 인증서, Homebrew 잠금은 세션에서 풀 수 있음.
+- RLS 부서 정책의 행별 함수 호출, `security_events` 파티셔닝 보류. → **4단계**
+
+**3단계에서 정할 것**
+- **합성 이벤트를 `[SIM]` 제목 글자로만 구분함** — 실제 수집이 들어오면 출처 컬럼(또는 별도 표)으로 나눌지, 합성 생성을 끌지.
+- **`fds-integration` 브랜치의 V038·V039 번호 충돌** — 그 브랜치의 `V038__fds_fraud_events.sql`·`V039__fds_alert_digest.sql` 이 main 의 V038(헬스체크)·V039(서비스 role)와 번호가 겹친다(마지막 커밋 2026-11-06). 합치려면 새 번호로 다시 써야 하고, 합칠지부터 정한다.
+- `svc_auth` 구조(위 R-1), 스케줄러 비밀번호 나누기, 실제 수집 경로의 인증.
 
 ### 8. 다음 단계 로드맵
 | 단계 | 내용 |
 |---|---|
-| 1. 운영 기반 | ✅ 완료(2026-12-25) — 7일 뒤 정리 후보는 `RUN_ORDER.md` 「최종 전환 (1-5B)」 |
-| 2. API·사용자 | 진행 중 — 2-1 사용자·권한 DB ✅ · 2-2A 로그인 DB ✅ · 2-2B API 서버 ✅(2026-12-26) · 2-3 이벤트 처리 ✅(2026-12-27) · 2-4 취약점 처리·기한 ✅ · 2-5 화면 ✅(2026-12-28). 다음 2-6(지시 대기). 계획 `reports/prompts/2-0_2단계_계획.md`, `2-5_웹화면.md` |
-| 3. 실제 데이터 수집 | edr-agent 연동, 스캐너 결과 수집, 표준 스키마 정규화·중복 제거 |
-| 4. 규모·품질 | 대용량 부하 테스트, 파티셔닝 재설계, RLS 성능, 테스트 확대, 의존성 취약점 검사, 위협 모델링 |
+| 1. 운영 기반 | ✅ 완료(2026-12-25) |
+| 2. API·사용자 | ✅ 완료(2026-12-28) — 2-1 · 2-2A · 2-2B · 2-3 · 2-4 · 2-5 · 2-6. 계획 `reports/prompts/2-0_2단계_계획.md` |
+| 3. 실제 데이터 수집 | edr-agent 연동, 스캐너 결과 수집, 표준 스키마 정규화·중복 제거, 위 「3단계에서 정할 것」 |
+| 4. 규모·품질 | 대용량 부하 테스트, 파티셔닝 재설계, RLS 성능, 테스트 확대 |
 
 ---
 
 ## 히스토리
+
+### 2026-12-28 KST — 2단계(2-6): 화면 수정(V058) · 대시보드 끄기·로그인 이상 알림(V059) · 보안 점검(V060) · README — **2단계 완료**
+
+지시서 `reports/prompts/2-6_보안점검_마무리.md`(계획 `2-0_2단계_계획.md`). A·B·C·D 를 나눠 커밋. 중간에 노트북 종료로 한 번 멈췄다(사용자 지시로 "2-6C 진행 중" 로컬 커밋 `59f4fa4`, push 안 함) → 다시 켠 뒤 ZAP 부터 이어서 진행.
+
+**A `aa7b967`** — 등급 정렬(긴급 → 낮음), 현황 막대 = 열림 ÷ 전체, 할 일 숫자와 링크 조건 맞춤, 배정·확인 대기 합성 건 항상 표시, 직원 이름으로 고르기(V058). db-test 606 passed → 운영 14:33.
+
+**B `d7415ff`** — 대시보드 profile 로 평소 끔(8시간 뒤 스스로 멈춤), 로그인 이상 알림(V059, `svc_loginwatch`, 5분). db-test 618 passed → 운영 14:45.
+- B 시험 버그로 실제 notify 가 2번 불림(14:38·14:41) — macOS 알림만, Discord 없음. 고침.
+
+**C `59f4fa4` + `18f85ed`** — 보안 점검. 결과 `reports/security_review_2-6C.md`.
+- 일회용 환경: db-test 안의 일회용 DB + 분리 네트워크의 일회용 API 컨테이너(`scripts/pentest_env.sh`, 운영 주소 거부). 운영 API·DB·다른 프로젝트·외부 주소는 스캔하지 않음.
+- 직접 공격 시험 20가지(`scripts/pentest_probe.py`) — 고친 이미지로 최종 문제 0·막힘 19·참고 1(같은 세션 동시 사용).
+- 고친 것 8건: C-1 로그 주입 · C-2 NUL 500 · C-3 느린 연결 64개로 전체 503(`app/serve.py` 받기 시한 + 처리 중 요청 상한) · C-4 로그인 대량 시도가 다른 사용자까지 막음(해시 경로 16개) · C-5 API 이미지 setuptools·wheel · C-6 정리용 role 로 인증 기록 전체 삭제(V060 하한) · C-7 옛 덤프 12개 다른 사용자 읽기(600·700, 바로 적용) · C-8 처리 중 세션이 끊기면 500(→ 404).
+- 새던 role 가정: svc_api(토큰 없이 0건) · **svc_auth(아무 계정 세션 발급 가능, R-1 — 3단계 결정)** · svc_event_ingest(`[SIM]` 만) · svc_maintenance(전체 삭제 → V060 으로 막음) · svc_backup(전체 읽기).
+- ZAP: 로그인 전 실패 0·경고 4. 로그인 후 네 번째 시도 17:50~18:10 끝남(URL 238, 실패 0, 경고 3 — 경로 거슬러 오르기 오탐·자산 IP 의도·HSTS 의도). 앞선 시도: 브라우저 규칙 멈춤 / 비밀번호 폼 5번 → 계정 잠김(설계대로) / 노트북 종료로 중단.
+- Trivy·bandit·gitleaks(이력 72커밋·두 브랜치 비밀값 0), KISA 웹 21·OWASP Top 10 표, 설정 점검, 키 교체 6단계 db-test 시험.
+- 전체 시험 **632 passed**(18:15) → 백업(pg_dump 18:16, 덤프 폴더 700 에서 정상 · pgbackrest diff) → 운영 덤프 복원 예행연습(뷰 8·app_users·auth_events·job_runs 지문 11개 같음) → **운영 V060 18:17**(60·0·0) → api 재빌드·재시작 18:18(`python -m app.serve`, setuptools 없음, 로그인 없이 /healthz 200·/login 200·보호 화면 303·CSS 200, 로그 오류 0) → purge 2개 exit 0 → healthcheck FAIL 0 → 바깥 감시 4개 OK → 최신 시점 드릴 RTO 2.2초·RPO≈27초.
+- 실수: C 커밋에 D 문서가 같이 들어가 push 전에 `reset --soft` 로 나눠 다시 커밋.
+
+**D `00ab70c`** — README 다시 쓰기(지시서 순서, Mermaid 구조 그림은 mermaid-cli 로 그려 확인), `docs/DEMO.md`(5분 시연), `docs/SECURITY_REVIEW.md`(고치지 않은 약점의 공격 방법은 뺌). AI 사용 문구는 사용자에게 물어 **사용자가 준 문장 그대로** README 끝 「만든 방법」에 넣음.
+
+**지시서와 다르게 하거나 직접 정한 것**
+| 항목 | 한 것 | 이유 |
+|---|---|---|
+| 마이그레이션 번호 | A 가 V058 을 써서 B 는 V059, C 는 V060 | 지시서는 B 를 V058 로 적음 |
+| 이벤트 '최신순' | 등급은 시각이 같을 때만, 기한순은 `sort=due` | 최신순의 뜻을 바꾸지 않으려고 |
+| 로그인 실패 수 | MFA_FAIL 포함 | 2단계 무차별 대입도 같은 위험 |
+| ZAP 로그인 검사 범위 | `/password`·`/mfa*`·로그아웃·재확인·세션 끊기 제외 | 계정이 잠기고 세션이 끊겨 검사가 멈춤. 그 경로는 자동 시험·직접 시험으로 확인 |
+| `svc_auth` R-1 | 고치지 않고 남김 | 로그인 구조를 바꾸는 일이라 3단계 결정 |
+| HSTS | 켜지 않음 | localhost·개발용 CA. 켜면 브라우저가 오래 기억함 |
+
+**공개 저장소 개인·내부 정보 점검(목록만, 이력은 고치지 않음)**: 커밋 작성자 이메일(69커밋 전부), `PROJECT_LOG` 의 git 사용자 줄, GitHub 아이디, 맥 홈 경로 `/Users/<이름>`(plist 8개·KISA 가져오기 로그 2개·`RUN_ORDER.md`·지시서 0-3), 다른 프로젝트 이름(`aegis-postgres` — compose·.env.example·api_admin·RUN_ORDER·LOG, FDS·course DB·`~/fds` — LOG·지시서), Anaconda 경로. 사설 IP 는 예시 자산(192.168.x)뿐.
+
+**사용자 할 일**: `secrets/roles_*.txt` 5개(svc_loginwatch 포함)를 비밀번호 관리자로 옮긴 뒤 지우기. 옛 V016 role 비밀번호 비교는 "확인 안 함".
 
 ### 2026-12-28 KST — 2단계(2-5): 종료 확인 회차 기준·잠금 순서(V056) + 웹 화면·관리 재확인(V057)
 
