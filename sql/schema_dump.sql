@@ -2,7 +2,7 @@
 -- PostgreSQL database dump
 --
 
-\restrict gdCOnCftBaRpiDn1kchF6ipeddzbVOJC9Xg9iOQ1RHnf0O3SIlWgbe8XDjwrwqf
+\restrict l9SSzMintUXiqR4U8puh2e6Z41QY0v62nuJhoquI1sSueESGIGVOBaJczqgdhE0
 
 -- Dumped from database version 15.20 (Debian 15.20-1.pgdg12+1)
 -- Dumped by pg_dump version 15.20 (Homebrew)
@@ -2549,6 +2549,10 @@ CREATE FUNCTION public.fn_purge_auth_events(p_retention interval DEFAULT '1 year
     AS $$
 DECLARE n bigint; m bigint;
 BEGIN
+    IF p_retention IS NULL OR p_retention < interval '1 year' THEN
+        RAISE EXCEPTION '인증 기록 보존 기간은 1년 이상이어야 합니다(받은 값 %)', p_retention
+            USING ERRCODE = 'invalid_parameter_value';
+    END IF;
     PERFORM set_config('auth_events.maintenance', 'on', true);
     DELETE FROM auth_events WHERE occurred_at < now() - p_retention;
     GET DIAGNOSTICS n = ROW_COUNT;
@@ -2570,6 +2574,10 @@ CREATE FUNCTION public.fn_purge_job_runs(p_retention interval DEFAULT '90 days':
 DECLARE
     v_deleted bigint;
 BEGIN
+    IF p_retention IS NULL OR p_retention < interval '90 days' THEN
+        RAISE EXCEPTION '잡 실행 기록 보존 기간은 90일 이상이어야 합니다(받은 값 %)', p_retention
+            USING ERRCODE = 'invalid_parameter_value';
+    END IF;
     DELETE FROM job_runs WHERE finished_at < now() - p_retention;
     GET DIAGNOSTICS v_deleted = ROW_COUNT;
     RETURN v_deleted;
@@ -10472,5 +10480,5 @@ GRANT SELECT ON TABLE public.vw_priority_vulnerabilities TO svc_dashboard;
 -- PostgreSQL database dump complete
 --
 
-\unrestrict gdCOnCftBaRpiDn1kchF6ipeddzbVOJC9Xg9iOQ1RHnf0O3SIlWgbe8XDjwrwqf
+\unrestrict l9SSzMintUXiqR4U8puh2e6Z41QY0v62nuJhoquI1sSueESGIGVOBaJczqgdhE0
 
