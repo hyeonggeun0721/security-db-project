@@ -626,8 +626,10 @@ bash scripts/scan_images.sh                  # 검사 + 가져오기
 - 자동 실행: `scripts/com.security-db.imagescan.plist` — 매일 12:40 에 깨어나 마지막 성공(`logs/image_scan/last_success`)이 7일 지났을 때만 돈다. 등록(3-2B):
   `cp scripts/com.security-db.imagescan.plist ~/Library/LaunchAgents/ && launchctl load ~/Library/LaunchAgents/com.security-db.imagescan.plist`
 - 헬스체크 `image_scan`: 이미지마다 마지막 성공이 10일 이내. 한 번도 안 돌았으면 SKIP.
-- **Trivy 올리기**: ghcr.io 와 Docker Hub 의 새 판 digest 가 같은지 보고 `scan_images.sh` 의 `TRIVY_IMAGE` 한 줄을 바꾼다. 서명 확인(cosign 이 있을 때):
-  `cosign verify ghcr.io/aquasecurity/trivy@sha256:… --certificate-identity-regexp 'https://github\.com/aquasecurity/trivy/\.github/workflows/.+' --certificate-oidc-issuer https://token.actions.githubusercontent.com`
+- **Trivy 올리기**: ghcr.io 와 Docker Hub 의 새 판 digest 가 같은지 보고, **cosign 서명을 확인한 뒤에만** `scan_images.sh` 의 `TRIVY_IMAGE` 한 줄을 바꾼다(2026년 3월 Trivy 공급망 사고 때문). cosign 은 Homebrew 로 설치했다(3-2B, 3.1.7). 서명자는 릴리스 태그의 `reusable-release.yaml` 이다(`release.yaml` 로 지정하면 거부됨):
+  `cosign verify ghcr.io/aquasecurity/trivy@sha256:… --certificate-identity-regexp '^https://github\.com/aquasecurity/trivy/\.github/workflows/reusable-release\.yaml@refs/tags/v<판>$' --certificate-oidc-issuer https://token.actions.githubusercontent.com`
+  0.77.0(`sha256:6c905f47…`)은 2026-12-29 에 ghcr.io·Docker Hub 둘 다 통과, 다른 서명자로 지정하면 거부됨을 확인했다. 매주 자동 실행은 서명을 다시 보지 않고 고정한 digest 만 쓴다.
+- **가져오기만 따로 했을 때**: `logs/image_scan/last_success` 에 그 시각(유닉스 초)을 적어 두면 자동 실행이 7일 뒤부터 돈다. 적지 않으면 다음 12:40 에 바로 한 번 돈다.
 - **NVD 동기화 나눠 처리**: 키 없이 한 건 약 7초(대기 6초 + 응답) → 3600초 제한에 약 510건. 그래서 `nvd_sync.py` 는 한 번에 40분(약 340건, `NVD_SYNC_BUDGET_SEC`)까지만 하고 다음 날 잇는다(못 받은 것 → 오류 → 오래된 순, 20건마다 저장).
 
 ## 순서·의존성 표

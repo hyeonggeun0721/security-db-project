@@ -2,7 +2,7 @@
 -- PostgreSQL database dump
 --
 
-\restrict WZmeWf5tgh1IbUebUW2laDF2e1plB9virRzvPJfKD6m26dbvTxcl4FDhfPdT0nO
+\restrict 4oZmq2r89LLGW2QgpiTmNXIdKZa3jZ4JKdkzeGftA3rL3e2ErwEgmYFF64HPqTQ
 
 -- Dumped from database version 15.20 (Debian 15.20-1.pgdg12+1)
 -- Dumped by pg_dump version 15.20 (Homebrew)
@@ -2372,6 +2372,19 @@ COMMENT ON FUNCTION public.fn_event_department(p_event_id integer) IS 'event_id 
 
 
 --
+-- Name: fn_ext_text(text, integer); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.fn_ext_text(p_text text, p_max integer) RETURNS text
+    LANGUAGE sql IMMUTABLE
+    SET search_path TO 'pg_catalog', 'public', 'pg_temp'
+    AS $$
+    SELECT nullif(btrim(left(btrim(regexp_replace(p_text,
+        '[\s\u0001-\u001f\u007f-\u00a0\u061c\u180e\u200b-\u200f\u2028-\u202f\u2060-\u206f\ufeff\ufff9-\ufffb]+', ' ', 'g')), p_max)), '')
+$$;
+
+
+--
 -- Name: fn_flow_rule(text, text, bigint, text, text, text, bigint, text, boolean, boolean, boolean); Type: FUNCTION; Schema: public; Owner: -
 --
 
@@ -2428,6 +2441,302 @@ BEGIN
     END CASE;
     RETURN NULL;
 END $$;
+
+
+--
+-- Name: fn_image_scan_import(jsonb, text[]); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.fn_image_scan_import(p_batch jsonb, p_confirm_zero text[] DEFAULT '{}'::text[]) RETURNS jsonb
+    LANGUAGE plpgsql SECURITY DEFINER
+    SET search_path TO 'pg_catalog', 'public', 'pg_temp'
+    AS $_$
+#variable_conflict use_column
+DECLARE
+    c_zero_guard constant integer := 10;            -- 지난번 이 건수 이상 → 이번 0 이면 확인 요구
+    c_db_max_age constant interval := '7 days';     -- 취약점 DB 가 이보다 오래되면 거부(보통 하루 여러 번 갱신된다)
+    img jsonb; t image_scan_targets; prev image_scans; same image_scans;
+    v_name text; v_scanned timestamptz; v_db timestamptz; v_sha text; v_run integer; v_asset integer; k text;
+    v_new integer[] := '{}'; v_out jsonb := '[]'; r record; v_cases_before bigint;
+BEGIN
+    -- (가) 형식 — 잠그기 전에
+    IF jsonb_typeof(p_batch) IS DISTINCT FROM 'object' OR p_batch -> 'format' IS DISTINCT FROM '1'::jsonb
+       OR jsonb_typeof(p_batch -> 'images') IS DISTINCT FROM 'array' OR jsonb_array_length(p_batch -> 'images') = 0 THEN
+        PERFORM fn_image_scan_reject(NULL, '형식이 다름(format 1, images 1개 이상)');
+    END IF;
+    IF (SELECT count(*) <> count(DISTINCT x ->> 'image') FROM jsonb_array_elements(p_batch -> 'images') x) THEN
+        PERFORM fn_image_scan_reject(NULL, '이미지 이름이 없거나 두 번 들어 있음');
+    END IF;
+    FOR img IN SELECT jsonb_array_elements(p_batch -> 'images') LOOP
+        v_name := img ->> 'image';
+        IF NOT EXISTS (SELECT 1 FROM image_scan_targets g WHERE g.image_name = v_name) THEN
+            PERFORM fn_image_scan_reject(v_name, '예상하지 않은 이미지');
+        END IF;
+        FOREACH k IN ARRAY ARRAY['ref', 'digest', 'trivy_version'] LOOP
+            IF jsonb_typeof(img -> k) IS DISTINCT FROM 'string' OR fn_ext_text(img ->> k, 200) IS NULL THEN
+                PERFORM fn_image_scan_reject(v_name, k || ' 가 없음');
+            END IF;
+        END LOOP;
+        IF img ->> 'ref' <> v_name AND NOT starts_with(img ->> 'ref', v_name || ':') THEN
+            PERFORM fn_image_scan_reject(v_name, '이미지 태그가 이름과 다름');
+        END IF;
+        IF img ->> 'digest' !~ '^sha256:[0-9a-f]{64}$' THEN
+            PERFORM fn_image_scan_reject(v_name, 'digest 형식이 다름');
+        END IF;
+        IF jsonb_typeof(img -> 'os_name') IS DISTINCT FROM 'string' OR fn_ext_text(img ->> 'os_name', 80) IS NULL THEN
+            PERFORM fn_image_scan_reject(v_name, 'OS 를 알아보지 못함');
+        END IF;
+        IF jsonb_typeof(img -> 'os_eosl') IS DISTINCT FROM 'boolean' THEN
+            PERFORM fn_image_scan_reject(v_name, 'os_eosl 형식이 다름');
+        END IF;
+        FOREACH k IN ARRAY ARRAY['os_packages', 'lang_packages'] LOOP
+            IF jsonb_typeof(img -> k) IS DISTINCT FROM 'number' OR img ->> k !~ '^\d{1,6}$' THEN
+                PERFORM fn_image_scan_reject(v_name, k || ' 형식이 다름');
+            END IF;
+        END LOOP;
+        IF (img ->> 'os_packages')::int = 0 THEN
+            PERFORM fn_image_scan_reject(v_name, '결과가 비었음(OS 패키지를 하나도 못 찾음)');
+        END IF;
+        PERFORM fn_image_scan_time(v_name, 'scanned_at', img -> 'scanned_at');
+        PERFORM fn_image_scan_time(v_name, 'db_updated_at', img -> 'db_updated_at');
+        PERFORM count(*) FROM fn_image_scan_rows(v_name, img -> 'findings');
+    END LOOP;
+
+    -- (나) 체인 잠금 → 행. 여기부터 트랜잭션이 끝날 때까지 다른 처리는 기다린다
+    PERFORM fn_audit_chain_lock_now();
+
+    -- (다) 이미지마다: 지난 점검과 비교 → 점검 행 → 발견 목록
+    FOR img IN SELECT x FROM jsonb_array_elements(p_batch -> 'images') x ORDER BY x ->> 'image' COLLATE "C" LOOP
+        v_name := img ->> 'image';
+        v_scanned := fn_image_scan_time(v_name, 'scanned_at', img -> 'scanned_at');
+        v_db := fn_image_scan_time(v_name, 'db_updated_at', img -> 'db_updated_at');
+        v_sha := encode(sha256(convert_to(img::text, 'UTF8')), 'hex');
+        SELECT * INTO t FROM image_scan_targets g WHERE g.image_name = v_name;
+
+        SELECT * INTO same FROM image_scans s WHERE s.image_name = v_name AND s.scanned_at = v_scanned;
+        IF FOUND THEN
+            IF same.payload_sha256 <> v_sha THEN
+                PERFORM fn_image_scan_reject(v_name, '같은 점검 시각인데 내용이 다름');
+            END IF;
+            v_out := v_out || jsonb_build_object('image', v_name, 'result', 'unchanged', 'scan_run_id', same.scan_run_id);
+            CONTINUE;
+        END IF;
+        SELECT * INTO prev FROM image_scans s WHERE s.image_name = v_name ORDER BY s.scanned_at DESC LIMIT 1;
+        IF prev.scan_run_id IS NOT NULL AND prev.scanned_at > v_scanned THEN
+            PERFORM fn_image_scan_reject(v_name, format('지난 점검(%s)보다 오래된 결과', prev.scanned_at));
+        END IF;
+        IF v_db < now() - c_db_max_age THEN
+            PERFORM fn_image_scan_reject(v_name, format('취약점 DB 가 너무 오래됨(%s)', v_db));
+        END IF;
+        IF prev.scan_run_id IS NOT NULL AND prev.cnt_critical + prev.cnt_high >= c_zero_guard
+           AND jsonb_array_length(img -> 'findings') = 0 AND NOT v_name = ANY (coalesce(p_confirm_zero, '{}')) THEN
+            PERFORM fn_image_scan_reject(v_name, format('지난번 %s건이 갑자기 0건 — 점검이 잘 됐는지 보고, 맞으면 확인 옵션을 주세요',
+                                                        prev.cnt_critical + prev.cnt_high));
+        END IF;
+
+        v_asset := t.asset_id;
+        IF v_asset IS NULL THEN
+            INSERT INTO assets (asset_name, asset_type, ip_address, department, importance_level, source_code)
+            VALUES (v_name, 'CONTAINER_IMAGE', NULL, t.department, t.importance_level, 'trivy_image_scan')
+            RETURNING asset_id INTO v_asset;
+            UPDATE image_scan_targets g SET asset_id = v_asset WHERE g.image_name = v_name;
+        END IF;
+
+        INSERT INTO scan_runs (tool, target_asset_id, target_hostname, target_platform, target_distro, scanned_at, total_checks)
+        VALUES ('Trivy image', v_asset, v_name, 'container image', fn_ext_text(img ->> 'os_name', 80), v_scanned,
+                (img ->> 'os_packages')::int + (img ->> 'lang_packages')::int)
+        RETURNING scan_run_id INTO v_run;
+
+        INSERT INTO image_scans (scan_run_id, asset_id, image_name, image_ref, image_digest, trivy_version, vuln_db_updated_at,
+                                 scanned_at, os_name, os_eosl, os_packages, lang_packages,
+                                 cnt_findings, cnt_critical, cnt_high, cnt_fixable, cnt_unfixed, payload_sha256)
+        SELECT v_run, v_asset, v_name, fn_ext_text(img ->> 'ref', 200), img ->> 'digest', fn_ext_text(img ->> 'trivy_version', 40), v_db,
+               v_scanned, fn_ext_text(img ->> 'os_name', 80), (img ->> 'os_eosl')::boolean,
+               (img ->> 'os_packages')::int, (img ->> 'lang_packages')::int,
+               coalesce(sum(g.n), 0), count(*) FILTER (WHERE g.sev = 'CRITICAL'), count(*) FILTER (WHERE g.sev = 'HIGH'),
+               count(*) FILTER (WHERE g.fixable), count(*) FILTER (WHERE NOT g.fixable), v_sha
+        FROM (SELECT count(*) AS n, min(x.severity COLLATE "C") AS sev, bool_or(x.fixed_version IS NOT NULL) AS fixable
+              FROM fn_image_scan_rows(v_name, img -> 'findings') x GROUP BY x.vuln_ref) g;
+
+        INSERT INTO image_findings AS f
+            (asset_id, vuln_ref, pkg_type, pkg_name, installed_version, fixed_version, fix_status, severity, severity_source, cvss_score,
+             title, published_date, first_seen_at, first_scan_run_id, last_seen_at, last_scan_run_id, fix_first_seen_at)
+        SELECT v_asset, x.vuln_ref, x.pkg_type, x.pkg_name, x.installed_version, x.fixed_version, x.fix_status, x.severity,
+               x.severity_source, x.cvss_score, x.title, x.published_date, v_scanned, v_run, v_scanned, v_run,
+               CASE WHEN x.fixed_version IS NOT NULL THEN v_scanned END
+        FROM fn_image_scan_rows(v_name, img -> 'findings') x
+        ON CONFLICT (asset_id, vuln_ref, pkg_type, pkg_name) DO UPDATE SET
+            installed_version = EXCLUDED.installed_version, fixed_version = EXCLUDED.fixed_version, fix_status = EXCLUDED.fix_status,
+            severity = EXCLUDED.severity, severity_source = EXCLUDED.severity_source, cvss_score = EXCLUDED.cvss_score,
+            title = EXCLUDED.title, published_date = EXCLUDED.published_date,
+            last_seen_at = EXCLUDED.last_seen_at, last_scan_run_id = EXCLUDED.last_scan_run_id,
+            fix_first_seen_at = coalesce(f.fix_first_seen_at, EXCLUDED.fix_first_seen_at);
+
+        UPDATE scan_runs s SET cnt_vuln = i.cnt_critical + i.cnt_high FROM image_scans i
+        WHERE s.scan_run_id = v_run AND i.scan_run_id = v_run;
+        v_new := v_new || v_run;
+    END LOOP;
+
+    -- (라) 처리 대상: 이번 점검에 나왔고, 고친 버전이 하나라도 있거나 이미 처리 건이 있는 (이미지 × 번호)
+    -- 새 번호 행 — 이미 있는 번호는 어떤 값도 바꾸지 않는다
+    INSERT INTO vulnerabilities (cve_id, finding_ref, description, cvss_score, severity, published_date, source)
+    SELECT CASE WHEN g.vuln_ref ~ '^CVE-' THEN g.vuln_ref END, CASE WHEN g.vuln_ref !~ '^CVE-' THEN g.vuln_ref END,
+           coalesce(g.ttl, g.vuln_ref), g.cvss, g.sev, g.pub, 'TRIVY'
+    FROM (SELECT f.vuln_ref, min(f.title COLLATE "C") AS ttl, max(f.cvss_score) AS cvss, min(f.severity COLLATE "C") AS sev,
+                 min(f.published_date) AS pub, bool_or(f.fixed_version IS NOT NULL) AS fixable
+          FROM image_findings f WHERE f.last_scan_run_id = ANY (v_new) GROUP BY f.vuln_ref) g
+    WHERE g.fixable
+      AND NOT EXISTS (SELECT 1 FROM vulnerabilities v WHERE v.cve_id = g.vuln_ref OR v.finding_ref = g.vuln_ref)
+    ORDER BY g.vuln_ref COLLATE "C";
+
+    -- 이 점검이 만든 행의 등급만: 지금(각 이미지의 최신 점검) 나온 것 중 가장 높은 등급·점수
+    UPDATE vulnerabilities v SET severity = g.sev, cvss_score = coalesce(g.cvss, v.cvss_score)
+    FROM (SELECT f.vuln_ref, min(f.severity COLLATE "C") AS sev, max(f.cvss_score) AS cvss
+          FROM image_findings f
+          WHERE f.last_scan_run_id IN (SELECT DISTINCT ON (s.image_name) s.scan_run_id FROM image_scans s
+                                       ORDER BY s.image_name, s.scanned_at DESC)
+            AND f.vuln_ref IN (SELECT n.vuln_ref FROM image_findings n WHERE n.last_scan_run_id = ANY (v_new))
+          GROUP BY f.vuln_ref) g
+    WHERE v.source = 'TRIVY' AND (v.cve_id = g.vuln_ref OR v.finding_ref = g.vuln_ref)
+      AND (v.severity, v.cvss_score) IS DISTINCT FROM (g.sev, coalesce(g.cvss, v.cvss_score));
+
+    SELECT count(*) INTO v_cases_before FROM vuln_cases;
+    FOR r IN
+        SELECT f.asset_id, v.vuln_id, f.vuln_ref, max(f.last_scan_run_id) AS run_id,
+               string_agg(f.pkg_type || ' ' || f.pkg_name || ' ' || f.installed_version, E'\n'
+                          ORDER BY f.pkg_type COLLATE "C", f.pkg_name COLLATE "C") AS detail
+        FROM image_findings f JOIN vulnerabilities v ON v.cve_id = f.vuln_ref OR v.finding_ref = f.vuln_ref
+        WHERE f.last_scan_run_id = ANY (v_new)
+        GROUP BY f.asset_id, v.vuln_id, f.vuln_ref
+        HAVING bool_or(f.fixed_version IS NOT NULL)          -- 이미 처리 건이 있으면(패키지 이름만 바뀐 경우 포함) 계속 갱신
+            OR EXISTS (SELECT 1 FROM asset_vulnerabilities o WHERE o.asset_id = f.asset_id AND o.vuln_id = v.vuln_id)
+        ORDER BY f.asset_id, v.vuln_id
+    LOOP
+        INSERT INTO asset_vulnerabilities AS av (asset_id, vuln_id, detected_date, status, scan_run_id, observed_detail)
+        VALUES (r.asset_id, r.vuln_id, fn_kst_date(now()), 'OPEN', r.run_id, r.detail)
+        ON CONFLICT (asset_id, vuln_id) DO UPDATE SET          -- 상태는 V055 재발견 규칙이 정한다
+            detected_date = EXCLUDED.detected_date, scan_run_id = EXCLUDED.scan_run_id, observed_detail = EXCLUDED.observed_detail;
+        UPDATE image_findings f SET vuln_id = r.vuln_id
+        WHERE f.asset_id = r.asset_id AND f.vuln_ref = r.vuln_ref AND f.vuln_id IS DISTINCT FROM r.vuln_id;
+    END LOOP;
+
+    FOR r IN SELECT s.*, (SELECT count(*) FROM vuln_cases c WHERE c.asset_id = s.asset_id AND c.state <> 'CLOSED') AS open_cases,
+                    (SELECT count(*) FROM vuln_cases c WHERE c.asset_id = s.asset_id AND c.last_scan_run_id <> s.scan_run_id
+                                                         AND c.state <> 'CLOSED') AS gone
+             FROM image_scans s WHERE s.scan_run_id = ANY (v_new) ORDER BY s.scan_run_id LOOP
+        v_out := v_out || jsonb_build_object('image', r.image_name, 'result', 'imported', 'scan_run_id', r.scan_run_id,
+            'findings', r.cnt_findings, 'critical', r.cnt_critical, 'high', r.cnt_high, 'fixable', r.cnt_fixable,
+            'unfixed', r.cnt_unfixed, 'open_cases', r.open_cases, 'open_not_in_scan', r.gone);
+    END LOOP;
+    RETURN jsonb_build_object('images', v_out, 'new_cases', (SELECT count(*) FROM vuln_cases) - v_cases_before);
+END $_$;
+
+
+--
+-- Name: FUNCTION fn_image_scan_import(p_batch jsonb, p_confirm_zero text[]); Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON FUNCTION public.fn_image_scan_import(p_batch jsonb, p_confirm_zero text[]) IS 'V063 이미지 점검 결과 가져오기(svc_image_scan 전용). 전부 들어가거나 전혀 안 들어간다. 같은 결과를 다시 넣으면 unchanged';
+
+
+--
+-- Name: fn_image_scan_reject(text, text); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.fn_image_scan_reject(p_image text, p_why text) RETURNS void
+    LANGUAGE plpgsql
+    SET search_path TO 'pg_catalog', 'public', 'pg_temp'
+    AS $$
+BEGIN
+    RAISE EXCEPTION '이미지 점검 결과를 거부합니다(%): %', coalesce(fn_ext_text(p_image, 100), '?'), p_why
+        USING ERRCODE = 'invalid_parameter_value';
+END $$;
+
+
+--
+-- Name: fn_image_scan_rows(text, jsonb); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.fn_image_scan_rows(p_image text, p_findings jsonb) RETURNS TABLE(vuln_ref text, pkg_type text, pkg_name text, installed_version text, fixed_version text, fix_status text, severity text, severity_source text, cvss_score numeric, title text, published_date date)
+    LANGUAGE plpgsql STABLE
+    SET search_path TO 'pg_catalog', 'public', 'pg_temp'
+    AS $_$
+DECLARE f jsonb; k text;
+BEGIN
+    IF jsonb_typeof(p_findings) IS DISTINCT FROM 'array' THEN
+        PERFORM fn_image_scan_reject(p_image, 'findings 가 목록이 아님');
+    END IF;
+    IF jsonb_array_length(p_findings) > 20000 THEN
+        PERFORM fn_image_scan_reject(p_image, '발견이 20000줄을 넘음');
+    END IF;
+    FOR f IN SELECT jsonb_array_elements(p_findings) LOOP
+        IF jsonb_typeof(f) <> 'object' THEN PERFORM fn_image_scan_reject(p_image, '발견 형식이 다름'); END IF;
+        FOREACH k IN ARRAY ARRAY['id', 'pkg_type', 'pkg_name', 'installed', 'severity'] LOOP
+            IF jsonb_typeof(f -> k) IS DISTINCT FROM 'string' OR fn_ext_text(f ->> k, 200) IS NULL THEN
+                PERFORM fn_image_scan_reject(p_image, '발견에 ' || k || ' 가 없음');
+            END IF;
+        END LOOP;
+        FOREACH k IN ARRAY ARRAY['fixed', 'status', 'severity_source', 'title', 'published'] LOOP
+            IF jsonb_typeof(f -> k) NOT IN ('string', 'null') THEN
+                PERFORM fn_image_scan_reject(p_image, '발견의 ' || k || ' 형식이 다름');
+            END IF;
+        END LOOP;
+        IF f ->> 'severity' NOT IN ('HIGH', 'CRITICAL') THEN
+            PERFORM fn_image_scan_reject(p_image, '높음·긴급이 아닌 등급이 섞임');
+        END IF;
+        IF f ->> 'id' !~ '^[A-Za-z0-9][A-Za-z0-9._:-]{2,39}$' OR f ->> 'id' ~* '^(KISA|EXAMPLE)-'
+           OR (f ->> 'id' ~* '^CVE-' AND f ->> 'id' !~ '^CVE-\d{4}-\d{4,11}$') THEN
+            PERFORM fn_image_scan_reject(p_image, '취약점 번호 형식이 다름');
+        END IF;
+        IF length(f ->> 'pkg_name') > 200 OR length(f ->> 'pkg_type') > 40 THEN      -- 묶는 기준이라 자르지 않고 거부
+            PERFORM fn_image_scan_reject(p_image, '패키지 이름이 너무 김');
+        END IF;
+        IF f ? 'cvss' AND jsonb_typeof(f -> 'cvss') <> 'null'
+           AND (jsonb_typeof(f -> 'cvss') <> 'number' OR (f ->> 'cvss')::numeric NOT BETWEEN 0 AND 10) THEN
+            PERFORM fn_image_scan_reject(p_image, 'CVSS 점수가 0~10 이 아님');
+        END IF;
+        IF f ->> 'published' IS NOT NULL AND f ->> 'published' !~ '^\d{4}-\d\d-\d\d$' THEN
+            PERFORM fn_image_scan_reject(p_image, '공개일 형식이 다름');
+        END IF;
+    END LOOP;
+    RETURN QUERY
+        WITH raw AS (
+            SELECT x ->> 'id' AS ref, fn_ext_text(x ->> 'pkg_type', 40) AS ptype, fn_ext_text(x ->> 'pkg_name', 200) AS pname,
+                   fn_ext_text(x ->> 'installed', 200) AS inst, fn_ext_text(x ->> 'fixed', 300) AS fixed,
+                   fn_ext_text(x ->> 'status', 40) AS st, x ->> 'severity' AS sev, fn_ext_text(x ->> 'severity_source', 40) AS src,
+                   (x ->> 'cvss')::numeric AS cvss, fn_ext_text(x ->> 'title', 300) AS ttl, (x ->> 'published')::date AS pub
+            FROM jsonb_array_elements(p_findings) x)
+        SELECT r.ref, r.ptype, r.pname,
+               string_agg(DISTINCT r.inst COLLATE "C", ', ' ORDER BY r.inst COLLATE "C"),
+               string_agg(DISTINCT r.fixed COLLATE "C", ', ' ORDER BY r.fixed COLLATE "C"),
+               string_agg(DISTINCT r.st COLLATE "C", ', ' ORDER BY r.st COLLATE "C"),
+               min(r.sev COLLATE "C"),                                 -- CRITICAL < HIGH
+               (array_agg(r.src ORDER BY r.sev COLLATE "C", r.src COLLATE "C"))[1],
+               max(r.cvss), min(r.ttl COLLATE "C"), min(r.pub)
+        FROM raw r GROUP BY r.ref, r.ptype, r.pname;
+END $_$;
+
+
+--
+-- Name: fn_image_scan_time(text, text, jsonb); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.fn_image_scan_time(p_image text, p_name text, p_value jsonb) RETURNS timestamp with time zone
+    LANGUAGE plpgsql STABLE
+    SET search_path TO 'pg_catalog', 'public', 'pg_temp'
+    AS $_$
+DECLARE t text := p_value #>> '{}'; v timestamptz;
+BEGIN
+    IF jsonb_typeof(p_value) IS DISTINCT FROM 'string'
+       OR t !~ '^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d{1,9})?(Z|[+-]\d\d:\d\d)$' THEN
+        PERFORM fn_image_scan_reject(p_image, p_name || ' 시각 형식이 다름');
+    END IF;
+    v := t::timestamptz;
+    IF v > now() + interval '10 minutes' THEN
+        PERFORM fn_image_scan_reject(p_image, p_name || ' 시각이 미래');
+    END IF;
+    RETURN v;
+END $_$;
 
 
 --
@@ -3951,7 +4260,7 @@ CREATE TABLE public.assets (
     importance_level smallint DEFAULT 3 NOT NULL,
     created_at timestamp with time zone DEFAULT now() NOT NULL,
     source_code text NOT NULL,
-    CONSTRAINT assets_asset_type_check CHECK (((asset_type)::text = ANY (ARRAY[('SERVER'::character varying)::text, ('NETWORK'::character varying)::text, ('APPLICATION'::character varying)::text, ('DATABASE'::character varying)::text, ('ENDPOINT'::character varying)::text]))),
+    CONSTRAINT assets_asset_type_check CHECK (((asset_type)::text = ANY ((ARRAY['SERVER'::character varying, 'NETWORK'::character varying, 'APPLICATION'::character varying, 'DATABASE'::character varying, 'ENDPOINT'::character varying, 'CONTAINER_IMAGE'::character varying])::text[]))),
     CONSTRAINT assets_importance_level_check CHECK (((importance_level >= 1) AND (importance_level <= 5)))
 );
 
@@ -4351,6 +4660,129 @@ COMMENT ON COLUMN public.event_types.is_active IS 'false = 신규 사용 비권�
 
 
 --
+-- Name: example_vuln_cve_archive; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.example_vuln_cve_archive (
+    vuln_id integer NOT NULL,
+    finding_ref text NOT NULL,
+    old_cve_id text NOT NULL,
+    old_source text NOT NULL,
+    nvd_detail jsonb,
+    archived_at timestamp with time zone DEFAULT now() NOT NULL
+);
+
+
+--
+-- Name: TABLE example_vuln_cve_archive; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.example_vuln_cve_archive IS 'V062 예시 취약점이 예전에 달고 있던(관계없는) CVE 번호와 그 번호로 받아 둔 NVD·EPSS 값의 보관본. 되돌리기·추적용 — 화면·잡은 읽지 않는다(superuser 만)';
+
+
+--
+-- Name: image_findings; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.image_findings (
+    asset_id integer NOT NULL,
+    vuln_ref text NOT NULL,
+    pkg_type text NOT NULL,
+    pkg_name text NOT NULL,
+    installed_version text NOT NULL,
+    fixed_version text,
+    fix_status text,
+    severity text NOT NULL,
+    severity_source text,
+    cvss_score numeric(3,1),
+    title text,
+    published_date date,
+    first_seen_at timestamp with time zone NOT NULL,
+    first_scan_run_id integer NOT NULL,
+    last_seen_at timestamp with time zone NOT NULL,
+    last_scan_run_id integer NOT NULL,
+    fix_first_seen_at timestamp with time zone,
+    vuln_id integer,
+    CONSTRAINT image_findings_cvss_score_check CHECK (((cvss_score >= (0)::numeric) AND (cvss_score <= (10)::numeric))),
+    CONSTRAINT image_findings_severity_check CHECK ((severity = ANY (ARRAY['HIGH'::text, 'CRITICAL'::text]))),
+    CONSTRAINT image_findings_vuln_ref_check CHECK ((vuln_ref ~ '^[A-Za-z0-9][A-Za-z0-9._:-]{2,39}$'::text))
+);
+
+
+--
+-- Name: TABLE image_findings; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.image_findings IS 'V063 이미지 × 취약점 번호 × 패키지(높음·긴급만). vuln_id 가 있으면 처리 건이 있는 것, NULL 이면 고친 버전이 나온 적 없는 것. last_scan_run_id 가 그 이미지의 최신 점검이 아니면 "마지막 점검에서 안 나옴"';
+
+
+--
+-- Name: image_scan_targets; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.image_scan_targets (
+    image_name text NOT NULL,
+    department character varying(50) NOT NULL,
+    importance_level smallint NOT NULL,
+    asset_id integer,
+    CONSTRAINT image_scan_targets_image_name_check CHECK (((image_name ~ '^[a-z0-9]+([._/-][a-z0-9]+)*$'::text) AND (length(image_name) <= 100))),
+    CONSTRAINT image_scan_targets_importance_level_check CHECK (((importance_level >= 1) AND (importance_level <= 5)))
+);
+
+
+--
+-- Name: TABLE image_scan_targets; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.image_scan_targets IS 'V063 점검 결과를 받는 이미지(이 밖의 이미지는 가져오기가 거부). department·importance_level 은 자산을 처음 만들 때 쓴다. asset_id 는 첫 가져오기 때 채워진다';
+
+
+--
+-- Name: image_scans; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.image_scans (
+    scan_run_id integer NOT NULL,
+    asset_id integer NOT NULL,
+    image_name text NOT NULL,
+    image_ref text NOT NULL,
+    image_digest text NOT NULL,
+    trivy_version text NOT NULL,
+    vuln_db_updated_at timestamp with time zone NOT NULL,
+    scanned_at timestamp with time zone NOT NULL,
+    os_name text NOT NULL,
+    os_eosl boolean NOT NULL,
+    os_packages integer NOT NULL,
+    lang_packages integer NOT NULL,
+    cnt_findings integer NOT NULL,
+    cnt_critical integer NOT NULL,
+    cnt_high integer NOT NULL,
+    cnt_fixable integer NOT NULL,
+    cnt_unfixed integer NOT NULL,
+    payload_sha256 text NOT NULL,
+    imported_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT image_scans_check CHECK (((cnt_critical + cnt_high) = (cnt_fixable + cnt_unfixed))),
+    CONSTRAINT image_scans_image_digest_check CHECK ((image_digest ~ '^sha256:[0-9a-f]{64}$'::text)),
+    CONSTRAINT image_scans_lang_packages_check CHECK ((lang_packages >= 0)),
+    CONSTRAINT image_scans_os_packages_check CHECK ((os_packages > 0))
+);
+
+
+--
+-- Name: TABLE image_scans; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.image_scans IS 'V063 성공한 이미지 점검 1회. cnt_findings 는 패키지 줄 수, 나머지 cnt_* 는 취약점 번호 수(높음·긴급만). 거부된 점검은 남지 않는다';
+
+
+--
+-- Name: COLUMN image_scans.image_digest; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.image_scans.image_digest IS '이미지 ID(설정 digest, Trivy Metadata.ImageID). 직접 빌드한 이미지는 저장소 digest 가 없다';
+
+
+--
 -- Name: job_runs; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -4433,7 +4865,8 @@ CREATE TABLE public.vulnerabilities (
     finding_ref character varying(40),
     remediation text,
     CONSTRAINT chk_vuln_scan_ident CHECK ((((source)::text <> 'SCAN'::text) OR ((cve_id IS NULL) AND (finding_ref IS NOT NULL)))),
-    CONSTRAINT chk_vuln_source CHECK (((source)::text = ANY (ARRAY[('NVD'::character varying)::text, ('SCAN'::character varying)::text, ('MANUAL'::character varying)::text]))),
+    CONSTRAINT chk_vuln_source CHECK (((source)::text = ANY ((ARRAY['NVD'::character varying, 'SCAN'::character varying, 'MANUAL'::character varying, 'TRIVY'::character varying])::text[]))),
+    CONSTRAINT chk_vuln_trivy_ident CHECK ((((source)::text <> 'TRIVY'::text) OR (num_nonnulls(cve_id, finding_ref) = 1))),
     CONSTRAINT chk_vulnerabilities_cve_id_format CHECK (((cve_id IS NULL) OR ((cve_id)::text ~ '^CVE-\d{4}-\d{4,}$'::text))),
     CONSTRAINT vulnerabilities_cvss_score_check CHECK (((cvss_score >= (0)::numeric) AND (cvss_score <= (10)::numeric))),
     CONSTRAINT vulnerabilities_severity_check CHECK (((severity)::text = ANY (ARRAY[('LOW'::character varying)::text, ('MEDIUM'::character varying)::text, ('HIGH'::character varying)::text, ('CRITICAL'::character varying)::text])))
@@ -4472,14 +4905,14 @@ COMMENT ON COLUMN public.vulnerabilities.attack_technique_name IS 'ATT&CK Techni
 -- Name: COLUMN vulnerabilities.source; Type: COMMENT; Schema: public; Owner: -
 --
 
-COMMENT ON COLUMN public.vulnerabilities.source IS 'NVD=CVE(외부), SCAN=설정취약점 진단(KISA 등), MANUAL=수동 등록';
+COMMENT ON COLUMN public.vulnerabilities.source IS 'NVD=CVE(외부), SCAN=설정취약점 진단(KISA 등), MANUAL=수동 등록·예시, TRIVY=이미지 점검이 처음 만든 행(등급은 Trivy 가 고른 값, V063)';
 
 
 --
 -- Name: COLUMN vulnerabilities.finding_ref; Type: COMMENT; Schema: public; Owner: -
 --
 
-COMMENT ON COLUMN public.vulnerabilities.finding_ref IS 'CVE 가 아닌 외부 식별자 (예: KISA-U-47). source=SCAN 이면 필수, UNIQUE.';
+COMMENT ON COLUMN public.vulnerabilities.finding_ref IS 'CVE 가 아닌 식별자. KISA-U-47 = 설정 점검, EXAMPLE-01…12 = 손으로 적은 예시(V062), GHSA-… 등 = 이미지 점검(V063). UNIQUE. source=SCAN 이면 필수';
 
 
 --
@@ -5097,7 +5530,7 @@ CREATE VIEW public.vw_cvss_nvd_mismatch AS
     n.synced_at
    FROM (public.vulnerabilities v
      JOIN public.nvd_cve_details n ON (((n.cve_id)::text = (v.cve_id)::text)))
-  WHERE (((n.nvd_status)::text = 'SYNCED'::text) AND (n.nvd_cvss_score IS NOT NULL) AND (((v.severity)::text IS DISTINCT FROM (n.nvd_severity)::text) OR (abs((v.cvss_score - n.nvd_cvss_score)) >= 0.5)));
+  WHERE (((n.nvd_status)::text = 'SYNCED'::text) AND (n.nvd_cvss_score IS NOT NULL) AND ((v.source)::text <> 'TRIVY'::text) AND (((v.severity)::text IS DISTINCT FROM (n.nvd_severity)::text) OR (abs((v.cvss_score - n.nvd_cvss_score)) >= 0.5)));
 
 
 --
@@ -5114,17 +5547,17 @@ COMMENT ON VIEW public.vw_cvss_nvd_mismatch IS '우리 DB 평가치(cvss_score/s
 CREATE VIEW public.vw_cvss_severity_mismatch AS
  SELECT 'vulnerabilities'::text AS source_table,
     v.vuln_id AS record_id,
-    v.cve_id AS ref_code,
+    COALESCE(v.cve_id, v.finding_ref) AS ref_code,
     v.cvss_score,
     v.severity AS labeled_severity,
     public.fn_cvss_band(v.cvss_score) AS expected_severity,
     abs((public.fn_severity_rank((v.severity)::text) - public.fn_severity_rank(public.fn_cvss_band(v.cvss_score)))) AS severity_gap
    FROM public.vulnerabilities v
-  WHERE ((v.cvss_score IS NOT NULL) AND ((v.severity)::text IS DISTINCT FROM public.fn_cvss_band(v.cvss_score)))
+  WHERE ((v.cvss_score IS NOT NULL) AND ((v.severity)::text IS DISTINCT FROM public.fn_cvss_band(v.cvss_score)) AND ((v.source)::text <> 'TRIVY'::text))
 UNION ALL
  SELECT 'security_events'::text AS source_table,
     e.event_id AS record_id,
-    (((a.asset_name)::text || ' / '::text) || (v.cve_id)::text) AS ref_code,
+    (((a.asset_name)::text || ' / '::text) || (COALESCE(v.cve_id, v.finding_ref))::text) AS ref_code,
     v.cvss_score,
     e.severity AS labeled_severity,
     public.fn_cvss_band(v.cvss_score) AS expected_severity,
@@ -5473,6 +5906,70 @@ ALTER TABLE ONLY public.event_types
 
 
 --
+-- Name: example_vuln_cve_archive example_vuln_cve_archive_finding_ref_key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.example_vuln_cve_archive
+    ADD CONSTRAINT example_vuln_cve_archive_finding_ref_key UNIQUE (finding_ref);
+
+
+--
+-- Name: example_vuln_cve_archive example_vuln_cve_archive_old_cve_id_key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.example_vuln_cve_archive
+    ADD CONSTRAINT example_vuln_cve_archive_old_cve_id_key UNIQUE (old_cve_id);
+
+
+--
+-- Name: example_vuln_cve_archive example_vuln_cve_archive_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.example_vuln_cve_archive
+    ADD CONSTRAINT example_vuln_cve_archive_pkey PRIMARY KEY (vuln_id);
+
+
+--
+-- Name: image_findings image_findings_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.image_findings
+    ADD CONSTRAINT image_findings_pkey PRIMARY KEY (asset_id, vuln_ref, pkg_type, pkg_name);
+
+
+--
+-- Name: image_scan_targets image_scan_targets_asset_id_key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.image_scan_targets
+    ADD CONSTRAINT image_scan_targets_asset_id_key UNIQUE (asset_id);
+
+
+--
+-- Name: image_scan_targets image_scan_targets_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.image_scan_targets
+    ADD CONSTRAINT image_scan_targets_pkey PRIMARY KEY (image_name);
+
+
+--
+-- Name: image_scans image_scans_image_name_scanned_at_key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.image_scans
+    ADD CONSTRAINT image_scans_image_name_scanned_at_key UNIQUE (image_name, scanned_at);
+
+
+--
+-- Name: image_scans image_scans_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.image_scans
+    ADD CONSTRAINT image_scans_pkey PRIMARY KEY (scan_run_id);
+
+
+--
 -- Name: job_runs job_runs_pkey; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -5755,6 +6252,27 @@ CREATE INDEX idx_event_cases_assignee ON public.event_cases USING btree (assigne
 --
 
 CREATE INDEX idx_event_cases_state ON public.event_cases USING btree (state);
+
+
+--
+-- Name: idx_image_findings_ref; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_image_findings_ref ON public.image_findings USING btree (vuln_ref);
+
+
+--
+-- Name: idx_image_findings_vuln; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_image_findings_vuln ON public.image_findings USING btree (vuln_id) WHERE (vuln_id IS NOT NULL);
+
+
+--
+-- Name: idx_image_scans_asset; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_image_scans_asset ON public.image_scans USING btree (asset_id, scanned_at DESC);
 
 
 --
@@ -6402,6 +6920,14 @@ ALTER TABLE ONLY public.event_threat_matches
 
 
 --
+-- Name: example_vuln_cve_archive example_vuln_cve_archive_vuln_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.example_vuln_cve_archive
+    ADD CONSTRAINT example_vuln_cve_archive_vuln_id_fkey FOREIGN KEY (vuln_id) REFERENCES public.vulnerabilities(vuln_id);
+
+
+--
 -- Name: app_login_state fk_app_login_state_user; Type: FK CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -6642,6 +7168,78 @@ ALTER TABLE ONLY public.vuln_cases
 
 
 --
+-- Name: image_findings image_findings_asset_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.image_findings
+    ADD CONSTRAINT image_findings_asset_id_fkey FOREIGN KEY (asset_id) REFERENCES public.assets(asset_id);
+
+
+--
+-- Name: image_findings image_findings_first_scan_run_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.image_findings
+    ADD CONSTRAINT image_findings_first_scan_run_id_fkey FOREIGN KEY (first_scan_run_id) REFERENCES public.image_scans(scan_run_id);
+
+
+--
+-- Name: image_findings image_findings_last_scan_run_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.image_findings
+    ADD CONSTRAINT image_findings_last_scan_run_id_fkey FOREIGN KEY (last_scan_run_id) REFERENCES public.image_scans(scan_run_id);
+
+
+--
+-- Name: image_findings image_findings_vuln_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.image_findings
+    ADD CONSTRAINT image_findings_vuln_id_fkey FOREIGN KEY (vuln_id) REFERENCES public.vulnerabilities(vuln_id);
+
+
+--
+-- Name: image_scan_targets image_scan_targets_asset_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.image_scan_targets
+    ADD CONSTRAINT image_scan_targets_asset_id_fkey FOREIGN KEY (asset_id) REFERENCES public.assets(asset_id);
+
+
+--
+-- Name: image_scan_targets image_scan_targets_department_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.image_scan_targets
+    ADD CONSTRAINT image_scan_targets_department_fkey FOREIGN KEY (department) REFERENCES public.departments(dept_name) ON UPDATE CASCADE;
+
+
+--
+-- Name: image_scans image_scans_asset_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.image_scans
+    ADD CONSTRAINT image_scans_asset_id_fkey FOREIGN KEY (asset_id) REFERENCES public.assets(asset_id);
+
+
+--
+-- Name: image_scans image_scans_image_name_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.image_scans
+    ADD CONSTRAINT image_scans_image_name_fkey FOREIGN KEY (image_name) REFERENCES public.image_scan_targets(image_name);
+
+
+--
+-- Name: image_scans image_scans_scan_run_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.image_scans
+    ADD CONSTRAINT image_scans_scan_run_id_fkey FOREIGN KEY (scan_run_id) REFERENCES public.scan_runs(scan_run_id);
+
+
+--
 -- Name: nvd_cve_details nvd_cve_details_cve_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -6734,6 +7332,24 @@ ALTER TABLE public.event_case_history ENABLE ROW LEVEL SECURITY;
 --
 
 ALTER TABLE public.event_cases ENABLE ROW LEVEL SECURITY;
+
+--
+-- Name: image_findings; Type: ROW SECURITY; Schema: public; Owner: -
+--
+
+ALTER TABLE public.image_findings ENABLE ROW LEVEL SECURITY;
+
+--
+-- Name: image_scan_targets; Type: ROW SECURITY; Schema: public; Owner: -
+--
+
+ALTER TABLE public.image_scan_targets ENABLE ROW LEVEL SECURITY;
+
+--
+-- Name: image_scans; Type: ROW SECURITY; Schema: public; Owner: -
+--
+
+ALTER TABLE public.image_scans ENABLE ROW LEVEL SECURITY;
 
 --
 -- Name: app_users p_app_users_svc_api; Type: POLICY; Schema: public; Owner: -
@@ -6910,6 +7526,55 @@ CREATE POLICY p_events_svc_readers ON public.security_events FOR SELECT TO svc_h
 --
 
 CREATE POLICY p_events_svc_threatlink ON public.security_events TO svc_threatlink USING (true) WITH CHECK (true);
+
+
+--
+-- Name: image_findings p_image_findings_rbac; Type: POLICY; Schema: public; Owner: -
+--
+
+CREATE POLICY p_image_findings_rbac ON public.image_findings FOR SELECT TO security_analyst, security_admin, security_manager USING (true);
+
+
+--
+-- Name: image_findings p_image_findings_svc_api; Type: POLICY; Schema: public; Owner: -
+--
+
+CREATE POLICY p_image_findings_svc_api ON public.image_findings FOR SELECT TO svc_api USING ((asset_id IN ( SELECT public.fn_app_visible_asset_ids() AS fn_app_visible_asset_ids)));
+
+
+--
+-- Name: image_scans p_image_scans_healthcheck; Type: POLICY; Schema: public; Owner: -
+--
+
+CREATE POLICY p_image_scans_healthcheck ON public.image_scans FOR SELECT TO svc_healthcheck USING (true);
+
+
+--
+-- Name: image_scans p_image_scans_rbac; Type: POLICY; Schema: public; Owner: -
+--
+
+CREATE POLICY p_image_scans_rbac ON public.image_scans FOR SELECT TO security_analyst, security_admin, security_manager USING (true);
+
+
+--
+-- Name: image_scans p_image_scans_svc_api; Type: POLICY; Schema: public; Owner: -
+--
+
+CREATE POLICY p_image_scans_svc_api ON public.image_scans FOR SELECT TO svc_api USING ((asset_id IN ( SELECT public.fn_app_visible_asset_ids() AS fn_app_visible_asset_ids)));
+
+
+--
+-- Name: image_scan_targets p_image_targets_healthcheck; Type: POLICY; Schema: public; Owner: -
+--
+
+CREATE POLICY p_image_targets_healthcheck ON public.image_scan_targets FOR SELECT TO svc_healthcheck USING (true);
+
+
+--
+-- Name: image_scan_targets p_image_targets_rbac; Type: POLICY; Schema: public; Owner: -
+--
+
+CREATE POLICY p_image_targets_rbac ON public.image_scan_targets FOR SELECT TO security_analyst, security_admin, security_manager USING (true);
 
 
 --
@@ -8166,10 +8831,46 @@ GRANT ALL ON FUNCTION public.fn_event_department(p_event_id integer) TO dept_sal
 
 
 --
+-- Name: FUNCTION fn_ext_text(p_text text, p_max integer); Type: ACL; Schema: public; Owner: -
+--
+
+REVOKE ALL ON FUNCTION public.fn_ext_text(p_text text, p_max integer) FROM PUBLIC;
+
+
+--
 -- Name: FUNCTION fn_flow_rule(p_action text, p_state text, p_assignee bigint, p_review_kind text, p_proposed_reason text, p_severity text, p_user bigint, p_role text, p_is_actor boolean, p_dept_responded boolean, p_has_new_response boolean); Type: ACL; Schema: public; Owner: -
 --
 
 REVOKE ALL ON FUNCTION public.fn_flow_rule(p_action text, p_state text, p_assignee bigint, p_review_kind text, p_proposed_reason text, p_severity text, p_user bigint, p_role text, p_is_actor boolean, p_dept_responded boolean, p_has_new_response boolean) FROM PUBLIC;
+
+
+--
+-- Name: FUNCTION fn_image_scan_import(p_batch jsonb, p_confirm_zero text[]); Type: ACL; Schema: public; Owner: -
+--
+
+REVOKE ALL ON FUNCTION public.fn_image_scan_import(p_batch jsonb, p_confirm_zero text[]) FROM PUBLIC;
+GRANT ALL ON FUNCTION public.fn_image_scan_import(p_batch jsonb, p_confirm_zero text[]) TO svc_image_scan;
+
+
+--
+-- Name: FUNCTION fn_image_scan_reject(p_image text, p_why text); Type: ACL; Schema: public; Owner: -
+--
+
+REVOKE ALL ON FUNCTION public.fn_image_scan_reject(p_image text, p_why text) FROM PUBLIC;
+
+
+--
+-- Name: FUNCTION fn_image_scan_rows(p_image text, p_findings jsonb); Type: ACL; Schema: public; Owner: -
+--
+
+REVOKE ALL ON FUNCTION public.fn_image_scan_rows(p_image text, p_findings jsonb) FROM PUBLIC;
+
+
+--
+-- Name: FUNCTION fn_image_scan_time(p_image text, p_name text, p_value jsonb); Type: ACL; Schema: public; Owner: -
+--
+
+REVOKE ALL ON FUNCTION public.fn_image_scan_time(p_image text, p_name text, p_value jsonb) FROM PUBLIC;
 
 
 --
@@ -9705,6 +10406,56 @@ GRANT SELECT ON TABLE public.event_types TO svc_event_ingest;
 
 
 --
+-- Name: TABLE image_findings; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT ON TABLE public.image_findings TO svc_api;
+GRANT SELECT ON TABLE public.image_findings TO security_admin;
+GRANT SELECT ON TABLE public.image_findings TO security_analyst;
+GRANT SELECT ON TABLE public.image_findings TO security_manager;
+
+
+--
+-- Name: TABLE image_scan_targets; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT ON TABLE public.image_scan_targets TO security_admin;
+GRANT SELECT ON TABLE public.image_scan_targets TO security_analyst;
+GRANT SELECT ON TABLE public.image_scan_targets TO security_manager;
+
+
+--
+-- Name: COLUMN image_scan_targets.image_name; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(image_name) ON TABLE public.image_scan_targets TO svc_healthcheck;
+
+
+--
+-- Name: TABLE image_scans; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT ON TABLE public.image_scans TO svc_api;
+GRANT SELECT ON TABLE public.image_scans TO security_admin;
+GRANT SELECT ON TABLE public.image_scans TO security_analyst;
+GRANT SELECT ON TABLE public.image_scans TO security_manager;
+
+
+--
+-- Name: COLUMN image_scans.image_name; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(image_name) ON TABLE public.image_scans TO svc_healthcheck;
+
+
+--
+-- Name: COLUMN image_scans.scanned_at; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(scanned_at) ON TABLE public.image_scans TO svc_healthcheck;
+
+
+--
 -- Name: TABLE job_runs; Type: ACL; Schema: public; Owner: -
 --
 
@@ -10692,5 +11443,5 @@ GRANT SELECT ON TABLE public.vw_priority_vulnerabilities TO svc_dashboard;
 -- PostgreSQL database dump complete
 --
 
-\unrestrict WZmeWf5tgh1IbUebUW2laDF2e1plB9virRzvPJfKD6m26dbvTxcl4FDhfPdT0nO
+\unrestrict 4oZmq2r89LLGW2QgpiTmNXIdKZa3jZ4JKdkzeGftA3rL3e2ErwEgmYFF64HPqTQ
 
