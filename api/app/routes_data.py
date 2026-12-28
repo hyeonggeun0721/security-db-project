@@ -19,6 +19,12 @@ MAX_PAGE_SIZE = 100
 Severity = Literal["LOW", "MEDIUM", "HIGH", "CRITICAL"]
 
 
+def sev_rank(col: str) -> str:
+    """등급을 긴급 → 높음 → 보통 → 낮음 순으로 세우는 정렬 식(2-6A). 글자 순(DESC)이면 MEDIUM·LOW·HIGH·CRITICAL 이 된다.
+    col 은 코드 안의 고정 열 이름만 넣는다(사용자 입력 아님)."""
+    return f"CASE {col} WHEN 'CRITICAL' THEN 0 WHEN 'HIGH' THEN 1 WHEN 'MEDIUM' THEN 2 WHEN 'LOW' THEN 3 ELSE 4 END"
+
+
 def _page(page: int, page_size: int) -> tuple[int, int]:
     return page_size, (page - 1) * page_size
 
@@ -116,14 +122,18 @@ def events(request: Request, s: Session = Depends(deps.require_user),
            assignee: str | None = Query(None, pattern=r"^(me|none|[1-9][0-9]{0,17})$",
                                         description="me(나) · none(담당자 없음) · 사용자 번호"),
            pending_review: bool = False,
-           deadline: Literal["overdue", "due_soon", "none", "any"] | None = Query(
-               None, description="overdue(기한 초과) · due_soon(24시간 안) · none(기한 없음) · any(기한 있음)"),
+           deadline: Literal["overdue", "due_soon", "urgent", "none", "any"] | None = Query(
+               None, description="overdue(기한 초과) · due_soon(24시간 안) · urgent(초과 또는 24시간 안) · none(기한 없음) · any(기한 있음)"),
+           closable: bool = Query(False, description="내가 지금 종료할 수 있는 건만(확인 대기 중 규칙상 내가 종료 가능)"),
+           sort: Literal["recent", "due"] = Query("recent", description="recent(최신순) · due(기한 급한 순, 같으면 긴급 먼저)"),
            page: int = Query(1, ge=1, le=10_000), page_size: int = Query(50, ge=1, le=MAX_PAGE_SIZE)):
     where, args = [], []
     if deadline == "overdue":
         where.append("c.has_deadline AND c.state <> 'CLOSED' AND c.due_at <= now()")
     elif deadline == "due_soon":
         where.append("c.has_deadline AND c.state <> 'CLOSED' AND c.due_at > now() AND c.due_at <= now() + fn_deadline_due_soon()")
+    elif deadline == "urgent":
+        where.append("c.has_deadline AND c.state <> 'CLOSED' AND c.due_at <= now() + fn_deadline_due_soon()")
     elif deadline == "none":
         where.append("NOT coalesce(c.has_deadline, false)")
     elif deadline == "any":
@@ -160,7 +170,11 @@ def events(request: Request, s: Session = Depends(deps.require_user),
         where.append("coalesce(e.description, '') NOT LIKE '[SIM]%%'")
     elif sim == "only":
         where.append("e.description LIKE '[SIM]%%'")
-    out = _list(request, s, _EVENT_SELECT, _EVENT_FROM, where, args, "e.detected_at DESC, e.event_id DESC", page, page_size)
+    if closable:
+        where.append("c.state = 'PENDING_REVIEW' AND fn_case_can(c.event_id, 'CLOSE')")
+    order = (f"c.due_at NULLS LAST, {sev_rank('e.severity')}, e.event_id" if sort == "due"
+             else f"e.detected_at DESC, {sev_rank('e.severity')}, e.event_id DESC")
+    out = _list(request, s, _EVENT_SELECT, _EVENT_FROM, where, args, order, page, page_size)
     if out["items"]:
         with request.app.state.db.api_tx(s.token) as cur:
             n = routes_cases.names(cur, [i["assignee_user_id"] for i in out["items"]])

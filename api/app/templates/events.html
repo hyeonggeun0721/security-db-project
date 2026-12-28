@@ -15,7 +15,7 @@
     <option value="">전부</option><option value="me"{% if f.assignee == 'me' %} selected{% endif %}>나</option><option value="none"{% if f.assignee == 'none' %} selected{% endif %}>담당자 없음</option>
   </select></label>
   <label>기한 <select name="deadline"><option value="">전부</option>
-    {% for k, t in [('overdue','기한 초과'),('due_soon','임박(24시간)'),('any','기한 있음'),('none','기한 없음')] %}<option value="{{ k }}"{% if f.deadline == k %} selected{% endif %}>{{ t }}</option>{% endfor %}
+    {% for k, t in [('urgent','초과·임박'),('overdue','기한 초과'),('due_soon','임박(24시간)'),('any','기한 있음'),('none','기한 없음')] %}<option value="{{ k }}"{% if f.deadline == k %} selected{% endif %}>{{ t }}</option>{% endfor %}
   </select></label>
   <label>부서 <select name="department"><option value="">전부</option>
     {% for d in departments %}<option value="{{ d }}"{% if f.department == d %} selected{% endif %}>{{ d }}</option>{% endfor %}
@@ -24,8 +24,13 @@
   <label>합성([SIM]) <select name="sim">
     {% for k, t in [('hide','빼기'),('show','포함'),('only','합성만')] %}<option value="{{ k }}"{% if f.sim == k %} selected{% endif %}>{{ t }}</option>{% endfor %}
   </select></label>
+  <label>순서 <select name="sort">
+    {% for k, t in [('','최신순'),('due','기한 급한 순')] %}<option value="{{ k }}"{% if (f.sort or '') == k %} selected{% endif %}>{{ t }}</option>{% endfor %}
+  </select></label>
+  {% if f.closable %}<input type="hidden" name="closable" value="1">{% endif %}
   <button type="submit">거르기</button> <a href="/events">처음 값으로</a>
 </form>
+{% if f.closable %}<p class="hint">내가 지금 종료할 수 있는 확인 대기 건만 보고 있습니다. <a href="/events{{ qs(f, closable='', page=none) }}">이 조건 빼기</a></p>{% endif %}
 {% if f.sim == 'hide' %}<p class="hint">합성 이벤트([SIM])는 뺐습니다(거르기의 ‘합성’에서 포함).</p>{% endif %}
 {% if out.total == 0 %}<p class="empty">조건에 맞는 이벤트가 없습니다.</p>
 {% else %}{{ ev_table(out['items'], '이벤트 목록') }}{{ pager('/events', f, out.page, pages, out.total, qs) }}{% endif %}

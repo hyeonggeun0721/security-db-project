@@ -15,7 +15,12 @@
     <option value="">없음</option>
     {% for d in departments %}<option value="{{ d }}"{% if v.department == d %} selected{% endif %}>{{ d }}</option>{% endfor %}
   </select></label>
-  <label>직원 번호(선택) <input name="staff_id" value="{{ v.staff_id or '' }}" inputmode="numeric" pattern="[0-9]*" maxlength="10"></label>
+  <label>직원 연결(선택) <select name="staff_id" aria-describedby="staff-hint">
+    <option value="">연결 안 함</option>
+    {% for st in staff %}<option value="{{ st.staff_id }}"{% if v.staff_id == st.staff_id|string %} selected{% endif %}>{{ st.staff_name }} · {{ st.department or '부서 없음' }}{% if st.staff_role %} · {{ ROLE.get(st.staff_role, st.staff_role) }}{% endif %} (#{{ st.staff_id }})</option>{% endfor %}
+  </select></label>
+  <p class="hint" id="staff-hint">기존 직원 기록(<code>staff</code>, 옛 조치 이력의 담당자)과 이 계정을 이어 줄 때만 고릅니다. 새 사람이면 비워 두세요.
+  아직 다른 계정과 연결되지 않은 직원만 보입니다{% if not staff %} — 지금은 연결할 수 있는 직원이 없습니다{% endif %}.</p>
   <fieldset>
     <legend>임시 비밀번호(첫 로그인 때 바꿔야 함)</legend>
     <label>임시 비밀번호(12자 이상) <input type="password" name="temporary_password" required minlength="12" maxlength="128" autocomplete="new-password"></label>

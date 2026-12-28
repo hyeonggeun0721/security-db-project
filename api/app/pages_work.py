@@ -87,18 +87,20 @@ def _section(cur, select, frm, where: list[str], args: list, order: str, limit: 
 def todo(request: Request, s: Session = Depends(views.page_user), sim: Literal["hide", "show"] = "hide"):
     t0 = time.monotonic()
     reviewer = s.role in ("ADMIN", "ANALYST")
+    # 2-6A: 합성([SIM])을 빼는 것은 많이 쌓이는 것(담당자 없음·확인 대기 숫자·열린 건수)만.
+    #       나에게 배정된 건과 내가 종료할 확인 대기는 합성이어도 항상 보이고 숫자에 들어간다(목록에 '합성' 표시).
     ev_sim = [] if sim == "show" else [SIM_COND]
-    ev_order = "c.due_at NULLS LAST, e.severity DESC, e.event_id"
-    vu_order = "c.due_date NULLS LAST, c.asset_id, c.vuln_id"
+    ev_order = f"c.due_at NULLS LAST, {routes_data.sev_rank('e.severity')}, e.event_id"
+    vu_order = f"c.due_date NULLS LAST, {routes_data.sev_rank('v.severity')}, c.asset_id, c.vuln_id"
     sec: dict[str, dict] = {}
     with request.app.state.db.api_tx(s.token) as cur:
         if s.role != "MANAGER":
-            sec["ev_mine"] = _section(cur, _EV_SEL, _EV_FROM, ["c.assignee_user_id = %s", "c.state <> 'CLOSED'", *ev_sim],
+            sec["ev_mine"] = _section(cur, _EV_SEL, _EV_FROM, ["c.assignee_user_id = %s", "c.state <> 'CLOSED'"],
                                       [s.user_id], ev_order)
             sec["vu_mine"] = _section(cur, _VU_SEL, _VU_FROM, ["c.assignee_user_id = %s", "c.state <> 'CLOSED'"],
                                       [s.user_id], vu_order)
         if reviewer:
-            sec["ev_review"] = _filtered_section(cur, _EV_SEL, _EV_FROM, ["c.state = 'PENDING_REVIEW'", *ev_sim,
+            sec["ev_review"] = _filtered_section(cur, _EV_SEL, _EV_FROM, ["c.state = 'PENDING_REVIEW'",
                                                  "fn_case_can(c.event_id, 'CLOSE')"], [], ev_order)
             sec["vu_review"] = _filtered_section(cur, _VU_SEL, _VU_FROM, ["c.state = 'PENDING_REVIEW'",
                                                  "fn_vcase_can(c.asset_id, c.vuln_id, 'CLOSE')"], [], vu_order)
@@ -112,8 +114,8 @@ def todo(request: Request, s: Session = Depends(views.page_user), sim: Literal["
                                         limit=TODO_LIMIT if s.role == "MANAGER" else 0)
             sec["vu_review"] = _section(cur, _VU_SEL, _VU_FROM, ["c.state = 'PENDING_REVIEW'"], [], vu_order,
                                         limit=TODO_LIMIT if s.role == "MANAGER" else 0)
-        sec["ev_due"] = _section(cur, _EV_SEL, _EV_FROM, [_EV_DUE, *ev_sim], [], "c.due_at, e.event_id")
-        sec["vu_due"] = _section(cur, _VU_SEL, _VU_FROM, [_VU_DUE], [], "c.due_date, c.asset_id, c.vuln_id")
+        sec["ev_due"] = _section(cur, _EV_SEL, _EV_FROM, [_EV_DUE, *ev_sim], [], ev_order)
+        sec["vu_due"] = _section(cur, _VU_SEL, _VU_FROM, [_VU_DUE], [], vu_order)
         cur.execute(f"SELECT count(*) FILTER (WHERE NOT ({SIM_COND})) AS sim_open, count(*) AS open "
                     f"FROM {_EV_FROM} WHERE c.state <> 'CLOSED'")
         counts = cur.fetchone()
@@ -128,7 +130,22 @@ def todo(request: Request, s: Session = Depends(views.page_user), sim: Literal["
     ev_open = counts["open"] - (0 if sim == "show" else counts["sim_open"])
     return render(request, "todo.html", {"nav": "todo", "sec": sec, "sim": sim, "reviewer": reviewer,
                                          "sim_open": counts["sim_open"], "ev_open": ev_open, "vu_open": counts["vu_open"],
+                                         "links": _todo_links(sim, reviewer),
                                          "elapsed_ms": int((time.monotonic() - t0) * 1000)})
+
+
+def _todo_links(sim: str, reviewer: bool) -> dict[str, tuple[str, str]]:
+    """할 일의 숫자·'모두 보기'가 여는 목록(2-6A). 숫자와 **같은 조건**이어야 한다 — 시험이 개수를 맞춰 본다.
+    합성 포함 여부는 지금 고른 것(sim)을 그대로 넘기고, 합성도 항상 세는 칸(내 담당·내가 종료할 확인 대기)은 sim=show."""
+    ev_sim = "show" if sim == "show" else "hide"
+    return {
+        "mine": ("/events?state=OPEN&assignee=me&sim=show&sort=due", "/vulns?state=OPEN&assignee=me"),
+        "review": (("/events?state=PENDING_REVIEW&closable=1&sim=show&sort=due", "/vulns?state=PENDING_REVIEW&closable=1")
+                   if reviewer else (f"/events?state=PENDING_REVIEW&sim={ev_sim}&sort=due", "/vulns?state=PENDING_REVIEW")),
+        "due": (f"/events?state=OPEN&deadline=urgent&sim={ev_sim}&sort=due", "/vulns?state=OPEN&deadline=urgent"),
+        "unassigned": (f"/events?state=NEW&assignee=none&sim={ev_sim}&sort=due", "/vulns?state=NEW&assignee=none"),
+        "open": (f"/events?state=OPEN&sim={ev_sim}", "/vulns?state=OPEN"),
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -148,16 +165,18 @@ def _assignee_q(v: str | None) -> str | None:
 def events_page(request: Request, s: Session = Depends(views.page_user),
                 state: CaseStateQ | None = "OPEN", severity: Severity | None = None,
                 assignee: str | None = Query(None, pattern=r"^(|me|none|[1-9][0-9]{0,17})$"),
-                deadline: Literal["", "overdue", "due_soon", "none", "any"] | None = None,
+                deadline: Literal["", "overdue", "due_soon", "urgent", "none", "any"] | None = None,
                 department: str | None = Query(None, max_length=50),
                 asset_id: str | None = Query(None, pattern=r"^([1-9][0-9]{0,8})?$"),
-                sim: SimQ = "hide", page: int = Query(1, ge=1, le=10_000)):
+                sim: SimQ = "hide", closable: Literal["", "1"] = "", sort: Literal["", "recent", "due"] = "",
+                page: int = Query(1, ge=1, le=10_000)):
     params = {"state": state, "severity": severity, "assignee": assignee, "deadline": deadline,
-              "department": department, "asset_id": asset_id, "sim": sim}
+              "department": department, "asset_id": asset_id, "sim": sim, "closable": closable, "sort": sort}
     out = routes_data.events(request, s, severity=severity or None, status=None, asset_id=int(asset_id) if asset_id else None,
                              event_type=None, since=None, until=None, sim=_SIM_JSON[sim], case_state=state or None,
                              department=department or None, assignee=_assignee_q(assignee), pending_review=False,
-                             deadline=deadline or None, page=page, page_size=PAGE_SIZE)
+                             deadline=deadline or None, closable=closable == "1", sort=sort or "recent",
+                             page=page, page_size=PAGE_SIZE)
     pages = max(1, -(-out["total"] // PAGE_SIZE))
     return render(request, "events.html", {"nav": "events", "out": out, "f": params, "pages": pages,
                                            "departments": _departments(request, s), "qs": views.qs})
@@ -167,16 +186,16 @@ def events_page(request: Request, s: Session = Depends(views.page_user),
 def vulns_page(request: Request, s: Session = Depends(views.page_user),
                state: CaseStateQ | None = "OPEN", severity: Severity | None = None,
                assignee: str | None = Query(None, pattern=r"^(|me|none|[1-9][0-9]{0,17})$"),
-               deadline: Literal["", "overdue", "due_soon"] | None = None,
+               deadline: Literal["", "overdue", "due_soon", "urgent"] | None = None,
                department: str | None = Query(None, max_length=50),
                asset_id: str | None = Query(None, pattern=r"^([1-9][0-9]{0,8})?$"),
-               page: int = Query(1, ge=1, le=10_000)):
+               closable: Literal["", "1"] = "", page: int = Query(1, ge=1, le=10_000)):
     params = {"state": state, "severity": severity, "assignee": assignee, "deadline": deadline,
-              "department": department, "asset_id": asset_id}
+              "department": department, "asset_id": asset_id, "closable": closable}
     out = routes_vulns.vuln_cases(request, s, state=state or None, assignee=_assignee_q(assignee), pending_review=False,
                                   deadline=deadline or None, severity=severity or None, source=None,
                                   asset_id=int(asset_id) if asset_id else None, department=department or None,
-                                  page=page, page_size=PAGE_SIZE)
+                                  closable=closable == "1", page=page, page_size=PAGE_SIZE)
     pages = max(1, -(-out["total"] // PAGE_SIZE))
     return render(request, "vulns.html", {"nav": "vulns", "out": out, "f": params, "pages": pages,
                                           "departments": _departments(request, s), "qs": views.qs})

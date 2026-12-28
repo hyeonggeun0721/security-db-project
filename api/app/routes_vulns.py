@@ -14,7 +14,7 @@ import psycopg
 from fastapi import APIRouter, Depends, Query, Request
 from pydantic import BaseModel, Field
 
-from . import deps
+from . import deps, routes_data
 from .deps import ApiError
 from .routes_cases import NOTE_MAX, W, Versioned, _db_error, call, person
 from .services import Session
@@ -175,7 +175,9 @@ def vuln_cases(request: Request, s: Session = Depends(deps.require_user),
                assignee: str | None = Query(None, pattern=r"^(me|none|[1-9][0-9]{0,17})$",
                                             description="me(나) · none(담당자 없음) · 사용자 번호"),
                pending_review: bool = False,
-               deadline: Literal["overdue", "due_soon"] | None = Query(None, description="overdue(기한 초과) · due_soon(24시간 안)"),
+               deadline: Literal["overdue", "due_soon", "urgent"] | None = Query(
+                   None, description="overdue(기한 초과) · due_soon(24시간 안) · urgent(초과 또는 24시간 안)"),
+               closable: bool = Query(False, description="내가 지금 종료할 수 있는 건만"),
                severity: Severity | None = None,
                source: Literal["NVD", "SCAN", "MANUAL"] | None = None,
                asset_id: int | None = Query(None, ge=1),
@@ -201,6 +203,8 @@ def vuln_cases(request: Request, s: Session = Depends(deps.require_user),
         args.append(int(assignee))
     if deadline == "overdue":
         where.append("c.state <> 'CLOSED' AND fn_vuln_due_end(c.due_date) <= now()")
+    elif deadline == "urgent":
+        where.append("c.state <> 'CLOSED' AND fn_vuln_due_end(c.due_date) <= now() + fn_deadline_due_soon()")
     elif deadline == "due_soon":
         where.append("c.state <> 'CLOSED' AND fn_vuln_due_end(c.due_date) > now() "
                      "AND fn_vuln_due_end(c.due_date) <= now() + fn_deadline_due_soon()")
@@ -208,12 +212,14 @@ def vuln_cases(request: Request, s: Session = Depends(deps.require_user),
         if val is not None:
             where.append(f"{col} = %s")
             args.append(val)
+    if closable:
+        where.append("c.state = 'PENDING_REVIEW' AND fn_vcase_can(c.asset_id, c.vuln_id, 'CLOSE')")
     cond = (" WHERE " + " AND ".join(where)) if where else ""
     limit, offset = page_size, (page - 1) * page_size
     with request.app.state.db.api_tx(s.token) as cur:
         cur.execute(f"SELECT count(*) AS n FROM {_LIST_FROM}{cond}", args)
         total = cur.fetchone()["n"]
-        cur.execute(f"{_LIST_SELECT}{cond} ORDER BY (c.state = 'CLOSED'), c.due_date NULLS LAST, c.asset_id, c.vuln_id "
+        cur.execute(f"{_LIST_SELECT}{cond} ORDER BY (c.state = 'CLOSED'), c.due_date NULLS LAST, {routes_data.sev_rank('v.severity')}, c.asset_id, c.vuln_id "
                     "LIMIT %s OFFSET %s", [*args, limit, offset])
         items = cur.fetchall()
         n = _names(cur, [i["assignee_user_id"] for i in items])

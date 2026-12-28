@@ -8,34 +8,40 @@
 
 <section aria-labelledby="h-num">
 <h2 id="h-num" class="sr">숫자 요약</h2>
+{#- 2-6A: 숫자는 이벤트 + 취약점. 누르면 같은 조건의 목록(이벤트·취약점 따로) -#}
+{% macro tile(key, title, ev, vu) %}<li><span><strong>{{ ev + vu }}</strong> {{ title }}</span>
+  <span class="split"><a href="{{ links[key][0] }}">이벤트 {{ ev }}</a> · <a href="{{ links[key][1] }}">취약점 {{ vu }}</a></span></li>{% endmacro %}
 <ul class="tiles">
-  {% if 'ev_mine' in sec %}<li><a href="/events?state=OPEN&amp;assignee=me"><strong>{{ sec.ev_mine.total + sec.vu_mine.total }}</strong> 내 담당</a></li>{% endif %}
-  {% if reviewer %}<li><a href="/events?state=PENDING_REVIEW"><strong>{{ sec.ev_review.total + sec.vu_review.total }}</strong> 내가 종료할 확인 대기</a></li>
-  {% else %}<li><a href="/events?state=PENDING_REVIEW"><strong>{{ sec.ev_review.total + sec.vu_review.total }}</strong> 확인 대기</a></li>{% endif %}
-  <li><a href="/events?deadline=overdue"><strong>{{ sec.ev_due.total + sec.vu_due.total }}</strong> 기한 초과·임박</a></li>
-  {% if reviewer %}<li><a href="/events?state=NEW&amp;assignee=none"><strong>{{ sec.ev_unassigned.total + sec.vu_unassigned.total }}</strong> 담당자 없음</a></li>{% endif %}
-  <li><a href="/events?state=OPEN"><strong>{{ ev_open }}</strong> 열린 이벤트</a></li>
-  <li><a href="/vulns?state=OPEN"><strong>{{ vu_open }}</strong> 열린 취약점</a></li>
+  {% if 'ev_mine' in sec %}{{ tile('mine', '내 담당', sec.ev_mine.total, sec.vu_mine.total) }}{% endif %}
+  {{ tile('review', '내가 종료할 확인 대기' if reviewer else '확인 대기', sec.ev_review.total, sec.vu_review.total) }}
+  {{ tile('due', '기한 초과·임박', sec.ev_due.total, sec.vu_due.total) }}
+  {% if reviewer %}{{ tile('unassigned', '담당자 없음', sec.ev_unassigned.total, sec.vu_unassigned.total) }}{% endif %}
+  <li><span><strong>{{ ev_open }}</strong> 열린 이벤트</span><span class="split"><a href="{{ links.open[0] }}">목록</a></span></li>
+  <li><span><strong>{{ vu_open }}</strong> 열린 취약점</span><span class="split"><a href="{{ links.open[1] }}">목록</a></span></li>
 </ul>
 <p class="hint">
-{% if sim == 'hide' %}합성 이벤트([SIM]) 열린 건 {{ sim_open }}건은 위 숫자와 목록에서 뺐습니다. <a href="/todo?sim=show">합성 이벤트도 보기</a>
+{% if sim == 'hide' %}합성 이벤트([SIM]) 열린 건 {{ sim_open }}건은 {{ '담당자 없음·열린 이벤트' if reviewer else '확인 대기·열린 이벤트' }} 숫자에서 뺐습니다.
+{% if 'ev_mine' in sec %}{% if reviewer %}내 담당·내가 종료할 확인 대기는{% else %}내 담당은{% endif %} 합성이어도 늘 보입니다(‘합성’ 표시).{% endif %}
+<a href="/todo?sim=show">합성 이벤트도 모두 보기</a>
 {% else %}합성 이벤트([SIM])를 포함한 숫자입니다. <a href="/todo">합성 이벤트 빼기</a>{% endif %}
 · 숫자는 내가 볼 수 있는 범위만 셉니다.</p>
 </section>
 
-{% macro block(id, title, ev, vu, more_ev, more_vu, empty) %}
+{% macro block(id, title, ev, vu, key, empty) %}
 <section aria-labelledby="{{ id }}">
 <h2 id="{{ id }}">{{ title }} <span class="count">{{ ev.total + vu.total }}건</span></h2>
 {% if ev.total + vu.total == 0 %}<p class="empty">{{ empty }}</p>{% endif %}
-{% if ev['items'] %}<h3>이벤트 {{ ev.total }}건{% if ev.total > ev['items']|length %} 중 {{ ev['items']|length }}건 · <a href="{{ more_ev }}">모두 보기</a>{% endif %}</h3>{{ ev_table(ev['items'], title ~ ' — 이벤트') }}{% endif %}
-{% if vu['items'] %}<h3>취약점 {{ vu.total }}건{% if vu.total > vu['items']|length %} 중 {{ vu['items']|length }}건 · <a href="{{ more_vu }}">모두 보기</a>{% endif %}</h3>{{ vu_table(vu['items'], title ~ ' — 취약점') }}{% endif %}
+{% if ev['items'] %}<h3>이벤트 {{ ev.total }}건{% if ev.total > ev['items']|length %} 중 {{ ev['items']|length }}건 · <a href="{{ links[key][0] }}">모두 보기</a>{% endif %}</h3>{{ ev_table(ev['items'], title ~ ' — 이벤트') }}{% endif %}
+{% if vu['items'] %}<h3>취약점 {{ vu.total }}건{% if vu.total > vu['items']|length %} 중 {{ vu['items']|length }}건 · <a href="{{ links[key][1] }}">모두 보기</a>{% endif %}</h3>{{ vu_table(vu['items'], title ~ ' — 취약점') }}{% endif %}
 </section>
 {% endmacro %}
 
-{% if 'ev_mine' in sec %}{{ block('h-mine', '내 담당', sec.ev_mine, sec.vu_mine, '/events?state=OPEN&assignee=me', '/vulns?state=OPEN&assignee=me', '지금 맡은 열린 건이 없습니다.') }}{% endif %}
-{% if reviewer %}{{ block('h-review', '내가 종료할 수 있는 확인 대기', sec.ev_review, sec.vu_review, '/events?state=PENDING_REVIEW', '/vulns?state=PENDING_REVIEW', '확인을 기다리는 건이 없습니다.') }}
-{% elif session.role == 'MANAGER' %}{{ block('h-review', '확인 대기(관리자·분석가가 종료)', sec.ev_review, sec.vu_review, '/events?state=PENDING_REVIEW', '/vulns?state=PENDING_REVIEW', '확인을 기다리는 건이 없습니다.') }}{% endif %}
-{{ block('h-due', '기한 초과·임박(24시간 안)', sec.ev_due, sec.vu_due, '/events?deadline=overdue', '/vulns?deadline=overdue', '기한이 지났거나 임박한 건이 없습니다.') }}
-{% if reviewer %}{{ block('h-unassigned', '담당자 없음(신규)', sec.ev_unassigned, sec.vu_unassigned, '/events?state=NEW&assignee=none', '/vulns?state=NEW&assignee=none', '담당자를 기다리는 신규 건이 없습니다.') }}{% endif %}
+{% if session.role == 'DEPT_USER' %}{% set mine_empty = '아직 배정받은 건이 없습니다. 분석가·관리자가 배정하면 여기에 나타납니다. 그동안 위 메뉴의 이벤트·취약점에서 ' ~ (session.department or '') ~ ' 자산의 건을 볼 수 있습니다.' %}
+{% else %}{% set mine_empty = '지금 맡은 열린 건이 없습니다. 아래 ‘담당자 없음’에서 건을 열어 배정하거나 스스로 맡을 수 있습니다.' %}{% endif %}
+{% if 'ev_mine' in sec %}{{ block('h-mine', '내 담당', sec.ev_mine, sec.vu_mine, 'mine', mine_empty) }}{% endif %}
+{% if reviewer %}{{ block('h-review', '내가 종료할 수 있는 확인 대기', sec.ev_review, sec.vu_review, 'review', '확인을 기다리는 건이 없습니다. 담당자가 완료를 요청하면 여기에 나타납니다.') }}
+{% elif session.role == 'MANAGER' %}{{ block('h-review', '확인 대기(관리자·분석가가 종료)', sec.ev_review, sec.vu_review, 'review', '확인을 기다리는 건이 없습니다.') }}{% endif %}
+{{ block('h-due', '기한 초과·임박(24시간 안)', sec.ev_due, sec.vu_due, 'due', '기한이 지났거나 임박한 건이 없습니다.') }}
+{% if reviewer %}{{ block('h-unassigned', '담당자 없음(신규)', sec.ev_unassigned, sec.vu_unassigned, 'unassigned', '담당자를 기다리는 신규 건이 없습니다.') }}{% endif %}
 <p class="hint">화면 준비 {{ elapsed_ms }}ms</p>
 {% endblock %}

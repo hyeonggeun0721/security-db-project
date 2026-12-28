@@ -21,20 +21,20 @@
 </ul>
 <table class="bars">
   <caption>상태별 건수(모두 {{ total }}건)</caption>
-  <thead><tr><th scope="col">상태</th><th scope="col">건수</th><th scope="col">비율</th></tr></thead>
+  <thead><tr><th scope="col">상태</th><th scope="col" class="num">건수</th><th scope="col">비율(전체 대비)</th></tr></thead>
   <tbody>
-  {% for st in states %}<tr><th scope="row">{{ STATE[st] }}</th><td class="num">{{ x.by_state[st] }}</td>
-    <td><meter min="0" max="{{ total or 1 }}" value="{{ x.by_state[st] }}" aria-label="{{ STATE[st] }} {{ x.by_state[st] }}건"></meter></td></tr>{% endfor %}
+  {% for st in states %}{% set pct = (x.by_state[st] * 100 / total) if total else 0 %}<tr><th scope="row">{{ STATE[st] }}</th><td class="num">{{ x.by_state[st] }}</td>
+    <td class="bar"><meter min="0" max="{{ total or 1 }}" value="{{ x.by_state[st] }}" aria-hidden="true"></meter> <span class="num">{{ '%.0f'|format(pct) }}%</span></td></tr>{% endfor %}
   </tbody>
 </table>
 {% if x.by_department %}
 <div class="scroll"><table class="bars">
   <caption>부서별</caption>
-  <thead><tr><th scope="col">부서</th><th scope="col">열림</th><th scope="col">초과</th><th scope="col">임박</th><th scope="col">전체</th><th scope="col">열린 비율</th></tr></thead>
+  <thead><tr><th scope="col">부서</th><th scope="col" class="num">열림</th><th scope="col" class="num">초과</th><th scope="col" class="num">임박</th><th scope="col" class="num">전체</th><th scope="col">열린 비율(열림 ÷ 전체)</th></tr></thead>
   <tbody>
-  {% set mx = x.by_department|map(attribute='open')|max %}
   {% for dpt in x.by_department %}<tr><th scope="row">{{ dpt.department }}</th><td class="num">{{ dpt.open }}</td><td class="num">{{ dpt.overdue }}</td><td class="num">{{ dpt.due_soon }}</td><td class="num">{{ dpt.total }}</td>
-    <td><meter min="0" max="{{ mx or 1 }}" value="{{ dpt.open }}" aria-label="{{ dpt.department }} 열림 {{ dpt.open }}건"></meter></td></tr>{% endfor %}
+    {#- 2-6A: 막대 = 그 부서의 열림 ÷ 전체(전에는 가장 많은 부서 대비 길이라 이름과 달랐다) #}
+    <td class="bar"><meter min="0" max="{{ dpt.total or 1 }}" value="{{ dpt.open }}" aria-hidden="true"></meter> <span class="num">{{ '%.0f'|format(dpt.open * 100 / dpt.total) if dpt.total else '—' }}{% if dpt.total %}%{% endif %}</span></td></tr>{% endfor %}
   </tbody>
 </table></div>
 {% else %}<p class="empty">볼 수 있는 건이 없습니다.</p>{% endif %}

@@ -57,9 +57,21 @@ def users_page(request: Request, s: Session = Depends(views.page_admin), done: s
     return render(request, "admin_users.html", {"nav": "admin", "users": _users(request, s), "ok": DONE.get(done or "")})
 
 
+def _staff_choices(request: Request, s: Session) -> list[dict]:
+    """아직 계정과 연결되지 않은 직원(V058, ADMIN 세션만). 이미 연결된 직원은 고를 수 없으니 빼고 보여 준다."""
+    with request.app.state.db.api_tx(s.token) as cur:
+        cur.execute("SELECT staff_id, staff_name, department, staff_role FROM fn_admin_staff_choices() "
+                    "WHERE linked_user_id IS NULL")
+        return cur.fetchall()
+
+
+def _new_ctx(request: Request, s: Session, v: dict) -> dict:
+    return {"nav": "admin", "departments": _departments(request, s), "staff": _staff_choices(request, s), "v": v}
+
+
 @router.get("/admin/users/new")
 def new_user_page(request: Request, s: Session = Depends(views.page_admin)):
-    return render(request, "admin_new.html", {"nav": "admin", "departments": _departments(request, s), "v": {}})
+    return render(request, "admin_new.html", _new_ctx(request, s, {}))
 
 
 @router.post("/admin/users/new", dependencies=[Depends(deps.csrf_form)])
@@ -72,14 +84,16 @@ def new_user_submit(request: Request, s: Session = Depends(views.page_admin),
     v = {"login_name": login_name, "display_name": display_name, "role": role, "department": department, "staff_id": staff_id}
 
     def again(msg: str, status: int = 400):
-        return render(request, "admin_new.html", {"nav": "admin", "departments": _departments(request, s), "v": v,
-                                                  "error": msg}, status=status)
+        return render(request, "admin_new.html", {**_new_ctx(request, s, v), "error": msg}, status=status)
     if temporary_password != temporary_password2:
         return again("임시 비밀번호 두 칸이 다릅니다.")
+    sid = staff_id.strip()
+    if sid and not (sid.isascii() and sid.isdigit() and 0 < int(sid) <= 2_000_000_000):
+        return again("직원 연결은 목록에서 고르세요(직원 번호는 숫자입니다).")     # 2-6A: 조용히 빈 값으로 바꾸지 않는다
     try:
         body = routes_admin.UserCreate(login_name=login_name.strip(), display_name=display_name.strip(), role=role,
                                        department=department or None,
-                                       staff_id=int(staff_id) if staff_id.strip().isdigit() else None,
+                                       staff_id=int(sid) if sid else None,
                                        temporary_password=temporary_password)
     except ValidationError as e:
         field = str(e.errors()[0]["loc"][0]) if e.errors() else ""

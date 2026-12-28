@@ -20,13 +20,13 @@
   <tbody>
   {% for i in items %}
   <tr>
-    <td><a href="/events/{{ i.event_id }}">#{{ i.event_id }}</a></td>
+    <td><a href="/events/{{ i.event_id }}">#{{ i.event_id }}</a>{% if (i.description or '').startswith('[SIM]') %} <span class="tag" title="합성 이벤트([SIM])">합성</span>{% endif %}</td>
     <td>{{ sev(i.severity) }}</td>
     <td>{{ state(i.case_state) }}</td>
     <td>{{ ev_due(i) }}</td>
     <td>{{ i.asset_name }}<br><span class="muted">{{ i.department }}</span></td>
     <td>{{ i.assignee_name or (i.assignee.display_name if i.assignee else none) or '—' }}</td>
-    {% if show_desc %}<td class="desc">{{ i.event_type }} · {{ (i.description or '')|truncate(80) }}</td>{% endif %}
+    {% if show_desc %}<td class="desc">{{ [i.event_type, (i.description or '')|truncate(80)]|select|join(' · ') }}</td>{% endif %}
   </tr>
   {% endfor %}
   </tbody>

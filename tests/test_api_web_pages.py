@@ -116,7 +116,7 @@ def test_sim_hidden_by_default_and_counted_same_way(env, adb, people):
     total = lambda h: int(re.search(r"모두 (\d+)건", h).group(1))  # noqa: E731
     assert total(shown) == total(hidden) + total(only)
     t = page(c, "/todo")
-    assert re.search(r"합성 이벤트\(\[SIM\]\) 열린 건 \d+건은 위 숫자와 목록에서 뺐습니다", t)
+    assert re.search(r"합성 이벤트\(\[SIM\]\) 열린 건 \d+건은 담당자 없음·열린 이벤트 숫자에서 뺐습니다", t)
     assert "/todo?sim=show" in t
 
 

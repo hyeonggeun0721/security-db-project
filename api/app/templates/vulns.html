@@ -15,14 +15,16 @@
     <option value="">전부</option><option value="me"{% if f.assignee == 'me' %} selected{% endif %}>나</option><option value="none"{% if f.assignee == 'none' %} selected{% endif %}>담당자 없음</option>
   </select></label>
   <label>기한 <select name="deadline"><option value="">전부</option>
-    {% for k, t in [('overdue','기한 초과'),('due_soon','임박(24시간)')] %}<option value="{{ k }}"{% if f.deadline == k %} selected{% endif %}>{{ t }}</option>{% endfor %}
+    {% for k, t in [('urgent','초과·임박'),('overdue','기한 초과'),('due_soon','임박(24시간)')] %}<option value="{{ k }}"{% if f.deadline == k %} selected{% endif %}>{{ t }}</option>{% endfor %}
   </select></label>
   <label>부서 <select name="department"><option value="">전부</option>
     {% for d in departments %}<option value="{{ d }}"{% if f.department == d %} selected{% endif %}>{{ d }}</option>{% endfor %}
   </select></label>
   <label>자산 번호 <input name="asset_id" value="{{ f.asset_id or '' }}" inputmode="numeric" pattern="[0-9]*" maxlength="9" size="6"></label>
+  {% if f.closable %}<input type="hidden" name="closable" value="1">{% endif %}
   <button type="submit">거르기</button> <a href="/vulns">처음 값으로</a>
 </form>
+{% if f.closable %}<p class="hint">내가 지금 종료할 수 있는 확인 대기 건만 보고 있습니다. <a href="/vulns{{ qs(f, closable='', page=none) }}">이 조건 빼기</a></p>{% endif %}
 {% if out.total == 0 %}<p class="empty">조건에 맞는 취약점이 없습니다.</p>
 {% else %}{{ vu_table(out['items'], '취약점 목록') }}{{ pager('/vulns', f, out.page, pages, out.total, qs) }}{% endif %}
 {% endblock %}

@@ -2,7 +2,7 @@
 -- PostgreSQL database dump
 --
 
-\restrict ZYBtmAI1ph8DZ4ojj0YeZHwdL6aT1oxb9m8gBxlfSoTIhBeDmiK2b4Viyyt5Lbo
+\restrict deVTnhcgPP2s2aEcdvbluxsMGGRupw2b4tM91a1EYnrgmEfpL4eGsG9DCiz7kjG
 
 -- Dumped from database version 15.20 (Debian 15.20-1.pgdg12+1)
 -- Dumped by pg_dump version 15.20 (Homebrew)
@@ -198,6 +198,32 @@ BEGIN
     END IF;
     PERFORM fn_auth_event(CASE WHEN p_active THEN 'USER_ACTIVATE' ELSE 'USER_DEACTIVATE' END, p_user_id, v_admin, NULL, NULL, NULL);
 END $$;
+
+
+--
+-- Name: fn_admin_staff_choices(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.fn_admin_staff_choices() RETURNS TABLE(staff_id integer, staff_name text, department text, staff_role text, linked_user_id bigint)
+    LANGUAGE plpgsql STABLE SECURITY DEFINER
+    SET search_path TO 'pg_catalog', 'public', 'pg_temp'
+    AS $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM fn_app_session_user() u WHERE u.role = 'ADMIN') THEN
+        RAISE EXCEPTION '관리자만' USING ERRCODE = 'insufficient_privilege';
+    END IF;
+    RETURN QUERY
+        SELECT s.staff_id, s.staff_name::text, s.department::text, s.role::text, u.user_id
+        FROM staff s LEFT JOIN app_users u ON u.staff_id = s.staff_id
+        ORDER BY s.staff_name, s.staff_id;
+END $$;
+
+
+--
+-- Name: FUNCTION fn_admin_staff_choices(); Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON FUNCTION public.fn_admin_staff_choices() IS 'V058 새 사용자·사용자 수정 화면의 직원 고르기(ADMIN 세션만)';
 
 
 --
@@ -7086,6 +7112,14 @@ GRANT ALL ON FUNCTION public.fn_admin_set_active(p_user_id bigint, p_active bool
 
 
 --
+-- Name: FUNCTION fn_admin_staff_choices(); Type: ACL; Schema: public; Owner: -
+--
+
+REVOKE ALL ON FUNCTION public.fn_admin_staff_choices() FROM PUBLIC;
+GRANT ALL ON FUNCTION public.fn_admin_staff_choices() TO svc_api;
+
+
+--
 -- Name: FUNCTION fn_admin_target_flags(p_user_id bigint); Type: ACL; Schema: public; Owner: -
 --
 
@@ -10279,5 +10313,5 @@ GRANT SELECT ON TABLE public.vw_priority_vulnerabilities TO svc_dashboard;
 -- PostgreSQL database dump complete
 --
 
-\unrestrict ZYBtmAI1ph8DZ4ojj0YeZHwdL6aT1oxb9m8gBxlfSoTIhBeDmiK2b4Viyyt5Lbo
+\unrestrict deVTnhcgPP2s2aEcdvbluxsMGGRupw2b4tM91a1EYnrgmEfpL4eGsG9DCiz7kjG
 

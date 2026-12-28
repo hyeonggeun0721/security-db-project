@@ -70,7 +70,10 @@ def _call(request: Request, s: Session, sql: str, args: tuple):
     except psycopg.errors.UniqueViolation as e:
         msg = _CONSTRAINT_MSG.get(e.diag.constraint_name or "", "이미 있는 아이디입니다.")
         raise ApiError(409, "conflict", msg) from None
-    except psycopg.errors.ForeignKeyViolation:
+    except psycopg.errors.ForeignKeyViolation as e:
+        # 2-6A: 외래 키가 둘(부서·직원) — 제약 이름으로 나눠 알려 준다
+        if (e.diag.constraint_name or "") == "fk_app_users_staff":
+            raise ApiError(400, "invalid_staff", "없는 직원 번호입니다.") from None
         raise ApiError(400, "invalid_department", "없는 부서입니다.") from None
     except psycopg.errors.CheckViolation as e:
         name = e.diag.constraint_name

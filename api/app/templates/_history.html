@@ -21,9 +21,12 @@
     <td>{{ h.occurred_at|kst }}</td>
     <td>{{ h.actor.display_name if h.actor and h.actor.display_name else '자동' }}</td>
     <td>{{ label(ACTION, h.action) }}</td>
-    <td>{{ label(STATE, h.from_state) }} → {{ label(STATE, h.to_state) }}</td>
-    <td>{% if h.to_assignee or h.from_assignee %}{{ (h.from_assignee.display_name if h.from_assignee else '—') }} → {{ (h.to_assignee.display_name if h.to_assignee else '—') }}{% else %}—{% endif %}</td>
-    <td class="desc">{% if h.reason_code %}{{ label(REASON, h.reason_code) }}{% endif %}{% if h.accepted_until %} · {{ h.accepted_until|kdate }}까지{% endif %}{% if h.duplicate_of %} · 원본 #{{ h.duplicate_of }}{% endif %}{% if h.note %}{% if h.reason_code or h.accepted_until or h.duplicate_of %}<br>{% endif %}{{ h.note }}{% endif %}</td>
+    {#- 2-6A: 바뀌지 않은 값은 화살표 없이 한 번만(예: '조치 중 → 조치 중' 대신 '조치 중') #}
+    <td>{% if h.from_state and h.from_state != h.to_state %}{{ label(STATE, h.from_state) }} → {% endif %}{{ label(STATE, h.to_state) }}</td>
+    {% set fa = h.from_assignee.display_name if h.from_assignee else none %}{% set ta = h.to_assignee.display_name if h.to_assignee else none %}
+    <td>{% if (h.from_assignee.user_id if h.from_assignee else none) == (h.to_assignee.user_id if h.to_assignee else none) %}{{ ta or '—' }}{% else %}{{ fa or '—' }} → {{ ta or '—' }}{% endif %}</td>
+    {% set bits = [label(REASON, h.reason_code) if h.reason_code else '', (h.accepted_until|kdate ~ '까지') if h.accepted_until else '', ('원본 #' ~ h.duplicate_of) if h.duplicate_of else ''] %}
+    <td class="desc">{{ bits|select|join(' · ') }}{% if h.note %}{% if bits|select|list %}<br>{% endif %}{{ h.note }}{% endif %}</td>
   </tr>
   {% endfor %}
   </tbody>
