@@ -86,7 +86,7 @@ _최종 갱신: 2026-12-28 14:05 KST (2-5: 종료 확인 회차 기준·잠금 �
 
 ### 5. 테스트 · CI
 - pytest **599개**(`run_tests.sh`) — **2-5 `tests/test_cycle_lock_db.py` 7개**(회차 규칙·재현 교착·동시 반복)·**`tests/test_api_web_pages.py` 20개**(역할별 화면·폼 흐름·확인 화면·두 번 누르기·버전 충돌 입력 보존·XSS·부서 담당자 주소 바꾸기·재확인 화면/JSON·잠금·CSRF·응답 시간)·**실제 브라우저 `tests/test_api_web_browser.py` 4개**, **2-4 `tests/test_vuln_cases_db.py` 36개**(4역할 × 10동작 × 5상태 표·이벤트 규칙 회귀·재발견·기한·EPSS 0.9499/0.95·줄이기만·KST 자정·적용 전 항목·만료·요약·svc_deadline)·**`tests/test_api_vulns.py` 9개**(흐름·오류·위험 수용 날짜·필터·집계 범위·동시·잡 스크립트), 2-3 `tests/test_event_cases_db.py` 35개(4역할 × 10동작 × 5상태 표·HIGH 규칙·재배정 우회·동시·재전송·담당자 변경·중복 순환·상태 동기화·합성 생성 회귀·감사)·**`tests/test_api_cases.py` 9개**·`tests/test_db_target_guard.py` 5개, **실제 브라우저 `tests/test_api_browser.py` 2개**(Playwright Chromium, 2-2 수정), 2-1 `tests/test_app_auth.py` 88개, 2-2A `tests/test_auth_db.py` 130개(V052 9개 포함), **2-2B `tests/test_api.py` 39개**(로그인·잠금·만료·세션 고정·2단계 우회·코드 재사용·역할 4종 × API 표·IDOR·IP·CSRF·Host·크기·SQL 주입·오류 내용·동시 요청·pg_stat_activity·첫 관리자 스크립트, API 전용 스크래치 DB `security_db_pytest_api`).
-- CI(`migrate-check.yml`, 매 push): 자체 DB 이미지 빌드 → 워커 이미지 빌드 + 점검(`ci_worker_smoke.sh`) → **API 이미지 빌드** → **pip-audit**(API lock 은 실패 처리, 워커 lock 은 경고) → 빈 DB 에 V001~최신 → `미적용 0 · drift 0` → **API 컨테이너 스모크(`ci_api_smoke.sh`)** → pytest(브라우저 시험용 Chromium 설치 포함). 최근 성공 run 52130894457(`cdc6912`, 2-4) — 568 passed, 스모크 통과, pip-audit API 0건·워커 1건(pillow, 경고).
+- CI(`migrate-check.yml`, 매 push): 자체 DB 이미지 빌드 → 워커 이미지 빌드 + 점검(`ci_worker_smoke.sh`) → **API 이미지 빌드** → **pip-audit**(API lock 은 실패 처리, 워커 lock 은 경고) → 빈 DB 에 V001~최신 → `미적용 0 · drift 0` → **API 컨테이너 스모크(`ci_api_smoke.sh`)** → pytest(브라우저 시험용 Chromium 설치 포함). 최근 성공 run 52227679051(`3e59741`, 2-5B) — 599 passed, 스모크 통과, pip-audit API 0건·워커 1건(pillow, 경고).
 - CI·pytest 가 대신하지 않는 검증: `RUN_ORDER.md` 「CI 에서 빠지는 검증」.
 
 ### 6. 완료된 기능 (누적)
@@ -212,6 +212,10 @@ _최종 갱신: 2026-12-28 14:05 KST (2-5: 종료 확인 회차 기준·잠금 �
   검증절 svc_auth t·svc_api f, 재확인 4함수, 화면용 함수 EXECUTE t ×5, 남은 재확인 표시 0, 체인 0 → api 이미지 다시 빌드·`api` 만 재시작(healthy) →
   로그인 없이 확인: `/healthz` 200·`/login` 200·`/todo`·`/events`·`/admin/users` → 303 `/login`·CSS 200·CSP 같음·API 로그 오류 0 → healthcheck FAIL 0(7 OK + jobs SKIP) → 바깥 감시 4개 OK → **최신 시점 드릴 exit 0, RTO 2.1초, RPO≈126초** → 스키마 덤프.
 - 실수 하나: 백업 전에 `pgbackrest_diff` 를 scheduler 컨테이너에서 불러 exit 127 기록 1행(그 컨테이너엔 pgBackRest 없음). 바로 backup 컨테이너에서 다시 돌려 exit 0. 알림 없음.
+
+#### CI
+- run **52227679051**(`3e59741`) **성공**, 6분 59초(04:55:37Z~05:02:36Z) — pytest **599 passed**, 빈 DB 에 V001~V057 재현(57 · 0 · 0), API 컨테이너 스모크 통과,
+  pip-audit API lock 0건 · 워커 lock 1건(pillow, 경고 — 그대로).
 
 #### 남은 것
 - 사용자가 직접: 시험용 분석가·부서 담당자 계정을 화면에서 만들고, 데모 이벤트 하나를 처음부터 종료까지 — 최종 보고에 순서.
