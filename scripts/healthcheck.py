@@ -18,8 +18,9 @@ healthcheck.py — security_db 운영 헬스체크 + 실패 알림 (launchd 30�
                                                                       (HEALTHCHECK_MODE=container, 스케줄러 컨테이너)
   wal_archive  pg_stat_archiver: 가장 최근 보관 시도가 실패가 아니고, 보관이 밀려 있지 않음 (container 모드, 1-4)
   extension    SELECT '[1,2,3]'::vector 성공 (DB 접속 실패도 FAIL) — 0-1 장애를 바로 잡는 점검
-  fresh_sim    [SIM] 이벤트 최신 detected_at 2h 이내          (synth unload 면 SKIP)
-  fresh_match  event_threat_matches 최신 matched_at 2h 이내    (synth/threatlink unload 면 SKIP)
+  fresh_match  임베딩(유사 사례 매칭의 첫 단계)이 안 된 이벤트가 들어온 지 30분 넘게 남아 있지 않음
+               (threatlink unload 면 SKIP). 3-1: 합성 생성(synth)을 멈춰 새 이벤트가 없는 것이 정상이 됐다 —
+               예전 "최신 matched_at 2h 이내"는 새 이벤트가 없으면 거짓 실패였다. 새 이벤트가 들어왔는데 처리가 멈추면 FAIL
   fresh_epss   nvd_cve_details.epss_model_date 2일 이내
   audit_chain  fn_verify_audit_chain() 결과 0행
 
@@ -30,7 +31,7 @@ healthcheck.py — security_db 운영 헬스체크 + 실패 알림 (launchd 30�
 ■ 잠자기(sleep) 유예
   노트북이 잠들면 launchd 주기 잡도 멈췄다가 깨어날 때 밀린 실행을 한다. 그래서 정상 운영이던
   2026-11-12 ~ 11-26 에도 [SIM] 이벤트 간격이 2h 를 넘은 경우가 수십 번 있었다(최대 15h).
-  시간 기준 항목(backup 나이, fresh_sim, fresh_match)은 깨어난 지 WAKE_GRACE 미만이면
+  시간 기준 항목(backup 나이, fresh_match)은 깨어난 지 WAKE_GRACE 미만이면
   FAIL 대신 SKIP 한다. 깨어난 시각은 macOS sysctl kern.waketime/boottime 로 얻는다.
   container 모드(1-6)는 맥의 sysctl 이 안 보여 job_runs 의 공백(15분 이상 아무 잡도 안 끝남)으로 재개 시각을 보고,
   유예 60분 동안 jobs 의 '오래됨' 도 SKIP 한다(scripts/catchup.sh 가 밀린 일일 잡을 채우는 시간). 실패·기록 없음은 유예 없음.
@@ -69,7 +70,7 @@ DB_NAME = os.environ.get("PGDATABASE", "security_db")
 # 잡 전용 최소권한 role(V039). 없으면 libpq 기본(PGUSER/OS 사용자) — 비밀번호는 PGPASSFILE(secrets/pgpass)
 DB_USER = os.environ.get("HEALTHCHECK_DB_USER") or None
 
-JOBS = ("backup", "synth", "threatlink", "alertpoll", "epsssync", "auditverify")
+JOBS = ("backup", "threatlink", "alertpoll", "epsssync", "auditverify")   # 3-1: synth 는 멈춤(launchd 모드도 보지 않음)
 LABEL_PREFIX = "com.security-db."
 
 # launchd(맥, 기본) | container(스케줄러 컨테이너 — launchd 대신 job_runs 로 잡 상태를 본다)
@@ -78,7 +79,6 @@ MODE = os.environ.get("HEALTHCHECK_MODE", "launchd").strip().lower()
 JOB_PERIODS = {
     "alertpoll": dt.timedelta(minutes=2),
     "threatlink": dt.timedelta(minutes=10),
-    "synth": dt.timedelta(minutes=25),
     "healthcheck": dt.timedelta(minutes=30),
     "refresh_risk": dt.timedelta(hours=1),
     "archive_audit": dt.timedelta(days=1),
@@ -110,11 +110,9 @@ EXIT_AGNOSTIC_JOBS = {"healthcheck"}
 BACKUP_MAX_AGE = dt.timedelta(hours=26)
 # 백업이 '시작'만 찍히고 '종료'가 없으면 실패로 보되, 시작 후 이 시간 안이면 진행 중으로 본다(평소 5초 내외)
 BACKUP_IN_PROGRESS = dt.timedelta(minutes=15)
-# synth 25분 주기 -> 4회 연속 누락이면 이상
-SIM_MAX_AGE = dt.timedelta(hours=2)
-# threatlink 10분 주기. 새 [SIM] 이벤트는 전부 PAST_EVENT 매칭이 생긴다
-# (2026-11-12~11-26 SIM 622건 중 622건 매칭) -> synth 와 같은 기준
-MATCH_MAX_AGE = dt.timedelta(hours=2)
+# threatlink 10분 주기 — 들어온 이벤트(V061 ingested_at)가 30분(3번) 넘게 임베딩 안 된 채 남으면 처리가 멈춘 것.
+# 새 이벤트가 없으면(3-1 합성 중지 뒤 보통) 남은 것이 0 이라 OK — 거짓 실패도, 진짜 고장을 가리는 일도 없다.
+MATCH_PENDING_MAX = dt.timedelta(minutes=30)
 # FIRST 가 EPSS 를 매일 발행, epsssync 매일 05:00 -> 하루 밀림까지 허용
 EPSS_MAX_AGE_DAYS = 2
 # 깨어난 직후 밀린 잡을 돌릴 시간 — launchd 30분. container 는 catchup.sh(10분 주기)가 밀린 일일 잡을 채우는 시간까지 60분(1-6).
@@ -421,25 +419,34 @@ def eval_epss(model_date, today):
     return CheckResult("fresh_epss", "FAIL", f"epss_model_date={model_date} ({days}일 전, 기준 {EPSS_MAX_AGE_DAYS}일)")
 
 
+def eval_match_pending(n_stale, oldest_age, n_recent, awake_for=None):
+    """임베딩 안 된 이벤트: 들어온 지 MATCH_PENDING_MAX 넘은 것(n_stale)이 있으면 FAIL(깨어난 직후면 SKIP)."""
+    if n_stale == 0:
+        return CheckResult("fresh_match", "OK",
+                           f"처리 대기 {n_recent}건(모두 {fmt_td(MATCH_PENDING_MAX)} 안)" if n_recent else "처리 대기 0건")
+    msg = f"임베딩 안 된 이벤트 {n_stale}건이 {fmt_td(oldest_age)} 동안 남음 (기준 {fmt_td(MATCH_PENDING_MAX)})"
+    if in_wake_grace(awake_for):
+        return CheckResult("fresh_match", "SKIP", f"{msg}이지만 깨어난 지 {fmt_td(awake_for)} — 밀린 잡 대기")
+    return CheckResult("fresh_match", "FAIL", msg)
+
+
 def check_freshness(conn, conn_err, jobs, now, awake_for):
     out = []
-    specs = [
-        ("fresh_sim", ("synth",), SIM_MAX_AGE,
-         "SELECT max(detected_at) FROM security_events WHERE description LIKE '[SIM]%'"),
-        ("fresh_match", ("synth", "threatlink"), MATCH_MAX_AGE,
-         "SELECT max(matched_at) FROM event_threat_matches"),
-    ]
-    for name, needs, max_age, sql in specs:
-        unloaded = [j for j in needs if j not in jobs]
-        if unloaded:
-            out.append(CheckResult(name, "SKIP", f"{', '.join(unloaded)} 잡 unload 상태"))
-        elif conn is None:
-            out.append(CheckResult(name, "FAIL", f"DB 접속 실패: {conn_err}"))
-        else:
-            try:
-                out.append(eval_freshness(name, _query(conn, sql), now, max_age, awake_for))
-            except Exception as e:
-                out.append(_db_fail(name, conn, e))
+    if "threatlink" not in jobs:
+        out.append(CheckResult("fresh_match", "SKIP", "threatlink 잡 unload 상태"))
+    elif conn is None:
+        out.append(CheckResult("fresh_match", "FAIL", f"DB 접속 실패: {conn_err}"))
+    else:
+        try:
+            with conn.cursor() as cur:
+                cur.execute("SELECT count(*) FILTER (WHERE ingested_at < %s), "
+                            "       %s - min(ingested_at) FILTER (WHERE ingested_at < %s), count(*) "
+                            "FROM security_events WHERE description IS NOT NULL AND embedding IS NULL",
+                            (now - MATCH_PENDING_MAX, now, now - MATCH_PENDING_MAX))
+                n_stale, oldest, n_all = cur.fetchone()
+            out.append(eval_match_pending(n_stale, oldest, n_all - n_stale, awake_for))
+        except Exception as e:
+            out.append(_db_fail("fresh_match", conn, e))
     if conn is None:
         out.append(CheckResult("fresh_epss", "FAIL", f"DB 접속 실패: {conn_err}"))
     else:

@@ -118,12 +118,23 @@ def test_backup_zero_bytes_not_skipped_by_wake_grace(tmp_path):
 # ---------------------------------------------------------------------------
 def test_freshness_thresholds():
     two_h = dt.timedelta(hours=2)
-    assert hc.eval_freshness("fresh_sim", NOW - dt.timedelta(minutes=119), NOW, two_h).status == "OK"
-    assert hc.eval_freshness("fresh_sim", NOW - dt.timedelta(minutes=121), NOW, two_h).status == "FAIL"
-    assert hc.eval_freshness("fresh_sim", None, NOW, two_h).status == "FAIL"
+    assert hc.eval_freshness("x", NOW - dt.timedelta(minutes=119), NOW, two_h).status == "OK"
+    assert hc.eval_freshness("x", NOW - dt.timedelta(minutes=121), NOW, two_h).status == "FAIL"
+    assert hc.eval_freshness("x", None, NOW, two_h).status == "FAIL"
     stale = NOW - dt.timedelta(hours=10)
-    assert hc.eval_freshness("fresh_sim", stale, NOW, two_h, dt.timedelta(minutes=10)).status == "SKIP"
-    assert hc.eval_freshness("fresh_sim", stale, NOW, two_h, dt.timedelta(minutes=31)).status == "FAIL"
+    assert hc.eval_freshness("x", stale, NOW, two_h, dt.timedelta(minutes=10)).status == "SKIP"
+    assert hc.eval_freshness("x", stale, NOW, two_h, dt.timedelta(minutes=31)).status == "FAIL"
+
+
+def test_match_pending_no_false_fail_and_no_hidden_breakdown():
+    """3-1: 새 이벤트가 없으면 OK(합성 중지 뒤 거짓 실패 없음). 들어온 지 30분 넘게 임베딩 안 된 것이 있으면 FAIL."""
+    assert hc.eval_match_pending(0, None, 0).status == "OK"                       # 새 이벤트 없음
+    assert hc.eval_match_pending(0, None, 3).status == "OK"                       # 막 들어온 것만(30분 안)
+    r = hc.eval_match_pending(2, dt.timedelta(hours=3), 0)
+    assert r.status == "FAIL" and "2건" in r.reason                               # 처리가 멈춤
+    assert hc.eval_match_pending(2, dt.timedelta(hours=3), 0, dt.timedelta(minutes=10)).status == "SKIP"   # 깨어난 직후
+    assert "synth" not in hc.JOBS and "synth" not in hc.JOB_PERIODS
+    assert not hasattr(hc, "SIM_MAX_AGE")
 
 
 def test_epss_threshold():
@@ -135,20 +146,22 @@ def test_epss_threshold():
 
 def test_launchctl_parse_and_check():
     text = "PID\tStatus\tLabel\n" + "\n".join(
-        f"-\t{'1' if j == 'synth' else '0'}\tcom.security-db.{j}" for j in hc.JOBS if j != "epsssync"
+        f"-\t{'1' if j == 'threatlink' else '0'}\tcom.security-db.{j}" for j in hc.JOBS if j != "epsssync"
     ) + "\n123\t0\tcom.apple.something\n-\t0\tcom.security-db.healthcheck\n"
     jobs = hc.parse_launchctl(text)
-    assert "something" not in jobs and jobs["synth"] == "1"
+    assert "something" not in jobs and jobs["threatlink"] == "1"
     r = hc.check_launchd(jobs)
-    assert r.status == "FAIL" and "epsssync" in r.reason and "synth=exit 1" in r.reason
+    assert r.status == "FAIL" and "epsssync" in r.reason and "threatlink=exit 1" in r.reason
     assert hc.check_launchd({j: "0" for j in hc.JOBS}).status == "OK"
 
 
-def test_freshness_skipped_when_synth_unloaded():
-    jobs = {j: "0" for j in hc.JOBS if j != "synth"}
+def test_freshness_skipped_when_threatlink_unloaded():
+    jobs = {j: "0" for j in hc.JOBS if j != "threatlink"}
     res = {r.name: r for r in hc.check_freshness(None, "down", jobs, NOW, None)}
-    assert res["fresh_sim"].status == "SKIP" and res["fresh_match"].status == "SKIP"
+    assert "fresh_sim" not in res and res["fresh_match"].status == "SKIP"
     assert res["fresh_epss"].status == "FAIL"          # DB 접속 실패는 FAIL
+    res = {r.name: r for r in hc.check_freshness(None, "down", {j: "0" for j in hc.JOBS}, NOW, None)}
+    assert res["fresh_match"].status == "FAIL"         # threatlink 가 있는데 DB 를 못 보면 FAIL
 
 
 def test_extension_fail_without_db_and_on_vector_error():

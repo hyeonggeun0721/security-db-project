@@ -6,8 +6,8 @@
 # min   hour dom mon dow  command
 */2     *    *   *   *    /app/scripts/run_job.sh alertpoll
 */10    *    *   *   *    /app/scripts/run_job.sh threatlink
-# synth: launchd 는 1500초(25분) 간격. cron 으로는 :00 :25 :50 (25·25·10분 간격, 시간당 3회)이 가장 가까운 근사
-*/25    *    *   *   *    /app/scripts/run_job.sh synth
+# synth(합성 이벤트 생성)는 3-1(2026-12-28)부터 멈춤 — 스크립트·계정은 남김. 손으로 한 번 만들기·다시 켜기는
+#   sql/RUN_ORDER.md 「데이터 출처 (3-1)」. 다시 켤 때는 healthcheck.JOB_PERIODS 에도 synth 를 되돌린다.
 */30    *    *   *   *    /app/scripts/run_job.sh healthcheck
 # 위험도 매트뷰 갱신 — pg_cron 이 없어 그동안 스케줄이 없었다. 정각 혼잡을 피해 매시 05분
 5       *    *   *   *    /app/scripts/run_job.sh refresh_risk
