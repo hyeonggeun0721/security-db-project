@@ -1,0 +1,25 @@
+{% extends "base.html" %}
+{% from "_macros.html" import sev, state %}
+{% from "_actions.html" import actions with context %}
+{% from "_history.html" import history %}
+{% block title %}이벤트 #{{ d.event_id }} · security_db{% endblock %}
+{% block content %}
+{% set c = d.case %}
+<p><a href="/events">← 이벤트 목록</a></p>
+<h1>이벤트 #{{ d.event_id }} {{ sev(d.severity) }} {% if c %}{{ state(c.state) }}{% endif %}</h1>
+<dl class="facts">
+  <dt>종류</dt><dd>{{ d.event_type }}</dd>
+  <dt>탐지</dt><dd>{{ d.detected_at|kst }}</dd>
+  <dt>자산</dt><dd>{{ d.asset_name }} (#{{ d.asset_id }}) · {{ d.department }}{% if asset and asset.ip_address %} · {{ asset.ip_address }}{% endif %}{% if asset %} · 중요도 {{ asset.importance_level }}{% endif %}</dd>
+  <dt>담당</dt><dd>{{ c.assignee.display_name if c and c.assignee else '—' }}</dd>
+  <dt>기한</dt><dd>{% set dl = c.deadline if c else none %}{% if not dl %}기한 없음{% elif dl.overdue %}<span class="due over">⚠ 초과 · {{ dl.due_at|kst }}</span>{% elif dl.due_soon %}<span class="due soon">⏰ 임박 · {{ dl.due_at|kst }}</span>{% else %}{{ dl.due_at|kst }}{% endif %}{% if dl %} (기준 {{ label(SEVERITY_PLAIN, dl.basis_severity) }}{% if dl.met is not none %} · {{ '기한 안에 종료' if dl.met else '기한 넘겨 종료' }}{% endif %}){% endif %}</dd>
+  {% if c and c.state == 'PENDING_REVIEW' %}<dt>확인 대기</dt><dd>{{ label(REVIEW_KIND, c.review_kind) }}{% if c.proposed_reason %} · {{ label(REASON, c.proposed_reason) }}{% endif %}{% if c.proposed_by %} · 제안 {{ c.proposed_by.display_name }}{% endif %}</dd>{% endif %}
+  {% if c and c.state == 'CLOSED' %}<dt>종료</dt><dd>{{ c.closed_at|kst }} · {{ label(REASON, c.close_reason) }}{% if c.closed_by %} · {{ c.closed_by.display_name }}{% endif %}{% if c.duplicate_of %} · 원본 <a href="/events/{{ c.duplicate_of }}">#{{ c.duplicate_of }}</a>{% endif %}</dd>{% endif %}
+</dl>
+<h2>내용</h2>
+<p class="text">{{ d.description or '—' }}</p>
+
+{% if blocked %}<div class="notice" role="note"><p><strong>ⓘ 지금 못 하는 것</strong></p><ul>{% for b in blocked %}<li>{{ b }}</li>{% endfor %}</ul></div>{% endif %}
+{% if c %}{{ actions('event', '/events/' ~ d.event_id ~ '/act', c, d.allowed_actions or [], keep, request_id, assignable) }}{% endif %}
+{{ history(d.history, d.responses) }}
+{% endblock %}

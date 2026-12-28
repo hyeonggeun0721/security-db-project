@@ -1,0 +1,59 @@
+{% macro sev(s) %}<span class="sev sev-{{ (s or '')|lower }}">{{ label(SEVERITY, s) }}</span>{% endmacro %}
+{% macro state(s) %}<span class="state st-{{ (s or '')|lower }}">{{ label(STATE, s) }}</span>{% endmacro %}
+{% macro ev_due(i) -%}
+  {%- if not i.has_deadline %}<span class="muted">기한 없음</span>
+  {%- elif i.overdue %}<span class="due over">⚠ 초과 · {{ i.due_at|kst }}</span>
+  {%- elif i.due_soon %}<span class="due soon">⏰ 임박 · {{ i.due_at|kst }}</span>
+  {%- elif i.case_state == 'CLOSED' %}<span class="muted">종료됨</span>
+  {%- else %}{{ i.due_at|kst }}{% endif -%}
+{%- endmacro %}
+{% macro vu_due(i) -%}
+  {%- if i.state == 'CLOSED' %}<span class="muted">종료됨{% if i.accepted_until %} · 수용 {{ i.accepted_until|kdate }}까지{% endif %}</span>
+  {%- elif i.overdue %}<span class="due over">⚠ 초과 · {{ i.due_date|kdate }}</span>
+  {%- elif i.due_soon %}<span class="due soon">⏰ 임박 · {{ i.due_date|kdate }}</span>
+  {%- elif i.due_date %}{{ i.due_date|kdate }}{% else %}<span class="muted">기한 없음</span>{% endif -%}
+{%- endmacro %}
+{% macro ev_table(items, caption, show_desc=true) %}
+<div class="scroll"><table>
+  <caption class="sr">{{ caption }}</caption>
+  <thead><tr><th scope="col">번호</th><th scope="col">심각도</th><th scope="col">상태</th><th scope="col">기한</th><th scope="col">자산·부서</th><th scope="col">담당</th>{% if show_desc %}<th scope="col">내용</th>{% endif %}</tr></thead>
+  <tbody>
+  {% for i in items %}
+  <tr>
+    <td><a href="/events/{{ i.event_id }}">#{{ i.event_id }}</a></td>
+    <td>{{ sev(i.severity) }}</td>
+    <td>{{ state(i.case_state) }}</td>
+    <td>{{ ev_due(i) }}</td>
+    <td>{{ i.asset_name }}<br><span class="muted">{{ i.department }}</span></td>
+    <td>{{ i.assignee_name or (i.assignee.display_name if i.assignee else none) or '—' }}</td>
+    {% if show_desc %}<td class="desc">{{ i.event_type }} · {{ (i.description or '')|truncate(80) }}</td>{% endif %}
+  </tr>
+  {% endfor %}
+  </tbody>
+</table></div>
+{% endmacro %}
+{% macro vu_table(items, caption) %}
+<div class="scroll"><table>
+  <caption class="sr">{{ caption }}</caption>
+  <thead><tr><th scope="col">취약점</th><th scope="col">심각도</th><th scope="col">상태</th><th scope="col">기한</th><th scope="col">자산·부서</th><th scope="col">담당</th></tr></thead>
+  <tbody>
+  {% for i in items %}
+  <tr>
+    <td><a href="/vulns/{{ i.asset_id }}/{{ i.vuln_id }}">{{ i.cve_id or i.finding_ref or ('#' ~ i.vuln_id) }}</a></td>
+    <td>{{ sev(i.severity) }}</td>
+    <td>{{ state(i.state) }}</td>
+    <td>{{ vu_due(i) }}</td>
+    <td>{{ i.asset_name }}<br><span class="muted">{{ i.department }}</span></td>
+    <td>{{ i.assignee_name or (i.assignee.display_name if i.assignee else none) or '—' }}</td>
+  </tr>
+  {% endfor %}
+  </tbody>
+</table></div>
+{% endmacro %}
+{% macro pager(base, f, page, pages, total, qs) %}
+<nav class="pager" aria-label="쪽 넘기기">
+  <span>모두 {{ total }}건 · {{ page }}/{{ pages }}쪽</span>
+  {% if page > 1 %}<a href="{{ base }}{{ qs(f, page=page-1) }}" rel="prev">← 이전</a>{% endif %}
+  {% if page < pages %}<a href="{{ base }}{{ qs(f, page=page+1) }}" rel="next">다음 →</a>{% endif %}
+</nav>
+{% endmacro %}

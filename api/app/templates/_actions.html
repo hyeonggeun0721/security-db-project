@@ -1,0 +1,129 @@
+{# 상세 화면의 동작 폼. allowed 에 있는 동작만 그린다. keep 은 오류 뒤 사용자가 입력한 값(같은 동작일 때만 되살림). #}
+{% macro actions(kind, post, case, allowed, keep, request_id, assignable, proposed_reason=none, accept_min=none, accept_max=none) %}
+{% set k = keep if keep and keep.action else {} %}
+{% macro v(action, field) %}{% if k and k.action == action %}{{ k[field] }}{% endif %}{% endmacro %}
+{% macro head(action) %}<input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="action" value="{{ action }}"><input type="hidden" name="version" value="{{ case.version }}">{% endmacro %}
+<section aria-labelledby="h-act" class="actions">
+<h2 id="h-act">할 수 있는 일</h2>
+{% if not allowed %}<p class="empty">지금 할 수 있는 동작이 없습니다.</p>{% endif %}
+
+{% if 'CLAIM' in allowed or 'START' in allowed %}
+<div class="row-buttons">
+{% if 'CLAIM' in allowed %}<form method="post" action="{{ post }}">{{ head('CLAIM') }}<button type="submit">스스로 맡기</button></form>{% endif %}
+{% if 'START' in allowed %}<form method="post" action="{{ post }}">{{ head('START') }}<button type="submit">조치 시작</button></form>{% endif %}
+</div>
+{% endif %}
+
+{% if 'RESPOND' in allowed %}
+<form method="post" action="{{ post }}" class="card wide">
+  {{ head('RESPOND') }}<input type="hidden" name="request_id" value="{{ (k.request_id if k and k.action == 'RESPOND' and k.request_id) or request_id }}">
+  <h3>조치 등록</h3>
+  <label for="f-respond">한 일(2000자까지)</label>
+  <textarea id="f-respond" name="action_taken" rows="4" maxlength="2000" required>{{ v('RESPOND', 'action_taken') }}</textarea>
+  <button type="submit">조치 등록</button>
+  <p class="hint">같은 화면에서 두 번 눌러도 한 번만 등록됩니다.</p>
+</form>
+{% endif %}
+
+{% if 'REQUEST_REVIEW' in allowed %}
+<form method="post" action="{{ post }}" class="card wide">
+  {{ head('REQUEST_REVIEW') }}
+  <h3>완료 요청</h3>
+  <label for="f-rr">남길 말(선택)</label>
+  <textarea id="f-rr" name="note" rows="2" maxlength="2000">{{ v('REQUEST_REVIEW', 'note') }}</textarea>
+  <button type="submit">완료 요청</button>
+</form>
+{% endif %}
+
+{% if 'ASSIGN' in allowed %}
+<form method="post" action="{{ post }}" class="card wide">
+  {{ head('ASSIGN') }}
+  <h3>{{ '재배정' if case.assignee else '배정' }}</h3>
+  <label for="f-as">담당자</label>
+  <select id="f-as" name="assignee_user_id" required>
+    <option value="">고르세요</option>
+    {% for u in assignable %}<option value="{{ u.user_id }}"{% if v('ASSIGN','assignee_user_id') == u.user_id|string %} selected{% endif %}>{{ u.display_name }} ({{ label(ROLE, u.role) }})</option>{% endfor %}
+  </select>
+  <label for="f-as-note">남길 말(선택)</label>
+  <textarea id="f-as-note" name="note" rows="2" maxlength="2000">{{ v('ASSIGN', 'note') }}</textarea>
+  <button type="submit">배정</button>
+</form>
+{% endif %}
+
+{% if 'PROPOSE_CLOSE' in allowed %}
+<form method="post" action="{{ post }}" class="card wide">
+  {{ head('PROPOSE_CLOSE') }}
+  <h3>종료 제안(다른 사람이 확인)</h3>
+  <label for="f-pc-r">사유</label>
+  <select id="f-pc-r" name="reason" required>
+    <option value="">고르세요</option>
+    {% for r in (['FALSE_POSITIVE','DUPLICATE','RISK_ACCEPTED'] if kind == 'event' else ['FALSE_POSITIVE','RISK_ACCEPTED']) %}<option value="{{ r }}"{% if v('PROPOSE_CLOSE','reason') == r %} selected{% endif %}>{{ REASON[r] }}</option>{% endfor %}
+  </select>
+  {% if kind == 'event' %}<label for="f-pc-d">원본 이벤트 번호(중복일 때만)</label>
+  <input id="f-pc-d" name="duplicate_of" inputmode="numeric" pattern="[0-9]*" maxlength="10" value="{{ v('PROPOSE_CLOSE','duplicate_of') }}">{% endif %}
+  <label for="f-pc-n">근거(필수)</label>
+  <textarea id="f-pc-n" name="note" rows="3" maxlength="2000" required>{{ v('PROPOSE_CLOSE', 'note') }}</textarea>
+  <button type="submit">종료 제안</button>
+</form>
+{% endif %}
+
+{% if 'CLOSE' in allowed %}
+<form method="post" action="{{ post }}" class="card wide">
+  {{ head('CLOSE') }}
+  <h3>종료(확인)</h3>
+  <p>{{ label(REVIEW_KIND, case.review_kind) }}{% if case.proposed_reason %} · 제안 사유: {{ label(REASON, case.proposed_reason) }}{% endif %}</p>
+  {% if kind == 'vuln' and proposed_reason == 'RISK_ACCEPTED' %}
+  <label for="f-cl-u">위험 수용 끝나는 날(내일 ~ 90일, 지나면 자동으로 다시 열림)</label>
+  <input id="f-cl-u" type="date" name="accept_until" required min="{{ accept_min }}" max="{{ accept_max }}" value="{{ v('CLOSE','accept_until') }}">
+  {% endif %}
+  <label for="f-cl-n">남길 말(선택)</label>
+  <textarea id="f-cl-n" name="note" rows="2" maxlength="2000">{{ v('CLOSE', 'note') }}</textarea>
+  <button type="submit">종료…(확인 화면)</button>
+</form>
+{% endif %}
+
+{% if 'CLOSE_NOW' in allowed %}
+<form method="post" action="{{ post }}" class="card wide">
+  {{ head('CLOSE_NOW') }}
+  <h3>바로 종료(낮음·보통만)</h3>
+  <label for="f-cn-r">사유</label>
+  <select id="f-cn-r" name="reason" required>
+    <option value="">고르세요</option>
+    {% for r in (['FIXED','FALSE_POSITIVE','DUPLICATE','RISK_ACCEPTED'] if kind == 'event' else ['FIXED','FALSE_POSITIVE','RISK_ACCEPTED']) %}<option value="{{ r }}"{% if v('CLOSE_NOW','reason') == r %} selected{% endif %}>{{ REASON[r] }}</option>{% endfor %}
+  </select>
+  {% if kind == 'event' %}<label for="f-cn-d">원본 이벤트 번호(중복일 때만)</label>
+  <input id="f-cn-d" name="duplicate_of" inputmode="numeric" pattern="[0-9]*" maxlength="10" value="{{ v('CLOSE_NOW','duplicate_of') }}">
+  {% else %}<label for="f-cn-u">위험 수용 끝나는 날(위험 수용일 때만, 내일 ~ 90일)</label>
+  <input id="f-cn-u" type="date" name="accept_until" min="{{ accept_min }}" max="{{ accept_max }}" value="{{ v('CLOSE_NOW','accept_until') }}">{% endif %}
+  <label for="f-cn-n">근거(필수)</label>
+  <textarea id="f-cn-n" name="note" rows="3" maxlength="2000" required>{{ v('CLOSE_NOW', 'note') }}</textarea>
+  <button type="submit">바로 종료…(확인 화면)</button>
+</form>
+{% endif %}
+
+{% if 'SEND_BACK' in allowed %}
+<form method="post" action="{{ post }}" class="card wide">
+  {{ head('SEND_BACK') }}
+  <h3>돌려보내기(조치 중으로)</h3>
+  <label for="f-sb">사유(필수)</label>
+  <textarea id="f-sb" name="note" rows="2" maxlength="2000" required>{{ v('SEND_BACK', 'note') }}</textarea>
+  <button type="submit" class="secondary">돌려보내기</button>
+</form>
+{% endif %}
+
+{% if 'REOPEN' in allowed %}
+<form method="post" action="{{ post }}" class="card wide">
+  {{ head('REOPEN') }}
+  <h3>다시 열기</h3>
+  <label for="f-ro-a">담당자(선택)</label>
+  <select id="f-ro-a" name="assignee_user_id">
+    <option value="">담당자 없이(신규)</option>
+    {% for u in assignable %}<option value="{{ u.user_id }}"{% if v('REOPEN','assignee_user_id') == u.user_id|string %} selected{% endif %}>{{ u.display_name }} ({{ label(ROLE, u.role) }})</option>{% endfor %}
+  </select>
+  <label for="f-ro-n">사유(필수)</label>
+  <textarea id="f-ro-n" name="note" rows="2" maxlength="2000" required>{{ v('REOPEN', 'note') }}</textarea>
+  <button type="submit" class="secondary">다시 열기</button>
+</form>
+{% endif %}
+</section>
+{% endmacro %}

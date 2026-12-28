@@ -1,0 +1,32 @@
+{% extends "base.html" %}
+{% block title %}새 사용자 · security_db{% endblock %}
+{% block content %}
+<p><a href="/admin/users">← 사용자 목록</a></p>
+<h1>새 사용자</h1>
+<form method="post" action="/admin/users/new" class="card" autocomplete="off">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <label>아이디(영문·숫자·._@- 3~64자) <input name="login_name" value="{{ v.login_name or '' }}" required minlength="3" maxlength="64" pattern="[A-Za-z0-9._@\-]{3,64}" autocapitalize="none" spellcheck="false"></label>
+  <label>이름 <input name="display_name" value="{{ v.display_name or '' }}" required maxlength="100"></label>
+  <label>역할 <select name="role" required>
+    <option value="">고르세요</option>
+    {% for r in ['ANALYST','DEPT_USER','MANAGER','ADMIN'] %}<option value="{{ r }}"{% if v.role == r %} selected{% endif %}>{{ ROLE[r] }}</option>{% endfor %}
+  </select></label>
+  <label>부서(부서 담당자는 필수) <select name="department">
+    <option value="">없음</option>
+    {% for d in departments %}<option value="{{ d }}"{% if v.department == d %} selected{% endif %}>{{ d }}</option>{% endfor %}
+  </select></label>
+  <label>직원 번호(선택) <input name="staff_id" value="{{ v.staff_id or '' }}" inputmode="numeric" pattern="[0-9]*" maxlength="10"></label>
+  <fieldset>
+    <legend>임시 비밀번호(첫 로그인 때 바꿔야 함)</legend>
+    <label>임시 비밀번호(12자 이상) <input type="password" name="temporary_password" required minlength="12" maxlength="128" autocomplete="new-password"></label>
+    <label>한 번 더 <input type="password" name="temporary_password2" required minlength="12" maxlength="128" autocomplete="new-password"></label>
+  </fieldset>
+  <fieldset class="reauth">
+    <legend>본인 확인</legend>
+    <label>내 현재 비밀번호 <input type="password" name="current_password" required maxlength="128" autocomplete="current-password"></label>
+    <p class="hint">사용자를 만들 때마다 다시 확인합니다. 틀리면 로그인 실패와 같이 세어 5번이면 잠깁니다.</p>
+  </fieldset>
+  <button type="submit">만들기</button>
+</form>
+<p class="hint">임시 비밀번호는 저장 뒤 이 화면에 다시 나오지 않습니다. 받는 사람에게 따로 안전하게 전하세요.</p>
+{% endblock %}

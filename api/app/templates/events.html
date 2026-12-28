@@ -1,0 +1,32 @@
+{% extends "base.html" %}
+{% from "_macros.html" import ev_table, pager %}
+{% block title %}이벤트 · security_db{% endblock %}
+{% block content %}
+<h1>이벤트</h1>
+<form method="get" action="/events" class="filters" aria-label="이벤트 거르기">
+  <label>상태 <select name="state">
+    <option value="">전부</option>
+    {% for k in ['OPEN','NEW','ASSIGNED','IN_PROGRESS','PENDING_REVIEW','CLOSED'] %}<option value="{{ k }}"{% if f.state == k %} selected{% endif %}>{{ STATE[k] }}</option>{% endfor %}
+  </select></label>
+  <label>심각도 <select name="severity"><option value="">전부</option>
+    {% for k in ['CRITICAL','HIGH','MEDIUM','LOW'] %}<option value="{{ k }}"{% if f.severity == k %} selected{% endif %}>{{ SEVERITY_PLAIN[k] }}</option>{% endfor %}
+  </select></label>
+  <label>담당 <select name="assignee">
+    <option value="">전부</option><option value="me"{% if f.assignee == 'me' %} selected{% endif %}>나</option><option value="none"{% if f.assignee == 'none' %} selected{% endif %}>담당자 없음</option>
+  </select></label>
+  <label>기한 <select name="deadline"><option value="">전부</option>
+    {% for k, t in [('overdue','기한 초과'),('due_soon','임박(24시간)'),('any','기한 있음'),('none','기한 없음')] %}<option value="{{ k }}"{% if f.deadline == k %} selected{% endif %}>{{ t }}</option>{% endfor %}
+  </select></label>
+  <label>부서 <select name="department"><option value="">전부</option>
+    {% for d in departments %}<option value="{{ d }}"{% if f.department == d %} selected{% endif %}>{{ d }}</option>{% endfor %}
+  </select></label>
+  <label>자산 번호 <input name="asset_id" value="{{ f.asset_id or '' }}" inputmode="numeric" pattern="[0-9]*" maxlength="9" size="6"></label>
+  <label>합성([SIM]) <select name="sim">
+    {% for k, t in [('hide','빼기'),('show','포함'),('only','합성만')] %}<option value="{{ k }}"{% if f.sim == k %} selected{% endif %}>{{ t }}</option>{% endfor %}
+  </select></label>
+  <button type="submit">거르기</button> <a href="/events">처음 값으로</a>
+</form>
+{% if f.sim == 'hide' %}<p class="hint">합성 이벤트([SIM])는 뺐습니다(거르기의 ‘합성’에서 포함).</p>{% endif %}
+{% if out.total == 0 %}<p class="empty">조건에 맞는 이벤트가 없습니다.</p>
+{% else %}{{ ev_table(out['items'], '이벤트 목록') }}{{ pager('/events', f, out.page, pages, out.total, qs) }}{% endif %}
+{% endblock %}

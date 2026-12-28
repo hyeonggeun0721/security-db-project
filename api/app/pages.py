@@ -1,4 +1,5 @@
-"""서버 렌더링 화면(최소): 로그인, 2단계 등록(QR)·확인, 비밀번호 변경, 내 정보, API 문서(관리자). 나머지 화면은 2-5.
+"""서버 렌더링 화면: 로그인, 2단계 등록(QR)·확인, 비밀번호 변경, 내 정보(세션 목록·끊기), API 문서(관리자).
+업무 화면은 pages_work.py, 사용자 관리는 pages_admin.py(2-5).
 JavaScript 를 쓰지 않는다(CSP script-src 없음). 폼은 모두 CSRF 토큰을 싣는다."""
 from __future__ import annotations
 
@@ -49,7 +50,11 @@ def _next_url(s: Session | None) -> str:
         return "/mfa"
     if s.must_change_password:
         return "/password"
-    return "/me"
+    return "/todo"
+
+
+def redirect_to(url: str) -> RedirectResponse:
+    return _redirect(url)
 
 
 def _redirect(url: str, token: str | None = None, clear: bool = False) -> RedirectResponse:
@@ -219,7 +224,7 @@ def password_submit(request: Request, current_password: str = Form("", max_lengt
         return render(request, "password.html", {"error": "새 비밀번호 두 칸이 다릅니다."}, status=400)
     r = services.change_password(request.app.state.db, s, current_password, new_password, services.client_addr(request))
     if r.ok:
-        return _redirect("/me", token=r.token)
+        return _redirect("/me?done=password", token=r.token)
     if r.session_ended:
         return render(request, "login.html", {"error": r.message}, status=401, clear_session=True)
     return render(request, "password.html", {"error": r.message}, status=400)
@@ -228,12 +233,37 @@ def password_submit(request: Request, current_password: str = Form("", max_lengt
 # ---------------------------------------------------------------------------
 # 내 정보 · API 문서(관리자)
 # ---------------------------------------------------------------------------
+def _my_sessions(request: Request, s: Session) -> list[dict]:
+    with request.app.state.db.auth_tx() as cur:
+        cur.execute("SELECT session_id, created_at, last_used_at, expires_at, user_agent, is_current "
+                    "FROM fn_auth_my_sessions(%s)", (s.token,))
+        return cur.fetchall()
+
+
 @router.get("/me")
-def me_page(request: Request):
+def me_page(request: Request, done: str | None = None):
     s = _need_session(request)
     if s is None or not s.authenticated:
         return _redirect(_next_url(s))
-    return render(request, "me.html")
+    return render(request, "me.html", {"nav": "me", "sessions": _my_sessions(request, s),
+                                       "ok": {"revoked": "그 세션을 끊었습니다.",
+                                              "password": "비밀번호를 바꿨습니다. 다른 세션은 모두 끊겼습니다."}.get(done or "")})
+
+
+@router.post("/me/sessions/{session_id}/revoke", dependencies=[Depends(deps.csrf_form)])
+def me_revoke(session_id: int, request: Request):
+    s = _need_session(request)
+    if s is None or not s.authenticated:
+        return _redirect(_next_url(s))
+    with request.app.state.db.auth_tx() as cur:
+        cur.execute("SELECT fn_auth_revoke_my_session(%s, %s, %s) AS ok", (s.token, session_id, services.client_addr(request)))
+        ok = cur.fetchone()["ok"]
+    if ok and session_id == s.session_id:
+        return _redirect("/login", clear=True)
+    if not ok:
+        return render(request, "me.html", {"nav": "me", "sessions": _my_sessions(request, s),
+                                           "error": "그런 세션이 없습니다."}, status=404)
+    return _redirect("/me?done=revoked")
 
 
 @router.get("/docs")

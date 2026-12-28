@@ -1,0 +1,28 @@
+{% extends "base.html" %}
+{% from "_macros.html" import vu_table, pager %}
+{% block title %}취약점 · security_db{% endblock %}
+{% block content %}
+<h1>취약점(자산별 처리 건)</h1>
+<form method="get" action="/vulns" class="filters" aria-label="취약점 거르기">
+  <label>상태 <select name="state">
+    <option value="">전부</option>
+    {% for k in ['OPEN','NEW','ASSIGNED','IN_PROGRESS','PENDING_REVIEW','CLOSED'] %}<option value="{{ k }}"{% if f.state == k %} selected{% endif %}>{{ STATE[k] }}</option>{% endfor %}
+  </select></label>
+  <label>심각도 <select name="severity"><option value="">전부</option>
+    {% for k in ['CRITICAL','HIGH','MEDIUM','LOW'] %}<option value="{{ k }}"{% if f.severity == k %} selected{% endif %}>{{ SEVERITY_PLAIN[k] }}</option>{% endfor %}
+  </select></label>
+  <label>담당 <select name="assignee">
+    <option value="">전부</option><option value="me"{% if f.assignee == 'me' %} selected{% endif %}>나</option><option value="none"{% if f.assignee == 'none' %} selected{% endif %}>담당자 없음</option>
+  </select></label>
+  <label>기한 <select name="deadline"><option value="">전부</option>
+    {% for k, t in [('overdue','기한 초과'),('due_soon','임박(24시간)')] %}<option value="{{ k }}"{% if f.deadline == k %} selected{% endif %}>{{ t }}</option>{% endfor %}
+  </select></label>
+  <label>부서 <select name="department"><option value="">전부</option>
+    {% for d in departments %}<option value="{{ d }}"{% if f.department == d %} selected{% endif %}>{{ d }}</option>{% endfor %}
+  </select></label>
+  <label>자산 번호 <input name="asset_id" value="{{ f.asset_id or '' }}" inputmode="numeric" pattern="[0-9]*" maxlength="9" size="6"></label>
+  <button type="submit">거르기</button> <a href="/vulns">처음 값으로</a>
+</form>
+{% if out.total == 0 %}<p class="empty">조건에 맞는 취약점이 없습니다.</p>
+{% else %}{{ vu_table(out['items'], '취약점 목록') }}{{ pager('/vulns', f, out.page, pages, out.total, qs) }}{% endif %}
+{% endblock %}

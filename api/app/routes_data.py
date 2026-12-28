@@ -100,7 +100,7 @@ _EVENT_SELECT = ("SELECT e.event_id, e.asset_id, a.asset_name, a.department, e.v
                  "     AND c.due_at <= now() + fn_deadline_due_soon() END AS due_soon "
                  "FROM " + _EVENT_FROM)
 _DEADLINE_COLS = ("has_deadline", "due_at", "overdue", "due_soon")
-CaseState = Literal["NEW", "ASSIGNED", "IN_PROGRESS", "PENDING_REVIEW", "CLOSED"]
+CaseState = Literal["NEW", "ASSIGNED", "IN_PROGRESS", "PENDING_REVIEW", "CLOSED", "OPEN"]   # OPEN = 종료 아닌 것 전부
 
 
 @router.get("/events", summary="이벤트 목록(최신순)")
@@ -112,6 +112,7 @@ def events(request: Request, s: Session = Depends(deps.require_user),
            since: datetime | None = None, until: datetime | None = None,
            sim: Literal["all", "exclude", "only"] = "all",
            case_state: CaseState | None = None,
+           department: str | None = Query(None, max_length=50),
            assignee: str | None = Query(None, pattern=r"^(me|none|[1-9][0-9]{0,17})$",
                                         description="me(나) · none(담당자 없음) · 사용자 번호"),
            pending_review: bool = False,
@@ -131,6 +132,8 @@ def events(request: Request, s: Session = Depends(deps.require_user),
         case_state = "PENDING_REVIEW" if case_state in (None, "PENDING_REVIEW") else "__none__"
     if case_state == "__none__":
         where.append("false")
+    elif case_state == "OPEN":
+        where.append("c.state <> 'CLOSED'")
     elif case_state is not None:
         where.append("c.state = %s")
         args.append(case_state)
@@ -142,7 +145,8 @@ def events(request: Request, s: Session = Depends(deps.require_user),
     elif assignee is not None:
         where.append("c.assignee_user_id = %s")
         args.append(int(assignee))
-    for col, val in (("e.severity", severity), ("e.status", status), ("e.asset_id", asset_id), ("e.event_type", event_type)):
+    for col, val in (("e.severity", severity), ("e.status", status), ("e.asset_id", asset_id), ("e.event_type", event_type),
+                     ("a.department", department)):
         if val is not None:
             where.append(f"{col} = %s")
             args.append(val)

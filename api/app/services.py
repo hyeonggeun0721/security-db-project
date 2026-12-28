@@ -218,3 +218,32 @@ def change_password(db: Database, s: Session, current: str, new: str, addr: str 
     except psycopg.errors.InsufficientPrivilege:
         return MfaResult(False, message="지금은 비밀번호를 바꿀 수 없습니다.")
     return MfaResult(True, token=tok)
+
+
+# ---------------------------------------------------------------------------
+# 현재 비밀번호 재확인(2-5, V057) — 사용자 만들기·역할 변경·비밀번호·2단계 초기화 직전.
+# 맞으면 DB 가 이 세션에 5분짜리 1회 표시를 남기고, 관리 함수가 그 표시를 쓰고 지운다. 틀리면 2-2A 규칙대로 실패 횟수에 합산.
+# ---------------------------------------------------------------------------
+def reauth(db: Database, s: Session, password: str, addr: str | None) -> MfaResult:
+    with db.auth_tx() as cur:
+        cur.execute("SELECT password_hash, locked_until FROM fn_auth_lookup(%s)", (s.login_name,))
+        row = cur.fetchone()
+    if row is None:
+        return MfaResult(False, message="세션이 끝났습니다.", session_ended=True)
+    if row["locked_until"] is not None:
+        passwords.verify_password(None, password or "")
+        return MfaResult(False, message="계정이 잠겨 있습니다.")
+    if not passwords.verify_password(row["password_hash"], password or ""):
+        with db.auth_tx() as cur:
+            cur.execute("SELECT fn_auth_reauth_failed(%s, %s) AS locked", (s.token, addr))
+            locked = cur.fetchone()["locked"]
+        if locked is not None:
+            ended = load_session(db, s.token) is None
+            return MfaResult(False, message="실패가 많아 계정이 잠겼습니다.", session_ended=ended)
+        return MfaResult(False, message="현재 비밀번호가 맞지 않습니다.")
+    with db.auth_tx() as cur:
+        cur.execute("SELECT fn_auth_reauth_ok(%s, %s) AS ok", (s.token, addr))
+        ok = cur.fetchone()["ok"]
+    if not ok:
+        return MfaResult(False, message="지금은 확인할 수 없습니다. 다시 로그인하세요.")
+    return MfaResult(True)

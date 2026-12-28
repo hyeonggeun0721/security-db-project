@@ -1,0 +1,418 @@
+"""업무 화면(2-5B): 할 일 · 이벤트 · 취약점 · 현황. JavaScript 없음(CSP 그대로), 폼은 모두 CSRF 토큰.
+
+- 읽기는 JSON API 와 같은 함수(routes_data·routes_vulns)를 그대로 부르고, 쓰기는 같은 DB 함수(fn_case_* / fn_vcase_*)를 부른다.
+  어떤 행이 보이는지·누가 무엇을 할 수 있는지는 DB(RLS·규칙 함수)가 정한다. 화면은 allowed_actions 에 있는 버튼만 그린다.
+- 쓰기 뒤에는 303 으로 상세 화면에 돌아간다(새로 고침해도 다시 보내지 않음). 조치 등록은 화면을 그릴 때 만든 요청 번호를
+  함께 보내 같은 번호는 한 번만 등록된다(두 번 누르기·뒤로 가기 뒤 다시 보내기).
+- 되돌릴 수 없는 동작(종료·바로 종료)은 확인 화면을 한 번 거친다. 버전이 달라졌으면 새로 불러온 상태와 함께 입력한 글을 그대로 돌려준다.
+"""
+from __future__ import annotations
+
+import datetime as dt
+import time
+import uuid
+from typing import Literal
+
+from fastapi import APIRouter, Depends, Form, Query, Request
+
+from . import deps, routes_cases, routes_data, routes_vulns, views
+from .deps import ApiError
+from .pages import render, redirect_to
+from .services import Session
+
+router = APIRouter(include_in_schema=False)
+
+# 거르기 폼은 '전부'를 빈 값으로 보낸다
+Severity = Literal["", "LOW", "MEDIUM", "HIGH", "CRITICAL"]
+CaseStateQ = Literal["", "NEW", "ASSIGNED", "IN_PROGRESS", "PENDING_REVIEW", "CLOSED", "OPEN"]
+SimQ = Literal["hide", "show", "only"]
+PAGE_SIZE = 50
+TODO_LIMIT = 15
+SIM_COND = "coalesce(e.description, '') NOT LIKE '[SIM]%%'"
+_SIM_JSON = {"hide": "exclude", "show": "all", "only": "only"}
+
+# 이유를 글로 보여 줄 만한 것만(단순 상태 불일치는 DB 함수가 이미 뺌)
+_BLOCK_SHOWN = ("read_only", "needs_other_reviewer", "risk_accept_admin_only", "high_needs_review",
+                "dept_response_needs_review", "no_response", "not_assignee")
+
+
+# '담당자만'은 지금 상태에서 그 동작이 실제로 다음 단계일 때만 알린다(확인 대기 건에 '조치 등록은 담당자만' 같은 잡음 없이)
+_NEXT_STEP = {"START": ("ASSIGNED",), "RESPOND": ("IN_PROGRESS",), "REQUEST_REVIEW": ("IN_PROGRESS",)}
+
+
+def _blocked_reasons(rows, state: str | None = None) -> list[str]:
+    out, seen = [], set()
+    for r in rows:
+        if r["code"] not in _BLOCK_SHOWN or r["code"] in seen:
+            continue
+        if r["code"] == "not_assignee" and state not in _NEXT_STEP.get(r["action"], ()):
+            continue
+        seen.add(r["code"])
+        msg = routes_cases._MESSAGES.get(r["code"], (0, "", ""))[2]
+        out.append(f"{views.ACTION.get(r['action'], r['action'])}: {msg}" if r["code"] not in ("read_only", "not_assignee")
+                   else msg)
+    return out
+
+
+# ---------------------------------------------------------------------------
+# 할 일
+# ---------------------------------------------------------------------------
+_EV_FROM = routes_data._EVENT_FROM
+_EV_SEL = routes_data._EVENT_SELECT
+_VU_FROM = routes_vulns._LIST_FROM
+_VU_SEL = routes_vulns._LIST_SELECT
+_EV_DUE = ("c.has_deadline AND c.state <> 'CLOSED' AND c.due_at <= now() + fn_deadline_due_soon()")
+_VU_DUE = ("c.state <> 'CLOSED' AND fn_vuln_due_end(c.due_date) <= now() + fn_deadline_due_soon()")
+
+
+def _filtered_section(cur, select, frm, where: list[str], args: list, order: str, limit: int = TODO_LIMIT) -> dict:
+    """건마다 규칙 함수를 부르는 조건(종료할 수 있는가)은 한 번만 돌리고 개수·앞부분을 같은 결과에서 얻는다."""
+    cur.execute(f"{select} WHERE {' AND '.join(where)} ORDER BY {order}", args)
+    rows = cur.fetchall()
+    return {"total": len(rows), "items": rows[:limit]}
+
+
+def _section(cur, select, frm, where: list[str], args: list, order: str, limit: int = TODO_LIMIT) -> dict:
+    cond = " WHERE " + " AND ".join(where)
+    cur.execute(f"SELECT count(*) AS n FROM {frm}{cond}", args)
+    n = cur.fetchone()["n"]
+    items = []
+    if n:
+        cur.execute(f"{select}{cond} ORDER BY {order} LIMIT %s", [*args, limit])
+        items = cur.fetchall()
+    return {"total": n, "items": items}
+
+
+@router.get("/todo")
+def todo(request: Request, s: Session = Depends(views.page_user), sim: Literal["hide", "show"] = "hide"):
+    t0 = time.monotonic()
+    reviewer = s.role in ("ADMIN", "ANALYST")
+    ev_sim = [] if sim == "show" else [SIM_COND]
+    ev_order = "c.due_at NULLS LAST, e.severity DESC, e.event_id"
+    vu_order = "c.due_date NULLS LAST, c.asset_id, c.vuln_id"
+    sec: dict[str, dict] = {}
+    with request.app.state.db.api_tx(s.token) as cur:
+        if s.role != "MANAGER":
+            sec["ev_mine"] = _section(cur, _EV_SEL, _EV_FROM, ["c.assignee_user_id = %s", "c.state <> 'CLOSED'", *ev_sim],
+                                      [s.user_id], ev_order)
+            sec["vu_mine"] = _section(cur, _VU_SEL, _VU_FROM, ["c.assignee_user_id = %s", "c.state <> 'CLOSED'"],
+                                      [s.user_id], vu_order)
+        if reviewer:
+            sec["ev_review"] = _filtered_section(cur, _EV_SEL, _EV_FROM, ["c.state = 'PENDING_REVIEW'", *ev_sim,
+                                                 "fn_case_can(c.event_id, 'CLOSE')"], [], ev_order)
+            sec["vu_review"] = _filtered_section(cur, _VU_SEL, _VU_FROM, ["c.state = 'PENDING_REVIEW'",
+                                                 "fn_vcase_can(c.asset_id, c.vuln_id, 'CLOSE')"], [], vu_order)
+            sec["ev_unassigned"] = _section(cur, _EV_SEL, _EV_FROM, ["c.state = 'NEW'", "c.assignee_user_id IS NULL",
+                                            *ev_sim], [], ev_order)
+            sec["vu_unassigned"] = _section(cur, _VU_SEL, _VU_FROM, ["c.state = 'NEW'", "c.assignee_user_id IS NULL"],
+                                            [], vu_order)
+        else:
+            # 매니저·부서 담당자: 확인 대기는 숫자만(종료는 관리자·분석가가 함)
+            sec["ev_review"] = _section(cur, _EV_SEL, _EV_FROM, ["c.state = 'PENDING_REVIEW'", *ev_sim], [], ev_order,
+                                        limit=TODO_LIMIT if s.role == "MANAGER" else 0)
+            sec["vu_review"] = _section(cur, _VU_SEL, _VU_FROM, ["c.state = 'PENDING_REVIEW'"], [], vu_order,
+                                        limit=TODO_LIMIT if s.role == "MANAGER" else 0)
+        sec["ev_due"] = _section(cur, _EV_SEL, _EV_FROM, [_EV_DUE, *ev_sim], [], "c.due_at, e.event_id")
+        sec["vu_due"] = _section(cur, _VU_SEL, _VU_FROM, [_VU_DUE], [], "c.due_date, c.asset_id, c.vuln_id")
+        cur.execute(f"SELECT count(*) FILTER (WHERE NOT ({SIM_COND})) AS sim_open, count(*) AS open "
+                    f"FROM {_EV_FROM} WHERE c.state <> 'CLOSED'")
+        counts = cur.fetchone()
+        cur.execute(f"SELECT count(*) AS open FROM {_VU_FROM} WHERE c.state <> 'CLOSED'")
+        counts["vu_open"] = cur.fetchone()["open"]
+        n_ev = routes_cases.names(cur, [i["assignee_user_id"] for k, v in sec.items() if k.startswith("ev") for i in v["items"]])
+        n_vu = routes_vulns._names(cur, [i["assignee_user_id"] for k, v in sec.items() if k.startswith("vu") for i in v["items"]])
+    for k, v in sec.items():
+        names = n_ev if k.startswith("ev") else n_vu
+        for i in v["items"]:
+            i["assignee_name"] = names.get(i["assignee_user_id"])
+    ev_open = counts["open"] - (0 if sim == "show" else counts["sim_open"])
+    return render(request, "todo.html", {"nav": "todo", "sec": sec, "sim": sim, "reviewer": reviewer,
+                                         "sim_open": counts["sim_open"], "ev_open": ev_open, "vu_open": counts["vu_open"],
+                                         "elapsed_ms": int((time.monotonic() - t0) * 1000)})
+
+
+# ---------------------------------------------------------------------------
+# 목록
+# ---------------------------------------------------------------------------
+def _departments(request: Request, s: Session) -> list[str]:
+    with request.app.state.db.api_tx(s.token) as cur:
+        cur.execute("SELECT DISTINCT a.department FROM assets a ORDER BY 1")
+        return [r["department"] for r in cur.fetchall()]
+
+
+def _assignee_q(v: str | None) -> str | None:
+    return v if v else None
+
+
+@router.get("/events")
+def events_page(request: Request, s: Session = Depends(views.page_user),
+                state: CaseStateQ | None = "OPEN", severity: Severity | None = None,
+                assignee: str | None = Query(None, pattern=r"^(|me|none|[1-9][0-9]{0,17})$"),
+                deadline: Literal["", "overdue", "due_soon", "none", "any"] | None = None,
+                department: str | None = Query(None, max_length=50),
+                asset_id: str | None = Query(None, pattern=r"^([1-9][0-9]{0,8})?$"),
+                sim: SimQ = "hide", page: int = Query(1, ge=1, le=10_000)):
+    params = {"state": state, "severity": severity, "assignee": assignee, "deadline": deadline,
+              "department": department, "asset_id": asset_id, "sim": sim}
+    out = routes_data.events(request, s, severity=severity or None, status=None, asset_id=int(asset_id) if asset_id else None,
+                             event_type=None, since=None, until=None, sim=_SIM_JSON[sim], case_state=state or None,
+                             department=department or None, assignee=_assignee_q(assignee), pending_review=False,
+                             deadline=deadline or None, page=page, page_size=PAGE_SIZE)
+    pages = max(1, -(-out["total"] // PAGE_SIZE))
+    return render(request, "events.html", {"nav": "events", "out": out, "f": params, "pages": pages,
+                                           "departments": _departments(request, s), "qs": views.qs})
+
+
+@router.get("/vulns")
+def vulns_page(request: Request, s: Session = Depends(views.page_user),
+               state: CaseStateQ | None = "OPEN", severity: Severity | None = None,
+               assignee: str | None = Query(None, pattern=r"^(|me|none|[1-9][0-9]{0,17})$"),
+               deadline: Literal["", "overdue", "due_soon"] | None = None,
+               department: str | None = Query(None, max_length=50),
+               asset_id: str | None = Query(None, pattern=r"^([1-9][0-9]{0,8})?$"),
+               page: int = Query(1, ge=1, le=10_000)):
+    params = {"state": state, "severity": severity, "assignee": assignee, "deadline": deadline,
+              "department": department, "asset_id": asset_id}
+    out = routes_vulns.vuln_cases(request, s, state=state or None, assignee=_assignee_q(assignee), pending_review=False,
+                                  deadline=deadline or None, severity=severity or None, source=None,
+                                  asset_id=int(asset_id) if asset_id else None, department=department or None,
+                                  page=page, page_size=PAGE_SIZE)
+    pages = max(1, -(-out["total"] // PAGE_SIZE))
+    return render(request, "vulns.html", {"nav": "vulns", "out": out, "f": params, "pages": pages,
+                                          "departments": _departments(request, s), "qs": views.qs})
+
+
+# ---------------------------------------------------------------------------
+# 상세 + 동작
+# ---------------------------------------------------------------------------
+def _event_view(request: Request, s: Session, event_id: int) -> dict:
+    d = routes_data.event(event_id, request, s)
+    with request.app.state.db.api_tx(s.token) as cur:
+        cur.execute("SELECT action, code FROM fn_case_blocked(%s)", (event_id,))
+        blocked = cur.fetchall()
+        assignable = []
+        if {"ASSIGN", "REOPEN"} & set(d["allowed_actions"] or []):
+            cur.execute("SELECT user_id, display_name, role FROM fn_case_assignable_users(%s)", (event_id,))
+            assignable = cur.fetchall()
+        cur.execute(routes_data._ASSET_SELECT + " WHERE a.asset_id = %s", (d["asset_id"],))
+        asset = cur.fetchone()
+    st = d["case"]["state"] if d.get("case") else None
+    return {"d": d, "asset": asset, "blocked": _blocked_reasons(blocked, st), "assignable": assignable}
+
+
+def _vuln_view(request: Request, s: Session, asset_id: int, vuln_id: int) -> dict:
+    d = routes_vulns.vuln_case(asset_id, vuln_id, request, s)
+    with request.app.state.db.api_tx(s.token) as cur:
+        cur.execute("SELECT action, code FROM fn_vcase_blocked(%s, %s)", (asset_id, vuln_id))
+        blocked = cur.fetchall()
+        assignable = []
+        if {"ASSIGN", "REOPEN"} & set(d["allowed_actions"] or []):
+            cur.execute("SELECT user_id, display_name, role FROM fn_vcase_assignable_users(%s, %s)", (asset_id, vuln_id))
+            assignable = cur.fetchall()
+    today = views.today_kst()
+    return {"d": d, "blocked": _blocked_reasons(blocked, d["case"]["state"]), "assignable": assignable,
+            "accept_min": today + dt.timedelta(days=1), "accept_max": today + dt.timedelta(days=90)}
+
+
+def _done_msg(done: str | None) -> str | None:
+    return f"{views.ACTION[done]} 처리했습니다." if done in views.ACTION else None
+
+
+@router.get("/events/{event_id}")
+def event_page(event_id: int, request: Request, s: Session = Depends(views.page_user), done: str | None = None):
+    v = _event_view(request, s, event_id)
+    return render(request, "event.html", {"nav": "events", **v, "ok": _done_msg(done), "keep": {},
+                                          "request_id": str(uuid.uuid4())})
+
+
+@router.get("/vulns/{asset_id}/{vuln_id}")
+def vuln_page(asset_id: int, vuln_id: int, request: Request, s: Session = Depends(views.page_user), done: str | None = None):
+    v = _vuln_view(request, s, asset_id, vuln_id)
+    return render(request, "vuln.html", {"nav": "vulns", **v, "ok": _done_msg(done), "keep": {},
+                                         "request_id": str(uuid.uuid4())})
+
+
+class _Bad(Exception):
+    pass
+
+
+def _int(v: str | None, name: str, required: bool = False) -> int | None:
+    v = (v or "").strip()
+    if not v:
+        if required:
+            raise _Bad(f"{name}을(를) 고르세요.")
+        return None
+    if not v.isdigit() or len(v) > 10:
+        raise _Bad(f"{name} 값이 올바르지 않습니다.")
+    return int(v)
+
+
+def _txt(v: str | None) -> str | None:
+    v = (v or "").strip()
+    return v or None
+
+
+Action = Literal["ASSIGN", "CLAIM", "START", "RESPOND", "REQUEST_REVIEW", "PROPOSE_CLOSE", "CLOSE", "CLOSE_NOW",
+                 "SEND_BACK", "REOPEN"]
+CONFIRM = ("CLOSE", "CLOSE_NOW")
+
+
+def _form_keep(action, note, action_taken, reason, duplicate_of, assignee_user_id, accept_until, request_id) -> dict:
+    return {"action": action, "note": note or "", "action_taken": action_taken or "", "reason": reason or "",
+            "duplicate_of": duplicate_of or "", "assignee_user_id": assignee_user_id or "",
+            "accept_until": accept_until or "", "request_id": request_id or ""}
+
+
+def _event_sql(event_id: int, a: str, f: dict) -> tuple[str, tuple]:
+    ver, note = f["version"], _txt(f["note"])
+    if a == "ASSIGN":
+        return "SELECT fn_case_assign(%s, %s, %s, %s) AS r", (event_id, _int(f["assignee_user_id"], "담당자", True), ver, note)
+    if a == "CLAIM":
+        return "SELECT fn_case_claim(%s, %s) AS r", (event_id, ver)
+    if a == "START":
+        return "SELECT fn_case_start(%s, %s) AS r", (event_id, ver)
+    if a == "RESPOND":
+        return "SELECT fn_case_respond(%s, %s, %s, %s) AS r", (event_id, _txt(f["action_taken"]), _uuid(f["request_id"]), ver)
+    if a == "REQUEST_REVIEW":
+        return "SELECT fn_case_request_review(%s, %s, %s) AS r", (event_id, ver, note)
+    if a == "PROPOSE_CLOSE":
+        return ("SELECT fn_case_propose_close(%s, %s, %s, %s, %s) AS r",
+                (event_id, _reason(f["reason"], ("FALSE_POSITIVE", "DUPLICATE", "RISK_ACCEPTED")), note,
+                 _int(f["duplicate_of"], "원본 이벤트 번호"), ver))
+    if a == "CLOSE":
+        return "SELECT fn_case_close(%s, %s, %s) AS r", (event_id, ver, note)
+    if a == "CLOSE_NOW":
+        return ("SELECT fn_case_close_now(%s, %s, %s, %s, %s) AS r",
+                (event_id, _reason(f["reason"], ("FIXED", "FALSE_POSITIVE", "DUPLICATE", "RISK_ACCEPTED")), note,
+                 _int(f["duplicate_of"], "원본 이벤트 번호"), ver))
+    if a == "SEND_BACK":
+        return "SELECT fn_case_send_back(%s, %s, %s) AS r", (event_id, note, ver)
+    return "SELECT fn_case_reopen(%s, %s, %s, %s) AS r", (event_id, note, _int(f["assignee_user_id"], "담당자"), ver)
+
+
+def _vuln_sql(asset_id: int, vuln_id: int, a: str, f: dict, proposed_reason: str | None) -> tuple[str, tuple]:
+    ver, note, k = f["version"], _txt(f["note"]), (asset_id, vuln_id)
+    if a == "ASSIGN":
+        return "SELECT fn_vcase_assign(%s, %s, %s, %s, %s) AS r", (*k, _int(f["assignee_user_id"], "담당자", True), ver, note)
+    if a == "CLAIM":
+        return "SELECT fn_vcase_claim(%s, %s, %s) AS r", (*k, ver)
+    if a == "START":
+        return "SELECT fn_vcase_start(%s, %s, %s) AS r", (*k, ver)
+    if a == "RESPOND":
+        return "SELECT fn_vcase_respond(%s, %s, %s, %s, %s) AS r", (*k, _txt(f["action_taken"]), _uuid(f["request_id"]), ver)
+    if a == "REQUEST_REVIEW":
+        return "SELECT fn_vcase_request_review(%s, %s, %s, %s) AS r", (*k, ver, note)
+    if a == "PROPOSE_CLOSE":
+        return ("SELECT fn_vcase_propose_close(%s, %s, %s, %s, %s) AS r",
+                (*k, _reason(f["reason"], ("FALSE_POSITIVE", "RISK_ACCEPTED")), note, ver))
+    if a == "CLOSE":
+        until = _date(f["accept_until"]) if proposed_reason == "RISK_ACCEPTED" else None
+        return "SELECT fn_vcase_close(%s, %s, %s, %s, %s) AS r", (*k, ver, note, until)
+    if a == "CLOSE_NOW":
+        reason = _reason(f["reason"], ("FIXED", "FALSE_POSITIVE", "RISK_ACCEPTED"))
+        until = _date(f["accept_until"]) if reason == "RISK_ACCEPTED" else None
+        return "SELECT fn_vcase_close_now(%s, %s, %s, %s, %s, %s) AS r", (*k, reason, note, ver, until)
+    if a == "SEND_BACK":
+        return "SELECT fn_vcase_send_back(%s, %s, %s, %s) AS r", (*k, note, ver)
+    return "SELECT fn_vcase_reopen(%s, %s, %s, %s, %s) AS r", (*k, note, _int(f["assignee_user_id"], "담당자"), ver)
+
+
+def _uuid(v: str | None) -> uuid.UUID:
+    try:
+        return uuid.UUID((v or "").strip())
+    except ValueError:
+        raise _Bad("요청 번호가 올바르지 않습니다. 화면을 새로 고친 뒤 다시 하세요.") from None
+
+
+def _reason(v: str | None, allowed: tuple[str, ...]) -> str:
+    if v not in allowed:
+        raise _Bad("사유를 고르세요.")
+    return v
+
+
+def _date(v: str | None) -> dt.date | None:
+    v = (v or "").strip()
+    if not v:
+        return None
+    try:
+        return dt.date.fromisoformat(v)
+    except ValueError:
+        raise _Bad("날짜 형식이 올바르지 않습니다(YYYY-MM-DD).") from None
+
+
+def _form(version, note, action_taken, reason, duplicate_of, assignee_user_id, accept_until, request_id) -> dict:
+    return {"version": version, "note": note, "action_taken": action_taken, "reason": reason, "duplicate_of": duplicate_of,
+            "assignee_user_id": assignee_user_id, "accept_until": accept_until, "request_id": request_id}
+
+
+@router.post("/events/{event_id}/act", dependencies=[Depends(deps.csrf_form)])
+def event_act(event_id: int, request: Request, s: Session = Depends(views.page_user),
+              action: Action = Form(...), version: int = Form(..., ge=1, le=2_000_000_000),
+              note: str = Form("", max_length=4000), action_taken: str = Form("", max_length=4000),
+              reason: str = Form("", max_length=30), duplicate_of: str = Form("", max_length=12),
+              assignee_user_id: str = Form("", max_length=20), accept_until: str = Form("", max_length=12),
+              request_id: str = Form("", max_length=40), confirmed: str = Form("", max_length=1)):
+    f = _form(version, note, action_taken, reason, duplicate_of, assignee_user_id, accept_until, request_id)
+    keep = _form_keep(action, note, action_taken, reason, duplicate_of, assignee_user_id, accept_until, request_id)
+    try:
+        sql, args = _event_sql(event_id, action, f)
+        if action in CONFIRM and confirmed != "1":
+            v = _event_view(request, s, event_id)
+            return render(request, "confirm.html", {"nav": "events", "kind": "event", "action": action, "f": f, **v,
+                                                    "back": f"/events/{event_id}", "post": f"/events/{event_id}/act"})
+        routes_cases.call(request, s, sql, args)
+    except (_Bad, ApiError) as e:
+        status, msg = (400, str(e)) if isinstance(e, _Bad) else (e.status_code, e.detail["message"])
+        if isinstance(e, ApiError) and e.detail.get("error") == "version_conflict":
+            msg += " 아래는 방금 새로 불러온 상태입니다. 입력한 내용은 그대로 두었습니다."
+        if status == 404:
+            raise
+        v = _event_view(request, s, event_id)
+        return render(request, "event.html", {"nav": "events", **v, "error": msg, "keep": keep,
+                                              "request_id": request_id or str(uuid.uuid4())}, status=status)
+    return redirect_to(f"/events/{event_id}?done={action}")
+
+
+@router.post("/vulns/{asset_id}/{vuln_id}/act", dependencies=[Depends(deps.csrf_form)])
+def vuln_act(asset_id: int, vuln_id: int, request: Request, s: Session = Depends(views.page_user),
+             action: Action = Form(...), version: int = Form(..., ge=1, le=2_000_000_000),
+             note: str = Form("", max_length=4000), action_taken: str = Form("", max_length=4000),
+             reason: str = Form("", max_length=30), assignee_user_id: str = Form("", max_length=20),
+             accept_until: str = Form("", max_length=12), request_id: str = Form("", max_length=40),
+             confirmed: str = Form("", max_length=1), proposed_reason: str = Form("", max_length=30)):
+    f = _form(version, note, action_taken, reason, "", assignee_user_id, accept_until, request_id)
+    keep = _form_keep(action, note, action_taken, reason, "", assignee_user_id, accept_until, request_id)
+    try:
+        if action == "CLOSE":     # 위험 수용 제안인지는 화면 값이 아니라 지금 DB 상태로 판단
+            with request.app.state.db.api_tx(s.token) as cur:
+                cur.execute("SELECT proposed_reason FROM vuln_cases WHERE asset_id = %s AND vuln_id = %s", (asset_id, vuln_id))
+                row = cur.fetchone()
+            proposed_reason = row["proposed_reason"] if row else None
+        sql, args = _vuln_sql(asset_id, vuln_id, action, f, proposed_reason)
+        if action in CONFIRM and confirmed != "1":
+            v = _vuln_view(request, s, asset_id, vuln_id)
+            return render(request, "confirm.html", {"nav": "vulns", "kind": "vuln", "action": action, "f": f, **v,
+                                                    "back": f"/vulns/{asset_id}/{vuln_id}",
+                                                    "post": f"/vulns/{asset_id}/{vuln_id}/act"})
+        routes_cases.call(request, s, sql, args, not_found=routes_vulns.NOT_FOUND)
+    except (_Bad, ApiError) as e:
+        status, msg = (400, str(e)) if isinstance(e, _Bad) else (e.status_code, e.detail["message"])
+        if isinstance(e, ApiError) and e.detail.get("error") == "version_conflict":
+            msg += " 아래는 방금 새로 불러온 상태입니다. 입력한 내용은 그대로 두었습니다."
+        if status == 404:
+            raise
+        v = _vuln_view(request, s, asset_id, vuln_id)
+        return render(request, "vuln.html", {"nav": "vulns", **v, "error": msg, "keep": keep,
+                                             "request_id": request_id or str(uuid.uuid4())}, status=status)
+    return redirect_to(f"/vulns/{asset_id}/{vuln_id}?done={action}")
+
+
+# ---------------------------------------------------------------------------
+# 현황
+# ---------------------------------------------------------------------------
+@router.get("/stats")
+def stats_page(request: Request, s: Session = Depends(views.page_user), sim: Literal["hide", "show"] = "hide",
+               days: Literal["", "30", "90", "365"] | None = None):
+    data = routes_vulns.stats(request, s, sim="all" if sim == "show" else "exclude", days=int(days) if days else None)
+    return render(request, "stats.html", {"nav": "stats", "data": data, "sim": sim, "days": days or "",
+                                          "states": routes_vulns._STATES})

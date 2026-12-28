@@ -1,0 +1,43 @@
+{% extends "base.html" %}
+{% block title %}현황 · security_db{% endblock %}
+{% block content %}
+<h1>처리 현황</h1>
+<p class="hint">ⓘ 숫자는 <strong>내가 볼 수 있는 범위</strong>만 셉니다{% if session.role == 'DEPT_USER' %}({{ session.department }} 자산){% endif %}.
+{% if sim == 'hide' %}이벤트 숫자에서 합성([SIM]) 이벤트는 뺐습니다.{% else %}합성([SIM]) 이벤트를 포함했습니다.{% endif %}</p>
+<form method="get" action="/stats" class="filters" aria-label="현황 조건">
+  <label>합성([SIM]) <select name="sim"><option value="hide"{% if sim == 'hide' %} selected{% endif %}>빼기</option><option value="show"{% if sim == 'show' %} selected{% endif %}>포함</option></select></label>
+  <label>준수율 기간 <select name="days"><option value="">전체</option>{% for dd in ['30','90','365'] %}<option value="{{ dd }}"{% if days == dd %} selected{% endif %}>최근 {{ dd }}일</option>{% endfor %}</select></label>
+  <button type="submit">보기</button>
+</form>
+{% for key, title in [('events', '이벤트'), ('vulnerabilities', '취약점')] %}
+{% set x = data[key] %}
+{% set total = x.by_state.values()|sum %}
+<section aria-labelledby="h-{{ key }}">
+<h2 id="h-{{ key }}">{{ title }}</h2>
+<ul class="tiles">
+  <li><span><strong>{{ x.overdue }}</strong> ⚠ 기한 초과</span></li>
+  <li><span><strong>{{ x.due_soon }}</strong> ⏰ 임박(24시간)</span></li>
+  <li><span><strong>{% if x.compliance.rate is not none %}{{ '%.1f'|format(x.compliance.rate * 100) }}%{% else %}—{% endif %}</strong> 기한 준수율 ({{ x.compliance.on_time }}/{{ x.compliance.closed_with_deadline }})</span></li>
+</ul>
+<table class="bars">
+  <caption>상태별 건수(모두 {{ total }}건)</caption>
+  <thead><tr><th scope="col">상태</th><th scope="col">건수</th><th scope="col">비율</th></tr></thead>
+  <tbody>
+  {% for st in states %}<tr><th scope="row">{{ STATE[st] }}</th><td class="num">{{ x.by_state[st] }}</td>
+    <td><meter min="0" max="{{ total or 1 }}" value="{{ x.by_state[st] }}" aria-label="{{ STATE[st] }} {{ x.by_state[st] }}건"></meter></td></tr>{% endfor %}
+  </tbody>
+</table>
+{% if x.by_department %}
+<div class="scroll"><table class="bars">
+  <caption>부서별</caption>
+  <thead><tr><th scope="col">부서</th><th scope="col">열림</th><th scope="col">초과</th><th scope="col">임박</th><th scope="col">전체</th><th scope="col">열린 비율</th></tr></thead>
+  <tbody>
+  {% set mx = x.by_department|map(attribute='open')|max %}
+  {% for dpt in x.by_department %}<tr><th scope="row">{{ dpt.department }}</th><td class="num">{{ dpt.open }}</td><td class="num">{{ dpt.overdue }}</td><td class="num">{{ dpt.due_soon }}</td><td class="num">{{ dpt.total }}</td>
+    <td><meter min="0" max="{{ mx or 1 }}" value="{{ dpt.open }}" aria-label="{{ dpt.department }} 열림 {{ dpt.open }}건"></meter></td></tr>{% endfor %}
+  </tbody>
+</table></div>
+{% else %}<p class="empty">볼 수 있는 건이 없습니다.</p>{% endif %}
+</section>
+{% endfor %}
+{% endblock %}

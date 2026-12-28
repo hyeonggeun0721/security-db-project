@@ -170,7 +170,8 @@ _LIST_SELECT = ("SELECT c.asset_id, a.asset_name, a.department, c.vuln_id, v.cve
 
 @router.get("/vulnerability-cases", summary="취약점 처리 건 목록(기한 급한 순)")
 def vuln_cases(request: Request, s: Session = Depends(deps.require_user),
-               state: CaseState | None = None,
+               state: Literal["NEW", "ASSIGNED", "IN_PROGRESS", "PENDING_REVIEW", "CLOSED", "OPEN"] | None = Query(
+                   None, description="OPEN = 종료 아닌 것 전부"),
                assignee: str | None = Query(None, pattern=r"^(me|none|[1-9][0-9]{0,17})$",
                                             description="me(나) · none(담당자 없음) · 사용자 번호"),
                pending_review: bool = False,
@@ -185,7 +186,9 @@ def vuln_cases(request: Request, s: Session = Depends(deps.require_user),
         if state not in (None, "PENDING_REVIEW"):
             where.append("false")
         state = "PENDING_REVIEW"
-    if state is not None:
+    if state == "OPEN":
+        where.append("c.state <> 'CLOSED'")
+    elif state is not None:
         where.append("c.state = %s")
         args.append(state)
     if assignee == "me":

@@ -173,9 +173,10 @@ def test_browser_full_form_flow(server, browser, adb, caplog):
     page.wait_for_selector("li code")
     assert page.locator("li code").count() == 10
 
-    # 3) 계속 → 내 정보
+    # 3) 계속 → 할 일(2-5 첫 화면) → 내 정보
     page.click("text=적어 두었습니다")
-    page.wait_for_url(f"{base}/me")
+    page.wait_for_url(f"{base}/todo")
+    page.goto(f"{base}/me")
     assert login in page.content()
 
     # 쿠키 속성(브라우저가 실제로 저장한 값)
@@ -193,7 +194,7 @@ def test_browser_full_form_flow(server, browser, adb, caplog):
     page.fill("input[name=new_password]", new_pw)
     page.fill("input[name=new_password2]", new_pw)
     page.click("form[action='/password'] button[type=submit]")
-    page.wait_for_url(f"{base}/me")
+    page.wait_for_url(f"{base}/me?done=password")
     assert {c["name"]: c for c in ctx.cookies(base)}["__Host-sid"]["value"] != sid["value"]
 
     # 5) 로그아웃 → 로그인 화면
@@ -208,8 +209,8 @@ def test_browser_full_form_flow(server, browser, adb, caplog):
     page.wait_for_url(f"{base}/mfa")
     page.fill("form[action='/mfa/verify'] input[name=code]", _code(adb, uid, secret))
     page.click("form[action='/mfa/verify'] button[type=submit]")
-    page.wait_for_url(f"{base}/me")
-    assert login in page.content()
+    page.wait_for_url(f"{base}/todo")
+    assert "할 일" in page.content()
 
     # 브라우저가 보낸 Origin 은 모두 우리 출처(null 아님), 4xx/5xx·콘솔 오류·CSP 위반 없음
     assert len(w.posts) == 7, w.posts

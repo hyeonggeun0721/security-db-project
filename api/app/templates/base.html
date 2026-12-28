@@ -8,17 +8,29 @@
 <link rel="stylesheet" href="/static/app.css">
 </head>
 <body>
+<a class="skip" href="#main">본문으로 건너뛰기</a>
 <header class="top">
-  <span class="brand">security_db</span>
+  <a class="brand" href="/">security_db</a>
   {% if session and session.authenticated %}
-  <nav>
-    <span class="who">{{ session.display_name }} · {{ session.role }}{% if session.department %} · {{ session.department }}{% endif %}</span>
-    <form method="post" action="/logout" class="inline"><input type="hidden" name="csrf" value="{{ csrf }}"><button type="submit" class="link">로그아웃</button></form>
+  <nav aria-label="주 메뉴" class="menu">
+    <ul>
+      <li><a href="/todo"{% if nav == 'todo' %} aria-current="page"{% endif %}>할 일</a></li>
+      <li><a href="/events"{% if nav == 'events' %} aria-current="page"{% endif %}>이벤트</a></li>
+      <li><a href="/vulns"{% if nav == 'vulns' %} aria-current="page"{% endif %}>취약점</a></li>
+      <li><a href="/stats"{% if nav == 'stats' %} aria-current="page"{% endif %}>현황</a></li>
+      {% if session.role == 'ADMIN' %}<li><a href="/admin/users"{% if nav == 'admin' %} aria-current="page"{% endif %}>사용자 관리</a></li>{% endif %}
+      <li><a href="/me"{% if nav == 'me' %} aria-current="page"{% endif %}>내 정보</a></li>
+    </ul>
   </nav>
+  <div class="who">
+    <span>{{ session.display_name }} · {{ label(ROLE, session.role) }}{% if session.department %} · {{ session.department }}{% endif %}</span>
+    <form method="post" action="/logout" class="inline"><input type="hidden" name="csrf" value="{{ csrf }}"><button type="submit" class="link">로그아웃</button></form>
+  </div>
   {% endif %}
 </header>
-<main>
-{% if error %}<p class="error" role="alert">{{ error }}</p>{% endif %}
+<main id="main" tabindex="-1"{% block mainclass %}{% endblock %}>
+{% if ok %}<p class="ok" role="status">✓ {{ ok }}</p>{% endif %}
+{% if error %}<p class="error" role="alert">✗ {{ error }}</p>{% endif %}
 {% block content %}{% endblock %}
 </main>
 </body>

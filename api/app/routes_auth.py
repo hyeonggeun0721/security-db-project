@@ -20,6 +20,10 @@ class CodeIn(BaseModel):
     code: str = Field(min_length=1, max_length=32)
 
 
+class ReauthIn(BaseModel):
+    password: str = Field(min_length=1, max_length=256)
+
+
 class PasswordIn(BaseModel):
     current_password: str = Field(min_length=1, max_length=256)
     new_password: str = Field(min_length=1, max_length=256)
@@ -154,3 +158,15 @@ def revoke_my_session(session_id: int, request: Request, response: Response, s: 
     if session_id == s.session_id:
         cookies.clear_session(response)
     return {"ok": True}
+
+
+@router.post("/auth/reauth", summary="현재 비밀번호 재확인(관리: 사용자 만들기·역할 변경·비밀번호·2단계 초기화 전, 5분 안 1회)",
+             dependencies=[Depends(deps.csrf_header)])
+def reauth(body: ReauthIn, request: Request, response: Response, s: Session = Depends(deps.require_user)):
+    r = services.reauth(request.app.state.db, s, body.password, services.client_addr(request))
+    if not r.ok:
+        if r.session_ended:
+            cookies.clear_session(response)
+            raise ApiError(401, "locked", r.message)
+        raise ApiError(400, "reauth_failed", r.message)
+    return {"ok": True, "valid_seconds": 300, "uses": 1}

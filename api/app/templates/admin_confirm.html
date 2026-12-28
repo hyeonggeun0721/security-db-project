@@ -1,0 +1,12 @@
+{% extends "base.html" %}
+{% block title %}확인 · security_db{% endblock %}
+{% block content %}
+<h1>비활성화 확인</h1>
+<div class="card wide warnbox">
+  <p><strong>⚠ {{ u.display_name }} ({{ u.login_name }})</strong> 계정을 비활성화합니다. 지금 열린 세션은 모두 끊깁니다.</p>
+  <form method="post" action="/admin/users/{{ u.user_id }}/active">
+    <input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="active" value="0"><input type="hidden" name="confirmed" value="1">
+    <button type="submit">비활성화 — 확정</button> <a href="/admin/users/{{ u.user_id }}" class="button secondary">취소</a>
+  </form>
+</div>
+{% endblock %}

@@ -1,4 +1,5 @@
-"""JSON: 사용자 관리(ADMIN). 관리 함수(V051)가 **DB 에서** 유효한 ADMIN 세션인지 다시 확인한다.
+"""JSON: 사용자 관리(ADMIN). 사용자 만들기·역할 변경·비밀번호 초기화·2단계 초기화는 직전에 현재 비밀번호 재확인(V057,
+POST /api/v1/auth/reauth)이 있어야 DB 가 받아 준다. 관리 함수(V051)가 **DB 에서** 유효한 ADMIN 세션인지 다시 확인한다.
 임시 비밀번호는 관리자가 정해 넘긴다(서버가 만들어 화면에 띄우지 않는다). 받은 사용자는 첫 로그인 때 바꿔야 한다."""
 from __future__ import annotations
 
@@ -27,6 +28,14 @@ _CONSTRAINT_MSG = {
 }
 
 
+REAUTH_MSG = "현재 비밀번호를 다시 확인한 뒤 하세요(POST /api/v1/auth/reauth, 5분 안 1회)."
+SELF_MSG = "자기 계정은 여기서 비활성화·역할 변경·비밀번호·2단계 초기화를 할 수 없습니다. 내 정보에서 바꾸세요."
+
+
+def _primary(e: psycopg.Error) -> str:
+    return (e.diag.message_primary or "") if e.diag else ""
+
+
 class UserCreate(BaseModel):
     login_name: str = Field(min_length=3, max_length=64, pattern=r"^[A-Za-z0-9._@-]{3,64}$")
     display_name: str = Field(min_length=1, max_length=100)
@@ -52,7 +61,9 @@ def _call(request: Request, s: Session, sql: str, args: tuple):
         with request.app.state.db.api_tx(s.token) as cur:
             cur.execute(sql, args)
             return cur.fetchone() if cur.description else None
-    except psycopg.errors.InsufficientPrivilege:
+    except psycopg.errors.InsufficientPrivilege as e:
+        if _primary(e) == "reauth_required":
+            raise ApiError(403, "reauth_required", REAUTH_MSG) from None
         raise ApiError(403, "forbidden", "권한이 없습니다.") from None
     except psycopg.errors.NoDataFound:
         raise ApiError(404, "not_found", "사용자가 없습니다.") from None
@@ -63,6 +74,8 @@ def _call(request: Request, s: Session, sql: str, args: tuple):
         raise ApiError(400, "invalid_department", "없는 부서입니다.") from None
     except psycopg.errors.CheckViolation as e:
         name = e.diag.constraint_name
+        if _primary(e) == "self_action":
+            raise ApiError(409, "self_action", SELF_MSG) from None
         if name is None:                                   # 관리 함수가 직접 거부(마지막 관리자 보호)
             raise ApiError(409, "last_admin", "마지막 관리자는 강등하거나 비활성화할 수 없습니다.") from None
         raise ApiError(400, "invalid_input", _CONSTRAINT_MSG.get(name, "입력값이 규칙에 맞지 않습니다.")) from None

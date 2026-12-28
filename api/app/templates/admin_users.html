@@ -1,0 +1,23 @@
+{% extends "base.html" %}
+{% block title %}사용자 관리 · security_db{% endblock %}
+{% block content %}
+<h1>사용자 관리</h1>
+<p><a href="/admin/users/new" class="button">새 사용자</a></p>
+<div class="scroll"><table>
+  <caption class="sr">사용자 목록</caption>
+  <thead><tr><th scope="col">아이디</th><th scope="col">이름</th><th scope="col">역할</th><th scope="col">부서</th><th scope="col">상태</th><th scope="col">2단계</th><th scope="col">세션</th></tr></thead>
+  <tbody>
+  {% for u in users %}
+  <tr>
+    <td><a href="/admin/users/{{ u.user_id }}">{{ u.login_name }}</a>{% if u.user_id == session.user_id %} <span class="tag">나</span>{% endif %}</td>
+    <td>{{ u.display_name }}</td>
+    <td>{{ label(ROLE, u.role) }}</td>
+    <td>{{ u.department or '—' }}</td>
+    <td>{% if not u.is_active %}<span class="tag off">✗ 비활성</span>{% elif u.locked_until %}<span class="tag warn">🔒 잠김</span>{% else %}✓ 활성{% endif %}{% if u.must_change_password %} · 임시 비밀번호{% endif %}</td>
+    <td>{{ '켜짐' if u.mfa_enabled else '꺼짐' }}</td>
+    <td class="num">{{ u.active_sessions }}</td>
+  </tr>
+  {% endfor %}
+  </tbody>
+</table></div>
+{% endblock %}

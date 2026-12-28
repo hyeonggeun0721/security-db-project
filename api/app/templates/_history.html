@@ -1,0 +1,32 @@
+{% macro history(items, responses) %}
+<section aria-labelledby="h-resp">
+<h2 id="h-resp">조치 {{ responses|length }}건</h2>
+{% if not responses %}<p class="empty">아직 등록된 조치가 없습니다.</p>{% else %}
+<ol class="timeline">
+{% for r in responses %}
+  <li><p class="meta">{{ (r.action_date or r.created_at)|kst }} · {{ r.app_user.display_name if r.app_user else ('직원 #' ~ r.staff_id if r.staff_id else '—') }}</p>
+  <p class="text">{{ r.action_taken }}</p></li>
+{% endfor %}
+</ol>{% endif %}
+</section>
+<section aria-labelledby="h-hist">
+<h2 id="h-hist">이력(시간순)</h2>
+{% if not items %}<p class="empty">처리 이력이 없습니다.</p>{% else %}
+<div class="scroll"><table>
+  <caption class="sr">처리 이력</caption>
+  <thead><tr><th scope="col">시각</th><th scope="col">한 사람</th><th scope="col">동작</th><th scope="col">상태</th><th scope="col">담당</th><th scope="col">사유·메모</th></tr></thead>
+  <tbody>
+  {% for h in items %}
+  <tr>
+    <td>{{ h.occurred_at|kst }}</td>
+    <td>{{ h.actor.display_name if h.actor and h.actor.display_name else '자동' }}</td>
+    <td>{{ label(ACTION, h.action) }}</td>
+    <td>{{ label(STATE, h.from_state) }} → {{ label(STATE, h.to_state) }}</td>
+    <td>{% if h.to_assignee or h.from_assignee %}{{ (h.from_assignee.display_name if h.from_assignee else '—') }} → {{ (h.to_assignee.display_name if h.to_assignee else '—') }}{% else %}—{% endif %}</td>
+    <td class="desc">{% if h.reason_code %}{{ label(REASON, h.reason_code) }}{% endif %}{% if h.accepted_until %} · {{ h.accepted_until|kdate }}까지{% endif %}{% if h.duplicate_of %} · 원본 #{{ h.duplicate_of }}{% endif %}{% if h.note %}{% if h.reason_code or h.accepted_until or h.duplicate_of %}<br>{% endif %}{{ h.note }}{% endif %}</td>
+  </tr>
+  {% endfor %}
+  </tbody>
+</table></div>{% endif %}
+</section>
+{% endmacro %}

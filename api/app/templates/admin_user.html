@@ -1,0 +1,70 @@
+{% extends "base.html" %}
+{% block title %}{{ u.login_name }} · 사용자 관리 · security_db{% endblock %}
+{% block content %}
+{% set k = keep or {} %}
+<p><a href="/admin/users">← 사용자 목록</a></p>
+<h1>{{ u.display_name }} <span class="muted">({{ u.login_name }})</span></h1>
+<dl class="facts">
+  <dt>역할</dt><dd>{{ label(ROLE, u.role) }}</dd>
+  <dt>부서</dt><dd>{{ u.department or '—' }}</dd>
+  <dt>상태</dt><dd>{% if not u.is_active %}✗ 비활성{% elif u.locked_until %}🔒 잠김({{ u.locked_until|kst }}까지){% else %}✓ 활성{% endif %}{% if u.must_change_password %} · 임시 비밀번호(첫 로그인 때 변경){% endif %}</dd>
+  <dt>2단계</dt><dd>{{ '켜짐 · 복구 코드 ' ~ u.recovery_codes_left ~ '개 남음' if u.mfa_enabled else '꺼짐' }}</dd>
+  <dt>세션</dt><dd>{{ u.active_sessions }}개</dd>
+  <dt>만든 때</dt><dd>{{ u.created_at|kst }}</dd>
+</dl>
+{% if flags.is_self %}<div class="notice" role="note"><p>ⓘ <strong>내 계정입니다.</strong> 여기서는 이름·부서만 바꿀 수 있습니다. 비활성화·역할 변경·비밀번호·2단계 초기화는 자기 계정에 할 수 없습니다(다른 관리자가 하거나, 비밀번호는 <a href="/me">내 정보</a>에서 바꿉니다).</p></div>
+{% elif flags.is_last_admin %}<div class="notice" role="note"><p>ⓘ <strong>마지막 활성 관리자입니다.</strong> 다른 관리자가 생기기 전에는 비활성화하거나 다른 역할로 바꿀 수 없습니다.</p></div>{% endif %}
+
+<form method="post" action="/admin/users/{{ u.user_id }}/edit" class="card">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <h2>이름·역할·부서</h2>
+  <label>이름 <input name="display_name" value="{{ k.display_name or u.display_name }}" required maxlength="100"></label>
+  <label>역할 <select name="role"{% if flags.is_self or flags.is_last_admin %} disabled aria-describedby="role-why"{% endif %}>
+    {% for r in ['ADMIN','ANALYST','MANAGER','DEPT_USER'] %}<option value="{{ r }}"{% if (k.role or u.role) == r %} selected{% endif %}>{{ ROLE[r] }}</option>{% endfor %}
+  </select></label>
+  {% if flags.is_self or flags.is_last_admin %}<input type="hidden" name="role" value="{{ u.role }}"><p class="hint" id="role-why">역할은 바꿀 수 없습니다(위 안내).</p>{% endif %}
+  <label>부서 <select name="department"><option value="">없음</option>
+    {% for d in departments %}<option value="{{ d }}"{% if (k.department if k else u.department) == d %} selected{% endif %}>{{ d }}</option>{% endfor %}
+  </select></label>
+  {% if not (flags.is_self or flags.is_last_admin) %}
+  <label>내 현재 비밀번호(역할을 바꿀 때만) <input type="password" name="current_password" maxlength="128" autocomplete="current-password"></label>
+  {% endif %}
+  <p class="hint">역할이나 부서가 바뀌면 그 사용자의 세션은 모두 끊깁니다.</p>
+  <button type="submit">저장</button>
+</form>
+
+{% if u.locked_until %}
+<form method="post" action="/admin/users/{{ u.user_id }}/unlock" class="card"><input type="hidden" name="csrf" value="{{ csrf }}">
+  <h2>잠금 해제</h2><button type="submit">잠금 풀기</button></form>
+{% endif %}
+
+{% if not flags.is_self %}
+<form method="post" action="/admin/users/{{ u.user_id }}/reset-password" class="card" autocomplete="off">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <h2>비밀번호 초기화</h2>
+  <label>새 임시 비밀번호(12자 이상) <input type="password" name="temporary_password" required minlength="12" maxlength="128" autocomplete="new-password"></label>
+  <label>한 번 더 <input type="password" name="temporary_password2" required minlength="12" maxlength="128" autocomplete="new-password"></label>
+  <label>내 현재 비밀번호 <input type="password" name="current_password" required maxlength="128" autocomplete="current-password"></label>
+  <p class="hint">그 사용자의 세션은 끊기고 잠금도 풀립니다. 다음 로그인 때 바꿔야 합니다.</p>
+  <button type="submit">초기화</button>
+</form>
+
+{% if u.mfa_enabled %}
+<form method="post" action="/admin/users/{{ u.user_id }}/reset-mfa" class="card" autocomplete="off">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <h2>2단계 인증 초기화</h2>
+  <label>내 현재 비밀번호 <input type="password" name="current_password" required maxlength="128" autocomplete="current-password"></label>
+  <p class="hint">휴대폰을 잃었을 때. 복구 코드도 지워지고, 다음 로그인 때 다시 등록합니다.</p>
+  <button type="submit">2단계 초기화</button>
+</form>
+{% endif %}
+
+{% if u.is_active and not flags.is_last_admin %}
+<form method="post" action="/admin/users/{{ u.user_id }}/active" class="card"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="active" value="0">
+  <h2>비활성화</h2><p class="hint">로그인할 수 없게 되고 세션이 모두 끊깁니다. 기록은 남습니다.</p><button type="submit" class="secondary">비활성화…(확인 화면)</button></form>
+{% elif not u.is_active %}
+<form method="post" action="/admin/users/{{ u.user_id }}/active" class="card"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="active" value="1">
+  <h2>다시 활성화</h2><button type="submit">활성화</button></form>
+{% endif %}
+{% endif %}
+{% endblock %}

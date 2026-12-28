@@ -373,6 +373,8 @@ def test_role_matrix(env, adb, role):
         assert c.get(p).status_code == (200 if role == "ADMIN" else 403), (role, p)
     tok = csrf(c)
     for method, p, body, ok in writes:
+        if p.endswith(("/admin/users", "/reset-mfa", "/reset-password")):    # V057: 직전 재확인
+            assert post(c, "/api/v1/auth/reauth", {"password": u.password}, token=tok).status_code == 200
         r = c.request(method, p, json=body, headers={"X-CSRF-Token": tok})
         assert r.status_code == (ok if role == "ADMIN" else 403), (role, method, p, r.text)
 
@@ -519,8 +521,10 @@ def test_errors_do_not_leak_internals(env, adb):
     secret_pw = "Leak-Check-" + secrets.token_hex(6)
     r = post(c, "/api/v1/auth/login", {"login": "x" * 201, "password": secret_pw})
     assert r.status_code == 422 and secret_pw not in r.text and "input" not in r.json()["fields"][0]
-    adm = login_full(app, adb, mkuser(adb, app, "ADMIN"))
+    adm_u = mkuser(adb, app, "ADMIN")
+    adm = login_full(app, adb, adm_u)
     dup = mkuser(adb, app, "MANAGER")
+    assert post(adm, "/api/v1/auth/reauth", {"password": adm_u.password}).status_code == 200
     r = post(adm, "/api/v1/admin/users", {"login_name": dup.login, "display_name": "x", "role": "MANAGER",
                                           "temporary_password": "Temp-" + secrets.token_urlsafe(10)})
     assert r.status_code == 409
@@ -604,7 +608,7 @@ def test_admin_last_admin_and_deactivate_revokes(env, adb):
         u = mkuser(adb, app, "ADMIN")
         c = login_full(app, adb, u)
         r = post(c, f"/api/v1/admin/users/{u.uid}/deactivate")
-        assert r.status_code == 409 and r.json()["error"] == "last_admin"
+        assert r.status_code == 409 and r.json()["error"] == "self_action"      # V057: 자기 자신이 먼저 걸림
         r = c.patch(f"/api/v1/admin/users/{u.uid}", json={"role": "ANALYST"}, headers={"X-CSRF-Token": csrf(c)})
         assert r.status_code == 409
         victim = mkuser(adb, app, "DEPT_USER", DEPT)

@@ -2,14 +2,30 @@
 {% block title %}내 정보 · security_db{% endblock %}
 {% block content %}
 <h1>내 정보</h1>
-<dl class="card">
+<dl class="facts">
   <dt>아이디</dt><dd>{{ session.login_name }}</dd>
   <dt>이름</dt><dd>{{ session.display_name }}</dd>
-  <dt>역할</dt><dd>{{ session.role }}</dd>
+  <dt>역할</dt><dd>{{ label(ROLE, session.role) }}</dd>
   <dt>부서</dt><dd>{{ session.department or '—' }}</dd>
   <dt>2단계 인증</dt><dd>{% if session.mfa_enabled %}켜짐{% elif session.mfa_required %}필요{% else %}꺼짐(선택){% endif %}</dd>
-  <dt>세션 끝(최대)</dt><dd>{{ session.expires_at.astimezone().strftime('%Y-%m-%d %H:%M') }} · 30분 쓰지 않으면 끝</dd>
+  <dt>세션 끝(최대)</dt><dd>{{ session.expires_at|kst }} · 30분 쓰지 않으면 끝</dd>
 </dl>
-<p><a href="/password">비밀번호 변경</a>{% if not session.mfa_enabled %} · <a href="/mfa">2단계 인증 켜기</a>{% endif %}{% if session.role == 'ADMIN' %} · <a href="/docs">API 문서</a>{% endif %}</p>
-<p class="hint">업무 화면은 다음 단계(2-5)에서 만듭니다. 지금은 API(<code>/api/v1/…</code>)로 조회할 수 있습니다.</p>
+<p><a href="/password">비밀번호 변경</a>{% if not session.mfa_enabled %} · <a href="/mfa">2단계 인증 켜기(선택)</a>{% endif %}{% if session.role == 'ADMIN' %} · <a href="/docs">API 문서</a>{% endif %}</p>
+
+<h2>내 세션</h2>
+<div class="scroll"><table>
+  <caption class="sr">내 세션 목록</caption>
+  <thead><tr><th scope="col">시작</th><th scope="col">마지막 사용</th><th scope="col">끝(최대)</th><th scope="col">브라우저</th><th scope="col"><span class="sr">끊기</span></th></tr></thead>
+  <tbody>
+  {% for x in sessions %}
+  <tr>
+    <td>{{ x.created_at|kst }}{% if x.is_current %} <span class="tag">지금 이 화면</span>{% endif %}</td>
+    <td>{{ x.last_used_at|kst }}</td>
+    <td>{{ x.expires_at|kst }}</td>
+    <td class="desc">{{ (x.user_agent or '—')|truncate(60) }}</td>
+    <td><form method="post" action="/me/sessions/{{ x.session_id }}/revoke" class="inline"><input type="hidden" name="csrf" value="{{ csrf }}"><button type="submit" class="secondary small" aria-label="{{ x.created_at|kst }} 에 시작한 세션 끊기">{{ '로그아웃' if x.is_current else '끊기' }}</button></form></td>
+  </tr>
+  {% else %}<tr><td colspan="5">세션이 없습니다.</td></tr>{% endfor %}
+  </tbody>
+</table></div>
 {% endblock %}

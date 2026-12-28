@@ -15,7 +15,7 @@ from pathlib import Path
 import psycopg
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from starlette.exceptions import HTTPException as StarletteHTTPException
@@ -190,14 +190,18 @@ def create_app(settings: config.Settings | None = None, database: Database | Non
                   docs_url=None, redoc_url=None, openapi_url=None)   # 문서는 관리자만(/docs, /openapi.json)
     app.state.settings, app.state.db, app.state.keys = settings, db, keys
     app.state.templates = Jinja2Templates(directory=str(HERE / "templates"))
+    from . import views
+    views.setup(app.state.templates)
 
-    from . import pages, routes_admin, routes_auth, routes_cases, routes_data, routes_vulns
+    from . import pages, pages_admin, pages_work, routes_admin, routes_auth, routes_cases, routes_data, routes_vulns
     app.include_router(routes_auth.router)
     app.include_router(routes_admin.router)
     app.include_router(routes_data.router)
     app.include_router(routes_cases.router)
     app.include_router(routes_vulns.router)
     app.include_router(pages.router)
+    app.include_router(pages_work.router)
+    app.include_router(pages_admin.router)
     app.mount("/static", StaticFiles(directory=str(HERE / "static")), name="static")
 
     @app.get("/healthz", include_in_schema=False)
@@ -213,6 +217,8 @@ def create_app(settings: config.Settings | None = None, database: Database | Non
 
     @app.exception_handler(StarletteHTTPException)
     async def http_exc(request: Request, exc: StarletteHTTPException):
+        if exc.status_code == 303 and exc.headers and "Location" in exc.headers:    # 화면: 로그인·2단계로 보냄
+            return RedirectResponse(exc.headers["Location"], status_code=303)
         d = exc.detail if isinstance(exc.detail, dict) else {"error": "http_error", "message": str(exc.detail)}
         if exc.status_code == 404 and d.get("error") == "http_error":
             d = {"error": "not_found", "message": "없는 주소입니다."}

@@ -90,6 +90,13 @@ def admin_session(cur):
     return uid, tok
 
 
+def reauth(cur, tok):
+    """V057: 앱이 현재 비밀번호를 확인했다고 치고 svc_auth 로 재확인 표시를 남긴다."""
+    with as_role(cur, "svc_auth"):
+        cur.execute("SELECT fn_auth_reauth_ok(%s, '10.0.0.1')", (tok,))
+        assert cur.fetchone()[0] is True
+
+
 def age_session(cur, tok, created_ago, used_ago):
     cur.execute("UPDATE app_sessions SET created_at = now() - %s::interval, last_used_at = now() - %s::interval, "
                 "expires_at = now() - %s::interval + interval '8 hours' WHERE token_hash = %s",
@@ -610,6 +617,7 @@ def test_v051_create_user_audited_with_actor(su):
     cur = su.cursor()
     admin, tok = admin_session(cur)
     login_name = f"new_{secrets.token_hex(4)}"
+    reauth(cur, tok)
     with as_role(cur, "svc_api", tok):
         cur.execute("SELECT fn_admin_create_user(%s, '새 사용자', %s, 'DEPT_USER', %s, NULL)", (login_name, PHC, DEPT))
         uid = cur.fetchone()[0]
@@ -622,6 +630,7 @@ def test_v051_create_user_audited_with_actor(su):
     app_user_id, pos = cur.fetchone()
     assert app_user_id == admin and pos == 0, "감사 로그에 관리자 번호, 비밀번호 해시는 없음"
     # 부서 없는 DEPT_USER 는 만들 수 없다
+    reauth(cur, tok)
     raises(cur, "svc_api", "SELECT fn_admin_create_user('nodept_user', 'x', %s, 'DEPT_USER', NULL, NULL)", (PHC,),
            psycopg2.errors.CheckViolation, token=tok)
 
@@ -638,6 +647,7 @@ def test_v051_role_or_department_change_revokes_sessions(su):
         cur.execute("SELECT fn_admin_update_user(%s, NULL, NULL, %s)", (uid, OTHER_DEPT))
     assert whoami(cur, u1) is None, "부서가 바뀌면 세션 폐기"
     u2 = login(cur, uid)
+    reauth(cur, tok)
     with as_role(cur, "svc_api", tok):
         cur.execute("SELECT fn_admin_update_user(%s, NULL, 'MANAGER', NULL, true)", (uid,))
     assert whoami(cur, u2) is None, "역할이 바뀌면 세션 폐기"
@@ -652,14 +662,22 @@ def test_v051_last_admin_cannot_be_demoted_or_deactivated(su):
     raises(cur, "svc_api", "SELECT fn_admin_update_user(%s, NULL, 'ANALYST', NULL)", (admin,),
            psycopg2.errors.CheckViolation, token=tok)
     raises(cur, "svc_api", "SELECT fn_admin_set_active(%s, false)", (admin,), psycopg2.errors.CheckViolation, token=tok)
-    second, _ = admin_session(cur)
+    second, tok2 = admin_session(cur)
     with as_role(cur, "svc_api", tok):
         cur.execute("SELECT fn_admin_set_active(%s, false)", (second,))      # 다른 관리자가 남으면 됨
     raises(cur, "svc_api", "SELECT fn_admin_set_active(%s, false)", (admin,), psycopg2.errors.CheckViolation, token=tok)
     with as_role(cur, "svc_api", tok):
         cur.execute("SELECT fn_admin_set_active(%s, true)", (second,))
-        cur.execute("SELECT fn_admin_update_user(%s, NULL, 'ANALYST', NULL)", (admin,))   # 이제 강등 가능
-    assert whoami(cur, tok) is None, "스스로 강등하면 자기 세션도 폐기"
+    # V057: 다른 관리자가 있어도 자기 자신은 강등·비활성화 못 함(재확인이 있어도)
+    reauth(cur, tok)
+    raises(cur, "svc_api", "SELECT fn_admin_update_user(%s, NULL, 'ANALYST', NULL)", (admin,),
+           psycopg2.errors.CheckViolation, token=tok)
+    raises(cur, "svc_api", "SELECT fn_admin_set_active(%s, false)", (admin,), psycopg2.errors.CheckViolation, token=tok)
+    tok2 = mfa_complete(cur, login(cur, second), 1001)          # 비활성화 때 끊긴 세션 대신 새로
+    reauth(cur, tok2)
+    with as_role(cur, "svc_api", tok2):
+        cur.execute("SELECT fn_admin_update_user(%s, NULL, 'ANALYST', NULL)", (admin,))   # 다른 관리자는 강등 가능
+    assert whoami(cur, tok) is None, "강등되면 그 사람 세션 폐기"
 
 
 def test_v051_deactivate_reset_password_reset_mfa_unlock(su):
@@ -676,6 +694,7 @@ def test_v051_deactivate_reset_password_reset_mfa_unlock(su):
         assert cur.fetchone() == (True, True, 10)
         cur.execute("SELECT fn_admin_unlock(%s)", (uid,))
     utok = login(cur, uid)                                    # 풀렸으니 로그인 가능
+    reauth(cur, tok)
     with as_role(cur, "svc_api", tok):
         cur.execute("SELECT fn_admin_reset_mfa(%s)", (uid,))
     cur.execute("SELECT (SELECT count(*) FROM app_user_mfa WHERE user_id = %s), "
@@ -685,6 +704,7 @@ def test_v051_deactivate_reset_password_reset_mfa_unlock(su):
         cur.execute("SELECT fn_auth_touch(%s)", (utok,))
         assert cur.fetchone()[0] is False, "2단계 초기화 → 세션 폐기"
     utok = login(cur, uid)
+    reauth(cur, tok)
     with as_role(cur, "svc_api", tok):
         cur.execute("SELECT fn_admin_reset_password(%s, %s)", (uid, PHC2))
     cur.execute("SELECT must_change_password, password_hash = %s FROM app_users WHERE user_id = %s", (PHC2, uid))

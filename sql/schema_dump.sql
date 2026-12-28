@@ -2,7 +2,7 @@
 -- PostgreSQL database dump
 --
 
-\restrict MEaF5dtylK98WHyPantqTU9iszMvvGYhsLC8l73boTKeKLMDKOtiLD07gNfng1r
+\restrict ZYBtmAI1ph8DZ4ojj0YeZHwdL6aT1oxb9m8gBxlfSoTIhBeDmiK2b4Viyyt5Lbo
 
 -- Dumped from database version 15.20 (Debian 15.20-1.pgdg12+1)
 -- Dumped by pg_dump version 15.20 (Homebrew)
@@ -33,6 +33,24 @@ COMMENT ON EXTENSION vector IS 'vector data type and ivfflat and hnsw access met
 
 
 --
+-- Name: fn_admin_consume_reauth(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.fn_admin_consume_reauth() RETURNS void
+    LANGUAGE plpgsql
+    SET search_path TO 'pg_catalog', 'public', 'pg_temp'
+    AS $$
+BEGIN
+    UPDATE app_sessions SET reauth_at = NULL
+    WHERE token_hash = fn_auth_token_hash(coalesce(current_setting('app.session', true), ''))
+      AND revoked_at IS NULL AND reauth_at IS NOT NULL AND reauth_at > now() - interval '5 minutes';
+    IF NOT FOUND THEN
+        RAISE EXCEPTION USING ERRCODE = 'insufficient_privilege', MESSAGE = 'reauth_required';
+    END IF;
+END $$;
+
+
+--
 -- Name: fn_admin_create_user(text, text, text, text, text, integer); Type: FUNCTION; Schema: public; Owner: -
 --
 
@@ -44,6 +62,7 @@ DECLARE
     v_admin bigint := fn_admin_require();
     v_id bigint;
 BEGIN
+    PERFORM fn_admin_consume_reauth();
     INSERT INTO app_users (login_name, display_name, password_hash, role, department, staff_id, must_change_password)
     VALUES (p_login, p_display, p_password_hash, p_role, p_department, p_staff_id, true)
     RETURNING user_id INTO v_id;
@@ -96,9 +115,11 @@ CREATE FUNCTION public.fn_admin_reset_mfa(p_user_id bigint) RETURNS void
     AS $$
 DECLARE v_admin bigint := fn_admin_require();
 BEGIN
+    IF p_user_id = v_admin THEN PERFORM fn_admin_self_action(); END IF;
     IF NOT EXISTS (SELECT 1 FROM app_users WHERE user_id = p_user_id) THEN
         RAISE EXCEPTION '사용자가 없습니다' USING ERRCODE = 'no_data_found';
     END IF;
+    PERFORM fn_admin_consume_reauth();
     DELETE FROM app_user_recovery_codes WHERE user_id = p_user_id;
     DELETE FROM app_user_mfa WHERE user_id = p_user_id;
     PERFORM fn_admin_revoke_sessions(p_user_id);
@@ -116,10 +137,12 @@ CREATE FUNCTION public.fn_admin_reset_password(p_user_id bigint, p_password_hash
     AS $$
 DECLARE v_admin bigint := fn_admin_require();
 BEGIN
-    UPDATE app_users SET password_hash = p_password_hash, must_change_password = true WHERE user_id = p_user_id;
-    IF NOT FOUND THEN
+    IF p_user_id = v_admin THEN PERFORM fn_admin_self_action(); END IF;
+    IF NOT EXISTS (SELECT 1 FROM app_users WHERE user_id = p_user_id) THEN
         RAISE EXCEPTION '사용자가 없습니다' USING ERRCODE = 'no_data_found';
     END IF;
+    PERFORM fn_admin_consume_reauth();
+    UPDATE app_users SET password_hash = p_password_hash, must_change_password = true WHERE user_id = p_user_id;
     UPDATE app_login_state SET failed_count = 0, window_started_at = NULL, locked_until = NULL WHERE user_id = p_user_id;
     PERFORM fn_admin_revoke_sessions(p_user_id);
     PERFORM fn_auth_event('PASSWORD_RESET', p_user_id, v_admin, NULL, NULL, NULL);
@@ -143,6 +166,16 @@ END $$;
 
 
 --
+-- Name: fn_admin_self_action(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.fn_admin_self_action() RETURNS void
+    LANGUAGE plpgsql
+    SET search_path TO 'pg_catalog', 'public', 'pg_temp'
+    AS $$ BEGIN RAISE EXCEPTION USING ERRCODE = 'check_violation', MESSAGE = 'self_action'; END $$;
+
+
+--
 -- Name: fn_admin_set_active(bigint, boolean); Type: FUNCTION; Schema: public; Owner: -
 --
 
@@ -155,6 +188,7 @@ BEGIN
     IF NOT EXISTS (SELECT 1 FROM app_users WHERE user_id = p_user_id) THEN
         RAISE EXCEPTION '사용자가 없습니다' USING ERRCODE = 'no_data_found';
     END IF;
+    IF NOT p_active AND p_user_id = v_admin THEN PERFORM fn_admin_self_action(); END IF;
     IF NOT p_active AND fn_admin_is_last_admin(p_user_id) THEN
         RAISE EXCEPTION '마지막 관리자는 비활성화할 수 없습니다' USING ERRCODE = 'check_violation';
     END IF;
@@ -163,6 +197,26 @@ BEGIN
         PERFORM fn_admin_revoke_sessions(p_user_id);
     END IF;
     PERFORM fn_auth_event(CASE WHEN p_active THEN 'USER_ACTIVATE' ELSE 'USER_DEACTIVATE' END, p_user_id, v_admin, NULL, NULL, NULL);
+END $$;
+
+
+--
+-- Name: fn_admin_target_flags(bigint); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.fn_admin_target_flags(p_user_id bigint) RETURNS TABLE(is_self boolean, is_last_admin boolean)
+    LANGUAGE plpgsql STABLE SECURITY DEFINER
+    SET search_path TO 'pg_catalog', 'public', 'pg_temp'
+    AS $$
+DECLARE v_me bigint;
+BEGIN
+    SELECT s.user_id INTO v_me FROM fn_app_session_user() s WHERE s.role = 'ADMIN';
+    IF v_me IS NULL THEN
+        RAISE EXCEPTION '관리자만' USING ERRCODE = 'insufficient_privilege';
+    END IF;
+    is_self := p_user_id = v_me;
+    is_last_admin := fn_admin_is_last_admin(p_user_id);
+    RETURN NEXT;
 END $$;
 
 
@@ -201,8 +255,12 @@ BEGIN
     END IF;
     v_role := coalesce(p_role, o.role);
     v_dept := CASE WHEN p_clear_department THEN NULL ELSE coalesce(p_department, o.department::text) END;
-    IF o.role = 'ADMIN' AND v_role <> 'ADMIN' AND fn_admin_is_last_admin(p_user_id) THEN
-        RAISE EXCEPTION '마지막 관리자는 강등할 수 없습니다' USING ERRCODE = 'check_violation';
+    IF v_role IS DISTINCT FROM o.role THEN
+        IF p_user_id = v_admin THEN PERFORM fn_admin_self_action(); END IF;
+        IF o.role = 'ADMIN' AND fn_admin_is_last_admin(p_user_id) THEN
+            RAISE EXCEPTION '마지막 관리자는 강등할 수 없습니다' USING ERRCODE = 'check_violation';
+        END IF;
+        PERFORM fn_admin_consume_reauth();
     END IF;
     UPDATE app_users SET display_name = coalesce(p_display, o.display_name), role = v_role, department = v_dept
     WHERE user_id = p_user_id;
@@ -757,9 +815,11 @@ CREATE TABLE public.app_sessions (
     mfa_verified_at timestamp with time zone,
     client_addr inet,
     user_agent text,
+    reauth_at timestamp with time zone,
     CONSTRAINT app_sessions_expires_after_created CHECK ((expires_at > created_at)),
     CONSTRAINT app_sessions_max_8h CHECK ((expires_at <= (created_at + '08:00:00'::interval))),
     CONSTRAINT app_sessions_mfa_after_created CHECK (((mfa_verified_at IS NULL) OR (mfa_verified_at >= created_at))),
+    CONSTRAINT app_sessions_reauth_after_created CHECK (((reauth_at IS NULL) OR (reauth_at >= created_at))),
     CONSTRAINT app_sessions_revoked_after_created CHECK (((revoked_at IS NULL) OR (revoked_at >= created_at))),
     CONSTRAINT app_sessions_token_hash_sha256 CHECK ((octet_length(token_hash) = 32)),
     CONSTRAINT app_sessions_user_agent_len CHECK (((user_agent IS NULL) OR (length(user_agent) <= 200)))
@@ -771,6 +831,13 @@ CREATE TABLE public.app_sessions (
 --
 
 COMMENT ON TABLE public.app_sessions IS 'V045 로그인 세션. 토큰 원문은 저장하지 않고 sha256(토큰) 32바이트만. 무효화 = revoked_at';
+
+
+--
+-- Name: COLUMN app_sessions.reauth_at; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.app_sessions.reauth_at IS 'V057 현재 비밀번호 재확인 시각(관리 동작 1번에 쓰고 지움, 5분 유효)';
 
 
 --
@@ -1034,6 +1101,27 @@ BEGIN
         RETURN NULL;
     END IF;
     RETURN fn_auth_register_failure(s.user_id, 'PASSWORD_CHECK_FAIL', p_addr, s.session_id);
+END $$;
+
+
+--
+-- Name: fn_auth_reauth_ok(text, inet); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.fn_auth_reauth_ok(p_token text, p_addr inet) RETURNS boolean
+    LANGUAGE plpgsql SECURITY DEFINER
+    SET search_path TO 'pg_catalog', 'public', 'pg_temp'
+    AS $$
+DECLARE s app_sessions;
+BEGIN
+    s := fn_auth_live_session(p_token);
+    IF s.session_id IS NULL OR fn_auth_lock_held(s.user_id) THEN
+        RETURN false;
+    END IF;
+    UPDATE app_sessions SET reauth_at = now() WHERE session_id = s.session_id;
+    UPDATE app_login_state SET failed_count = 0, window_started_at = NULL WHERE user_id = s.user_id AND locked_until IS NULL;
+    PERFORM fn_auth_event('REAUTH_OK', s.user_id, s.user_id, p_addr, s.session_id, NULL);
+    RETURN true;
 END $$;
 
 
@@ -1432,6 +1520,50 @@ BEGIN
         RAISE EXCEPTION 'event_cases 는 이벤트가 있는 동안 지울 수 없습니다' USING ERRCODE = 'insufficient_privilege';
     END IF;
     RETURN OLD;
+END $$;
+
+
+--
+-- Name: fn_case_blocked(integer); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.fn_case_blocked(p_event integer) RETURNS TABLE(action text, code text)
+    LANGUAGE plpgsql STABLE SECURITY DEFINER
+    SET search_path TO 'pg_catalog', 'public', 'pg_temp'
+    AS $$
+DECLARE u record; c event_cases; v_sev text; a text; r text;
+BEGIN
+    SELECT s.user_id, s.role INTO u FROM fn_app_session_user() s;
+    IF u.user_id IS NULL THEN RETURN; END IF;
+    SELECT e.severity INTO v_sev FROM security_events e
+    WHERE e.event_id = p_event AND e.asset_id IN (SELECT fn_app_visible_asset_ids());
+    IF v_sev IS NULL THEN RETURN; END IF;
+    SELECT * INTO c FROM event_cases WHERE event_id = p_event;
+    FOREACH a IN ARRAY ARRAY['ASSIGN', 'CLAIM', 'START', 'RESPOND', 'REQUEST_REVIEW', 'PROPOSE_CLOSE', 'CLOSE',
+                             'CLOSE_NOW', 'SEND_BACK', 'REOPEN'] LOOP
+        r := fn_case_rule(a, c, v_sev, u.user_id, u.role);
+        IF r IS NOT NULL AND r <> 'S:state' THEN action := a; code := substr(r, 3); RETURN NEXT; END IF;
+    END LOOP;
+END $$;
+
+
+--
+-- Name: fn_case_can(integer, text); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.fn_case_can(p_event integer, p_action text) RETURNS boolean
+    LANGUAGE plpgsql STABLE SECURITY DEFINER COST 1000
+    SET search_path TO 'pg_catalog', 'public', 'pg_temp'
+    AS $$
+DECLARE u record; c event_cases; v_sev text;
+BEGIN
+    SELECT s.user_id, s.role INTO u FROM fn_app_session_user() s;
+    IF u.user_id IS NULL THEN RETURN false; END IF;
+    SELECT e.severity INTO v_sev FROM security_events e
+    WHERE e.event_id = p_event AND e.asset_id IN (SELECT fn_app_visible_asset_ids());
+    IF v_sev IS NULL THEN RETURN false; END IF;
+    SELECT * INTO c FROM event_cases WHERE event_id = p_event;
+    RETURN fn_case_rule(p_action, c, v_sev, u.user_id, u.role) IS NULL;
 END $$;
 
 
@@ -2640,6 +2772,50 @@ END $$;
 
 
 --
+-- Name: fn_vcase_blocked(integer, integer); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.fn_vcase_blocked(p_asset integer, p_vuln integer) RETURNS TABLE(action text, code text)
+    LANGUAGE plpgsql STABLE SECURITY DEFINER
+    SET search_path TO 'pg_catalog', 'public', 'pg_temp'
+    AS $$
+DECLARE u record; c vuln_cases; v_sev text; a text; r text;
+BEGIN
+    SELECT s.user_id, s.role INTO u FROM fn_app_session_user() s;
+    IF u.user_id IS NULL THEN RETURN; END IF;
+    SELECT v.severity INTO v_sev FROM asset_vulnerabilities av JOIN vulnerabilities v ON v.vuln_id = av.vuln_id
+    WHERE av.asset_id = p_asset AND av.vuln_id = p_vuln AND av.asset_id IN (SELECT fn_app_visible_asset_ids());
+    IF v_sev IS NULL THEN RETURN; END IF;
+    SELECT * INTO c FROM vuln_cases WHERE asset_id = p_asset AND vuln_id = p_vuln;
+    FOREACH a IN ARRAY ARRAY['ASSIGN', 'CLAIM', 'START', 'RESPOND', 'REQUEST_REVIEW', 'PROPOSE_CLOSE', 'CLOSE',
+                             'CLOSE_NOW', 'SEND_BACK', 'REOPEN'] LOOP
+        r := fn_vcase_rule(a, c, v_sev, u.user_id, u.role);
+        IF r IS NOT NULL AND r <> 'S:state' THEN action := a; code := substr(r, 3); RETURN NEXT; END IF;
+    END LOOP;
+END $$;
+
+
+--
+-- Name: fn_vcase_can(integer, integer, text); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.fn_vcase_can(p_asset integer, p_vuln integer, p_action text) RETURNS boolean
+    LANGUAGE plpgsql STABLE SECURITY DEFINER COST 1000
+    SET search_path TO 'pg_catalog', 'public', 'pg_temp'
+    AS $$
+DECLARE u record; c vuln_cases; v_sev text;
+BEGIN
+    SELECT s.user_id, s.role INTO u FROM fn_app_session_user() s;
+    IF u.user_id IS NULL THEN RETURN false; END IF;
+    SELECT v.severity INTO v_sev FROM asset_vulnerabilities av JOIN vulnerabilities v ON v.vuln_id = av.vuln_id
+    WHERE av.asset_id = p_asset AND av.vuln_id = p_vuln AND av.asset_id IN (SELECT fn_app_visible_asset_ids());
+    IF v_sev IS NULL THEN RETURN false; END IF;
+    SELECT * INTO c FROM vuln_cases WHERE asset_id = p_asset AND vuln_id = p_vuln;
+    RETURN fn_vcase_rule(p_action, c, v_sev, u.user_id, u.role) IS NULL;
+END $$;
+
+
+--
 -- Name: fn_vcase_claim(integer, integer, integer); Type: FUNCTION; Schema: public; Owner: -
 --
 
@@ -3729,7 +3905,7 @@ CREATE TABLE public.auth_events (
     detail jsonb,
     CONSTRAINT auth_events_detail_len CHECK (((detail IS NULL) OR (octet_length((detail)::text) <= 2000))),
     CONSTRAINT auth_events_login_hmac_len CHECK (((login_hmac IS NULL) OR (octet_length(login_hmac) = 32))),
-    CONSTRAINT auth_events_type_check CHECK ((event_type = ANY (ARRAY['LOGIN_OK'::text, 'LOGIN_FAIL'::text, 'LOCKED'::text, 'LOGOUT'::text, 'SESSION_REVOKE'::text, 'MFA_ENROLL_BEGIN'::text, 'MFA_ENROLL'::text, 'MFA_OK'::text, 'MFA_FAIL'::text, 'RECOVERY_USED'::text, 'PASSWORD_CHANGE'::text, 'PASSWORD_CHECK_FAIL'::text, 'USER_CREATE'::text, 'USER_UPDATE'::text, 'USER_DEACTIVATE'::text, 'USER_ACTIVATE'::text, 'PASSWORD_RESET'::text, 'MFA_RESET'::text, 'UNLOCK'::text])))
+    CONSTRAINT auth_events_type_check CHECK ((event_type = ANY (ARRAY['LOGIN_OK'::text, 'LOGIN_FAIL'::text, 'LOCKED'::text, 'LOGOUT'::text, 'SESSION_REVOKE'::text, 'MFA_ENROLL_BEGIN'::text, 'MFA_ENROLL'::text, 'MFA_OK'::text, 'MFA_FAIL'::text, 'RECOVERY_USED'::text, 'PASSWORD_CHANGE'::text, 'PASSWORD_CHECK_FAIL'::text, 'USER_CREATE'::text, 'USER_UPDATE'::text, 'USER_DEACTIVATE'::text, 'USER_ACTIVATE'::text, 'PASSWORD_RESET'::text, 'MFA_RESET'::text, 'UNLOCK'::text, 'REAUTH_OK'::text])))
 );
 
 
@@ -6843,6 +7019,13 @@ GRANT ALL ON FUNCTION public.cosine_distance(public.vector, public.vector) TO sv
 
 
 --
+-- Name: FUNCTION fn_admin_consume_reauth(); Type: ACL; Schema: public; Owner: -
+--
+
+REVOKE ALL ON FUNCTION public.fn_admin_consume_reauth() FROM PUBLIC;
+
+
+--
 -- Name: FUNCTION fn_admin_create_user(p_login text, p_display text, p_password_hash text, p_role text, p_department text, p_staff_id integer); Type: ACL; Schema: public; Owner: -
 --
 
@@ -6888,11 +7071,26 @@ REVOKE ALL ON FUNCTION public.fn_admin_revoke_sessions(p_user_id bigint) FROM PU
 
 
 --
+-- Name: FUNCTION fn_admin_self_action(); Type: ACL; Schema: public; Owner: -
+--
+
+REVOKE ALL ON FUNCTION public.fn_admin_self_action() FROM PUBLIC;
+
+
+--
 -- Name: FUNCTION fn_admin_set_active(p_user_id bigint, p_active boolean); Type: ACL; Schema: public; Owner: -
 --
 
 REVOKE ALL ON FUNCTION public.fn_admin_set_active(p_user_id bigint, p_active boolean) FROM PUBLIC;
 GRANT ALL ON FUNCTION public.fn_admin_set_active(p_user_id bigint, p_active boolean) TO svc_api;
+
+
+--
+-- Name: FUNCTION fn_admin_target_flags(p_user_id bigint); Type: ACL; Schema: public; Owner: -
+--
+
+REVOKE ALL ON FUNCTION public.fn_admin_target_flags(p_user_id bigint) FROM PUBLIC;
+GRANT ALL ON FUNCTION public.fn_admin_target_flags(p_user_id bigint) TO svc_api;
 
 
 --
@@ -7191,6 +7389,14 @@ GRANT ALL ON FUNCTION public.fn_auth_reauth_failed(p_token text, p_addr inet) TO
 
 
 --
+-- Name: FUNCTION fn_auth_reauth_ok(p_token text, p_addr inet); Type: ACL; Schema: public; Owner: -
+--
+
+REVOKE ALL ON FUNCTION public.fn_auth_reauth_ok(p_token text, p_addr inet) FROM PUBLIC;
+GRANT ALL ON FUNCTION public.fn_auth_reauth_ok(p_token text, p_addr inet) TO svc_auth;
+
+
+--
 -- Name: FUNCTION fn_auth_recovery_complete(p_token text, p_code text, p_new_token text, p_addr inet); Type: ACL; Schema: public; Owner: -
 --
 
@@ -7279,6 +7485,22 @@ GRANT ALL ON FUNCTION public.fn_case_assignable_users(p_event integer) TO svc_ap
 --
 
 REVOKE ALL ON FUNCTION public.fn_case_bad_input(p_code text) FROM PUBLIC;
+
+
+--
+-- Name: FUNCTION fn_case_blocked(p_event integer); Type: ACL; Schema: public; Owner: -
+--
+
+REVOKE ALL ON FUNCTION public.fn_case_blocked(p_event integer) FROM PUBLIC;
+GRANT ALL ON FUNCTION public.fn_case_blocked(p_event integer) TO svc_api;
+
+
+--
+-- Name: FUNCTION fn_case_can(p_event integer, p_action text); Type: ACL; Schema: public; Owner: -
+--
+
+REVOKE ALL ON FUNCTION public.fn_case_can(p_event integer, p_action text) FROM PUBLIC;
+GRANT ALL ON FUNCTION public.fn_case_can(p_event integer, p_action text) TO svc_api;
 
 
 --
@@ -7680,6 +7902,22 @@ GRANT ALL ON FUNCTION public.fn_vcase_assignable_users(p_asset integer, p_vuln i
 --
 
 REVOKE ALL ON FUNCTION public.fn_vcase_block_delete() FROM PUBLIC;
+
+
+--
+-- Name: FUNCTION fn_vcase_blocked(p_asset integer, p_vuln integer); Type: ACL; Schema: public; Owner: -
+--
+
+REVOKE ALL ON FUNCTION public.fn_vcase_blocked(p_asset integer, p_vuln integer) FROM PUBLIC;
+GRANT ALL ON FUNCTION public.fn_vcase_blocked(p_asset integer, p_vuln integer) TO svc_api;
+
+
+--
+-- Name: FUNCTION fn_vcase_can(p_asset integer, p_vuln integer, p_action text); Type: ACL; Schema: public; Owner: -
+--
+
+REVOKE ALL ON FUNCTION public.fn_vcase_can(p_asset integer, p_vuln integer, p_action text) FROM PUBLIC;
+GRANT ALL ON FUNCTION public.fn_vcase_can(p_asset integer, p_vuln integer, p_action text) TO svc_api;
 
 
 --
@@ -10041,5 +10279,5 @@ GRANT SELECT ON TABLE public.vw_priority_vulnerabilities TO svc_dashboard;
 -- PostgreSQL database dump complete
 --
 
-\unrestrict MEaF5dtylK98WHyPantqTU9iszMvvGYhsLC8l73boTKeKLMDKOtiLD07gNfng1r
+\unrestrict ZYBtmAI1ph8DZ4ojj0YeZHwdL6aT1oxb9m8gBxlfSoTIhBeDmiK2b4Viyyt5Lbo
 

@@ -1,0 +1,24 @@
+{% extends "base.html" %}
+{% block title %}확인 · security_db{% endblock %}
+{% block content %}
+{% set c = d.case %}
+<h1>{{ label(ACTION, action) }} 확인</h1>
+<div class="card wide warnbox">
+  <p><strong>⚠ 이 건을 종료합니다.</strong> 종료한 뒤에는 관리자·분석가가 사유를 적어 다시 열어야 합니다.</p>
+  <dl class="facts">
+    <dt>대상</dt><dd>{% if kind == 'event' %}이벤트 #{{ d.event_id }}{% else %}{{ d.cve_id or d.finding_ref or ('취약점 #' ~ d.vuln_id) }} · {{ d.asset_name }}{% endif %} · {{ label(SEVERITY_PLAIN, d.severity) }}</dd>
+    <dt>사유</dt><dd>{% if action == 'CLOSE' %}{{ label(REVIEW_KIND, c.review_kind) }}{% if c.proposed_reason %} · {{ label(REASON, c.proposed_reason) }}{% endif %}{% else %}{{ label(REASON, f.reason) }}{% endif %}</dd>
+    {% if f.accept_until %}<dt>위험 수용 끝</dt><dd>{{ f.accept_until }} (지나면 자동으로 다시 열림)</dd>{% endif %}
+    {% if f.duplicate_of %}<dt>원본</dt><dd>#{{ f.duplicate_of }}</dd>{% endif %}
+    <dt>메모</dt><dd class="text">{{ f.note or '—' }}</dd>
+  </dl>
+  <form method="post" action="{{ post }}">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <input type="hidden" name="confirmed" value="1">
+    <input type="hidden" name="action" value="{{ action }}">
+    {% for k in ['version','note','reason','duplicate_of','accept_until'] %}{% if f[k] %}<input type="hidden" name="{{ k }}" value="{{ f[k] }}">{% endif %}{% endfor %}
+    <button type="submit">{{ label(ACTION, action) }} — 확정</button>
+    <a href="{{ back }}" class="button secondary">취소</a>
+  </form>
+</div>
+{% endblock %}
