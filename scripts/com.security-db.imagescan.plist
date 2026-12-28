@@ -1,0 +1,55 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <!-- 3-2: 이미지 취약점 점검. 매일 한 번 깨어나 마지막 성공이 7일 지났을 때만 돈다(scan_images.sh 의 if-due 옵션).
+         잠자고 있었으면 깨어날 때, 꺼져 있었으면 다음 날 돈다. 컨테이너에 Docker 소켓을 주지 않으려고 맥에서 돌린다. -->
+    <key>Label</key>
+    <string>com.security-db.imagescan</string>
+
+    <key>ProgramArguments</key>
+    <array>
+        <string>/bin/bash</string>
+        <string>/Users/summer/security_db_project/scripts/scan_images.sh</string>
+        <string>--if-due</string>
+    </array>
+
+    <!-- 매일 12:40 -->
+    <key>StartCalendarInterval</key>
+    <dict>
+        <key>Hour</key>
+        <integer>12</integer>
+        <key>Minute</key>
+        <integer>40</integer>
+    </dict>
+
+    <key>RunAtLoad</key>
+    <false/>
+
+    <!-- 비밀값은 넣지 않는다 — 파일 경로만(PGPASSFILE, 웹훅 파일). 이 잡 전용 환경이라 셸에 export 하지 않는다 -->
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>PATH</key>
+        <string>/Users/summer/security_db_project/.venv/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+        <key>PGHOST</key>
+        <string>localhost</string>
+        <key>PGPORT</key>
+        <string>5434</string>
+        <key>PGDATABASE</key>
+        <string>security_db</string>
+        <key>PGSSLMODE</key>
+        <string>verify-full</string>
+        <key>PGSSLROOTCERT</key>
+        <string>/Users/summer/security_db_project/deploy/certs/ca.crt</string>
+        <key>PGPASSFILE</key>
+        <string>/Users/summer/security_db_project/secrets/pgpass</string>
+        <key>DISCORD_WEBHOOK_URL_FILE</key>
+        <string>/Users/summer/security_db_project/secrets/discord_webhook_url</string>
+    </dict>
+
+    <key>StandardOutPath</key>
+    <string>/Users/summer/Library/Logs/security-db-imagescan.out.log</string>
+    <key>StandardErrorPath</key>
+    <string>/Users/summer/Library/Logs/security-db-imagescan.err.log</string>
+</dict>
+</plist>

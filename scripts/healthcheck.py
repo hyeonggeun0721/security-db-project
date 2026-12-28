@@ -23,6 +23,8 @@ healthcheck.py — security_db 운영 헬스체크 + 실패 알림 (launchd 30�
                예전 "최신 matched_at 2h 이내"는 새 이벤트가 없으면 거짓 실패였다. 새 이벤트가 들어왔는데 처리가 멈추면 FAIL
   fresh_epss   nvd_cve_details.epss_model_date 2일 이내
   audit_chain  fn_verify_audit_chain() 결과 0행
+  image_scan   이미지 취약점 점검(3-2, 맥 launchd 가 매주)의 마지막 성공이 이미지마다 10일 이내.
+               한 번도 안 돌았으면 SKIP(처음 등록 전 거짓 실패 방지). 스케줄러 잡이 아니라서 jobs 표에는 없다
 
 ■ 알림 (alert_notifier.notify 재사용)
   같은 점검이 계속 FAIL 이면 하루 1번만. FAIL -> OK 로 돌아오면 '복구됨' 1번.
@@ -115,6 +117,8 @@ BACKUP_IN_PROGRESS = dt.timedelta(minutes=15)
 MATCH_PENDING_MAX = dt.timedelta(minutes=30)
 # FIRST 가 EPSS 를 매일 발행, epsssync 매일 05:00 -> 하루 밀림까지 허용
 EPSS_MAX_AGE_DAYS = 2
+# 이미지 점검은 7일마다(맥 launchd, 매일 깨어나 확인) — 실패해도 3일은 다시 해 볼 시간
+IMAGE_SCAN_MAX_AGE = dt.timedelta(days=10)
 # 깨어난 직후 밀린 잡을 돌릴 시간 — launchd 30분. container 는 catchup.sh(10분 주기)가 밀린 일일 잡을 채우는 시간까지 60분(1-6).
 # 유예 중에도 "실패한 실행"·"기록 없음" 은 그대로 FAIL 이고, 유예가 지나면 오래된 항목도 FAIL 로 알린다.
 WAKE_GRACE = dt.timedelta(minutes=60 if MODE == "container" else 30)
@@ -457,6 +461,33 @@ def check_freshness(conn, conn_err, jobs, now, awake_for):
     return out
 
 
+def eval_image_scan(rows, now, awake_for=None):
+    """rows: [(이미지, 마지막 성공 점검 시각|None)]. 하나도 없으면 아직 시작 전(SKIP), 일부만 없거나 오래되면 FAIL."""
+    if not any(at for _, at in rows):
+        return CheckResult("image_scan", "SKIP", "이미지 점검 기록 없음 — 아직 시작 전")
+    bad = [f"{name}: " + ("기록 없음" if at is None else f"{fmt_td(now - at)} 전")
+           for name, at in rows if at is None or now - at > IMAGE_SCAN_MAX_AGE]
+    if not bad:
+        oldest = max(now - at for _, at in rows)
+        return CheckResult("image_scan", "OK", f"이미지 {len(rows)}개, 가장 오래된 점검 {fmt_td(oldest)} 전")
+    msg = f"이미지 점검이 오래됨(기준 {IMAGE_SCAN_MAX_AGE.days}일) — " + ", ".join(bad)
+    if in_wake_grace(awake_for):
+        return CheckResult("image_scan", "SKIP", f"{msg}. 깨어난 지 {fmt_td(awake_for)} — 밀린 점검 대기")
+    return CheckResult("image_scan", "FAIL", msg)
+
+
+def check_image_scan(conn, conn_err, now, awake_for=None):
+    if conn is None:
+        return CheckResult("image_scan", "FAIL", f"DB 접속 실패: {conn_err}")
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT t.image_name, max(s.scanned_at) FROM image_scan_targets t "
+                        "LEFT JOIN image_scans s USING (image_name) GROUP BY 1 ORDER BY 1")
+            return eval_image_scan(cur.fetchall(), now, awake_for)
+    except Exception as e:
+        return _db_fail("image_scan", conn, e)
+
+
 def check_audit_chain(conn, conn_err):
     if conn is None:
         return CheckResult("audit_chain", "FAIL", f"DB 접속 실패: {conn_err}")
@@ -562,6 +593,7 @@ def run_checks(backup_dir, database, now):
     results.append(check_extension(conn, conn_err))
     results.extend(check_freshness(conn, conn_err, jobs, now, awake_for))
     results.append(check_audit_chain(conn, conn_err))
+    results.append(check_image_scan(conn, conn_err, now, awake_for))
     return results, conn
 
 
