@@ -74,7 +74,7 @@ _최종 갱신: 2026-12-28 18:25 KST — **2단계 완료**(2-6 보안 점검·�
 
 ### 5. 테스트 · CI
 - pytest **632개**(`run_tests.sh`, 12-28 18:15 전체 통과) — 실제 브라우저(Playwright Chromium) 시험 포함. 2-6 추가: `test_api_web_fixes.py` 7(A) · `test_login_watch_db.py` 8 · `test_docker_watch.py` 4(B) · `test_api_web_hardening.py` 14(C).
-- CI(`migrate-check.yml`, 매 push): DB·워커·API 이미지 빌드 → pip-audit(API 실패 처리, 워커 경고) → 빈 DB 에 V001~최신 → `미적용 0 · drift 0` → API 컨테이너 스모크 → pytest. 2-6 결과는 히스토리 끝의 CI 줄.
+- CI(`migrate-check.yml`, 매 push): DB·워커·API 이미지 빌드 → pip-audit(API 실패 처리, 워커 경고) → 빈 DB 에 V001~최신 → `미적용 0 · drift 0` → API 컨테이너 스모크 → pytest. 최근 성공 run 52269106473(`467f0d4`, 2-6) — 632 passed, V001~V060 재현 60·0·0, API 스모크 통과, pip-audit API 0건·워커 1건(pillow 13.0.0, 고친 판 없음, 경고).
 - CI·pytest 가 대신하지 않는 검증: `RUN_ORDER.md` 「CI 에서 빠지는 검증」.
 
 ### 6. 완료된 기능 (누적)
@@ -170,6 +170,8 @@ _최종 갱신: 2026-12-28 18:25 KST — **2단계 완료**(2-6 보안 점검·�
 **공개 저장소 개인·내부 정보 점검(목록만, 이력은 고치지 않음)**: 커밋 작성자 이메일(69커밋 전부), `PROJECT_LOG` 의 git 사용자 줄, GitHub 아이디, 맥 홈 경로 `/Users/<이름>`(plist 8개·KISA 가져오기 로그 2개·`RUN_ORDER.md`·지시서 0-3), 다른 프로젝트 이름(`aegis-postgres` — compose·.env.example·api_admin·RUN_ORDER·LOG, FDS·course DB·`~/fds` — LOG·지시서), Anaconda 경로. 사설 IP 는 예시 자산(192.168.x)뿐.
 
 **사용자 할 일**: `secrets/roles_*.txt` 5개(svc_loginwatch 포함)를 비밀번호 관리자로 옮긴 뒤 지우기. 옛 V016 role 비밀번호 비교는 "확인 안 함".
+
+**CI**: push 뒤 첫 run 52265407909(`6a8e665`)는 응답 시간 시험 1개 실패(분석가 할 일 1.08초, 다시 돌려 1.12초, 기준 1초 — 나머지 631 통과). 사용자 결정으로 로컬 1초·CI 만 2초로 나눔(`467f0d4`, 운영 변경 없음) → **run 52269106473 성공**: 632 passed, 빈 DB V001~V060 60·0·0, API 컨테이너 스모크 통과, pip-audit API 0건·워커 1건(pillow 13.0.0, 고친 판 없음 — 경고).
 
 ### 2026-12-28 KST — 2단계(2-5): 종료 확인 회차 기준·잠금 순서(V056) + 웹 화면·관리 재확인(V057)
 
