@@ -2,7 +2,7 @@
 -- PostgreSQL database dump
 --
 
-\restrict CHdqkmW0hGqrhzavMReiayO4EPmS1cbxtGnUujWb2ClEqkNWvGiaWx6leincI2C
+\restrict MEaF5dtylK98WHyPantqTU9iszMvvGYhsLC8l73boTKeKLMDKOtiLD07gNfng1r
 
 -- Dumped from database version 15.20 (Debian 15.20-1.pgdg12+1)
 -- Dumped by pg_dump version 15.20 (Homebrew)
@@ -81,6 +81,7 @@ BEGIN
         RAISE EXCEPTION '관리자만 할 수 있습니다' USING ERRCODE = 'insufficient_privilege';
     END IF;
     PERFORM pg_advisory_xact_lock(45170051);
+    PERFORM fn_audit_chain_lock_now();                 -- V056: 관리 잠금 → 체인 잠금 → 사용자 행
     RETURN v_admin;
 END $$;
 
@@ -480,6 +481,23 @@ BEGIN
     PERFORM pg_advisory_xact_lock(45170047);
     RETURN NULL;
 END $$;
+
+
+--
+-- Name: fn_audit_chain_lock_now(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.fn_audit_chain_lock_now() RETURNS void
+    LANGUAGE sql
+    SET search_path TO 'pg_catalog', 'public', 'pg_temp'
+    AS $$ SELECT pg_advisory_xact_lock(45170047) $$;
+
+
+--
+-- Name: FUNCTION fn_audit_chain_lock_now(); Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON FUNCTION public.fn_audit_chain_lock_now() IS 'V056 감사 해시체인 잠금(트랜잭션 끝까지). 행을 SELECT … FOR UPDATE 로 잠그기 전에 부른다';
 
 
 --
@@ -1365,7 +1383,7 @@ END $$;
 CREATE FUNCTION public.fn_case_assign(p_event integer, p_assignee bigint, p_version integer, p_note text DEFAULT NULL::text) RETURNS jsonb
     LANGUAGE sql SECURITY DEFINER
     SET search_path TO 'pg_catalog', 'public', 'pg_temp'
-    AS $$ SELECT fn_case_apply('ASSIGN', p_event, p_version, p_assignee => p_assignee, p_note => p_note) $$;
+    AS $$ SELECT fn_audit_chain_lock_now(); SELECT fn_case_apply('ASSIGN', p_event, p_version, p_assignee => p_assignee, p_note => p_note) $$;
 
 
 --
@@ -1424,7 +1442,7 @@ END $$;
 CREATE FUNCTION public.fn_case_claim(p_event integer, p_version integer) RETURNS jsonb
     LANGUAGE sql SECURITY DEFINER
     SET search_path TO 'pg_catalog', 'public', 'pg_temp'
-    AS $$ SELECT fn_case_apply('CLAIM', p_event, p_version) $$;
+    AS $$ SELECT fn_audit_chain_lock_now(); SELECT fn_case_apply('CLAIM', p_event, p_version) $$;
 
 
 --
@@ -1434,7 +1452,7 @@ CREATE FUNCTION public.fn_case_claim(p_event integer, p_version integer) RETURNS
 CREATE FUNCTION public.fn_case_close(p_event integer, p_version integer, p_note text DEFAULT NULL::text) RETURNS jsonb
     LANGUAGE sql SECURITY DEFINER
     SET search_path TO 'pg_catalog', 'public', 'pg_temp'
-    AS $$ SELECT fn_case_apply('CLOSE', p_event, p_version, p_note => p_note) $$;
+    AS $$ SELECT fn_audit_chain_lock_now(); SELECT fn_case_apply('CLOSE', p_event, p_version, p_note => p_note) $$;
 
 
 --
@@ -1444,8 +1462,18 @@ CREATE FUNCTION public.fn_case_close(p_event integer, p_version integer, p_note 
 CREATE FUNCTION public.fn_case_close_now(p_event integer, p_reason text, p_note text, p_duplicate_of integer, p_version integer) RETURNS jsonb
     LANGUAGE sql SECURITY DEFINER
     SET search_path TO 'pg_catalog', 'public', 'pg_temp'
-    AS $$ SELECT fn_case_apply('CLOSE_NOW', p_event, p_version, p_reason => p_reason, p_note => p_note,
+    AS $$ SELECT fn_audit_chain_lock_now(); SELECT fn_case_apply('CLOSE_NOW', p_event, p_version, p_reason => p_reason, p_note => p_note,
                            p_duplicate_of => p_duplicate_of) $$;
+
+
+--
+-- Name: fn_case_cycle_floor(integer); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.fn_case_cycle_floor(p_event integer) RETURNS bigint
+    LANGUAGE sql STABLE
+    SET search_path TO 'pg_catalog', 'public', 'pg_temp'
+    AS $$ SELECT coalesce(max(h.history_id), 0) FROM event_case_history h WHERE h.event_id = p_event AND h.action = 'REOPEN' $$;
 
 
 --
@@ -1529,7 +1557,8 @@ CREATE FUNCTION public.fn_case_dept_responded(p_event integer) RETURNS boolean
     SET search_path TO 'pg_catalog', 'public', 'pg_temp'
     AS $$
     SELECT EXISTS (SELECT 1 FROM event_case_history h
-                   WHERE h.event_id = p_event AND h.action = 'RESPOND' AND h.actor_role = 'DEPT_USER')
+                   WHERE h.event_id = p_event AND h.action = 'RESPOND' AND h.actor_role = 'DEPT_USER'
+                     AND h.history_id > fn_case_cycle_floor(p_event))
 $$;
 
 
@@ -1646,10 +1675,12 @@ CREATE FUNCTION public.fn_case_is_actor(p_user bigint, p_event integer) RETURNS 
     LANGUAGE sql STABLE
     SET search_path TO 'pg_catalog', 'public', 'pg_temp'
     AS $$
-    SELECT EXISTS (SELECT 1 FROM event_case_history h
-                   WHERE h.event_id = p_event AND h.actor_user_id = p_user
+    WITH f AS (SELECT fn_case_cycle_floor(p_event) AS floor_id)
+    SELECT EXISTS (SELECT 1 FROM event_case_history h, f
+                   WHERE h.event_id = p_event AND h.actor_user_id = p_user AND h.history_id > f.floor_id
                      AND h.action IN ('RESPOND', 'REQUEST_REVIEW', 'PROPOSE_CLOSE'))
-        OR EXISTS (SELECT 1 FROM responses r WHERE r.event_id = p_event AND r.app_user_id = p_user)
+        OR EXISTS (SELECT 1 FROM responses r, f
+                   WHERE f.floor_id = 0 AND r.event_id = p_event AND r.app_user_id = p_user)
 $$;
 
 
@@ -1749,7 +1780,7 @@ END $$;
 CREATE FUNCTION public.fn_case_propose_close(p_event integer, p_reason text, p_note text, p_duplicate_of integer, p_version integer) RETURNS jsonb
     LANGUAGE sql SECURITY DEFINER
     SET search_path TO 'pg_catalog', 'public', 'pg_temp'
-    AS $$ SELECT fn_case_apply('PROPOSE_CLOSE', p_event, p_version, p_reason => p_reason, p_note => p_note,
+    AS $$ SELECT fn_audit_chain_lock_now(); SELECT fn_case_apply('PROPOSE_CLOSE', p_event, p_version, p_reason => p_reason, p_note => p_note,
                            p_duplicate_of => p_duplicate_of) $$;
 
 
@@ -1808,7 +1839,7 @@ END $$;
 CREATE FUNCTION public.fn_case_reopen(p_event integer, p_note text, p_assignee bigint, p_version integer) RETURNS jsonb
     LANGUAGE sql SECURITY DEFINER
     SET search_path TO 'pg_catalog', 'public', 'pg_temp'
-    AS $$ SELECT fn_case_apply('REOPEN', p_event, p_version, p_assignee => p_assignee, p_note => p_note) $$;
+    AS $$ SELECT fn_audit_chain_lock_now(); SELECT fn_case_apply('REOPEN', p_event, p_version, p_assignee => p_assignee, p_note => p_note) $$;
 
 
 --
@@ -1818,7 +1849,7 @@ CREATE FUNCTION public.fn_case_reopen(p_event integer, p_note text, p_assignee b
 CREATE FUNCTION public.fn_case_request_review(p_event integer, p_version integer, p_note text DEFAULT NULL::text) RETURNS jsonb
     LANGUAGE sql SECURITY DEFINER
     SET search_path TO 'pg_catalog', 'public', 'pg_temp'
-    AS $$ SELECT fn_case_apply('REQUEST_REVIEW', p_event, p_version, p_note => p_note) $$;
+    AS $$ SELECT fn_audit_chain_lock_now(); SELECT fn_case_apply('REQUEST_REVIEW', p_event, p_version, p_note => p_note) $$;
 
 
 --
@@ -1828,7 +1859,7 @@ CREATE FUNCTION public.fn_case_request_review(p_event integer, p_version integer
 CREATE FUNCTION public.fn_case_respond(p_event integer, p_action text, p_request_id uuid, p_version integer) RETURNS jsonb
     LANGUAGE sql SECURITY DEFINER
     SET search_path TO 'pg_catalog', 'public', 'pg_temp'
-    AS $$ SELECT fn_case_apply('RESPOND', p_event, p_version, p_text => p_action, p_request_id => p_request_id) $$;
+    AS $$ SELECT fn_audit_chain_lock_now(); SELECT fn_case_apply('RESPOND', p_event, p_version, p_text => p_action, p_request_id => p_request_id) $$;
 
 
 --
@@ -1919,7 +1950,7 @@ END $$;
 CREATE FUNCTION public.fn_case_send_back(p_event integer, p_note text, p_version integer) RETURNS jsonb
     LANGUAGE sql SECURITY DEFINER
     SET search_path TO 'pg_catalog', 'public', 'pg_temp'
-    AS $$ SELECT fn_case_apply('SEND_BACK', p_event, p_version, p_note => p_note) $$;
+    AS $$ SELECT fn_audit_chain_lock_now(); SELECT fn_case_apply('SEND_BACK', p_event, p_version, p_note => p_note) $$;
 
 
 --
@@ -1929,7 +1960,7 @@ CREATE FUNCTION public.fn_case_send_back(p_event integer, p_note text, p_version
 CREATE FUNCTION public.fn_case_start(p_event integer, p_version integer) RETURNS jsonb
     LANGUAGE sql SECURITY DEFINER
     SET search_path TO 'pg_catalog', 'public', 'pg_temp'
-    AS $$ SELECT fn_case_apply('START', p_event, p_version) $$;
+    AS $$ SELECT fn_audit_chain_lock_now(); SELECT fn_case_apply('START', p_event, p_version) $$;
 
 
 --
@@ -2124,6 +2155,7 @@ CREATE FUNCTION public.fn_deadline_refresh() RETURNS jsonb
     AS $$
 DECLARE k record; v_expired integer; v_shrunk integer := 0;
 BEGIN
+    PERFORM fn_audit_chain_lock_now();                 -- V056
     v_expired := fn_vcase_expire_acceptances(now());
     FOR k IN SELECT av.asset_id, av.vuln_id FROM asset_vulnerabilities av JOIN vuln_cases c USING (asset_id, vuln_id)
              WHERE c.state <> 'CLOSED' ORDER BY av.asset_id, av.vuln_id FOR NO KEY UPDATE OF av LOOP
@@ -2552,7 +2584,7 @@ END $$;
 CREATE FUNCTION public.fn_vcase_assign(p_asset integer, p_vuln integer, p_assignee bigint, p_version integer, p_note text DEFAULT NULL::text) RETURNS jsonb
     LANGUAGE sql SECURITY DEFINER
     SET search_path TO 'pg_catalog', 'public', 'pg_temp'
-    AS $$ SELECT fn_vcase_apply('ASSIGN', p_asset, p_vuln, p_version, p_assignee => p_assignee, p_note => p_note) $$;
+    AS $$ SELECT fn_audit_chain_lock_now(); SELECT fn_vcase_apply('ASSIGN', p_asset, p_vuln, p_version, p_assignee => p_assignee, p_note => p_note) $$;
 
 
 --
@@ -2614,7 +2646,7 @@ END $$;
 CREATE FUNCTION public.fn_vcase_claim(p_asset integer, p_vuln integer, p_version integer) RETURNS jsonb
     LANGUAGE sql SECURITY DEFINER
     SET search_path TO 'pg_catalog', 'public', 'pg_temp'
-    AS $$ SELECT fn_vcase_apply('CLAIM', p_asset, p_vuln, p_version) $$;
+    AS $$ SELECT fn_audit_chain_lock_now(); SELECT fn_vcase_apply('CLAIM', p_asset, p_vuln, p_version) $$;
 
 
 --
@@ -2624,7 +2656,7 @@ CREATE FUNCTION public.fn_vcase_claim(p_asset integer, p_vuln integer, p_version
 CREATE FUNCTION public.fn_vcase_close(p_asset integer, p_vuln integer, p_version integer, p_note text DEFAULT NULL::text, p_accept_until date DEFAULT NULL::date) RETURNS jsonb
     LANGUAGE sql SECURITY DEFINER
     SET search_path TO 'pg_catalog', 'public', 'pg_temp'
-    AS $$ SELECT fn_vcase_apply('CLOSE', p_asset, p_vuln, p_version, p_note => p_note, p_accept_until => p_accept_until) $$;
+    AS $$ SELECT fn_audit_chain_lock_now(); SELECT fn_vcase_apply('CLOSE', p_asset, p_vuln, p_version, p_note => p_note, p_accept_until => p_accept_until) $$;
 
 
 --
@@ -2634,7 +2666,7 @@ CREATE FUNCTION public.fn_vcase_close(p_asset integer, p_vuln integer, p_version
 CREATE FUNCTION public.fn_vcase_close_now(p_asset integer, p_vuln integer, p_reason text, p_note text, p_version integer, p_accept_until date DEFAULT NULL::date) RETURNS jsonb
     LANGUAGE sql SECURITY DEFINER
     SET search_path TO 'pg_catalog', 'public', 'pg_temp'
-    AS $$ SELECT fn_vcase_apply('CLOSE_NOW', p_asset, p_vuln, p_version, p_reason => p_reason, p_note => p_note,
+    AS $$ SELECT fn_audit_chain_lock_now(); SELECT fn_vcase_apply('CLOSE_NOW', p_asset, p_vuln, p_version, p_reason => p_reason, p_note => p_note,
                             p_accept_until => p_accept_until) $$;
 
 
@@ -2663,6 +2695,17 @@ END $$;
 
 
 --
+-- Name: fn_vcase_cycle_floor(integer, integer); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.fn_vcase_cycle_floor(p_asset integer, p_vuln integer) RETURNS bigint
+    LANGUAGE sql STABLE
+    SET search_path TO 'pg_catalog', 'public', 'pg_temp'
+    AS $$ SELECT coalesce(max(h.history_id), 0) FROM vuln_case_history h
+      WHERE h.asset_id = p_asset AND h.vuln_id = p_vuln AND h.action IN ('REOPEN', 'AUTO_REOPEN') $$;
+
+
+--
 -- Name: fn_vcase_dept_responded(integer, integer); Type: FUNCTION; Schema: public; Owner: -
 --
 
@@ -2671,7 +2714,8 @@ CREATE FUNCTION public.fn_vcase_dept_responded(p_asset integer, p_vuln integer) 
     SET search_path TO 'pg_catalog', 'public', 'pg_temp'
     AS $$
     SELECT EXISTS (SELECT 1 FROM vuln_case_history h
-                   WHERE h.asset_id = p_asset AND h.vuln_id = p_vuln AND h.action = 'RESPOND' AND h.actor_role = 'DEPT_USER')
+                   WHERE h.asset_id = p_asset AND h.vuln_id = p_vuln AND h.action = 'RESPOND' AND h.actor_role = 'DEPT_USER'
+                     AND h.history_id > fn_vcase_cycle_floor(p_asset, p_vuln))
 $$;
 
 
@@ -2718,6 +2762,7 @@ CREATE FUNCTION public.fn_vcase_expire_acceptances(p_now timestamp with time zon
     AS $$
 DECLARE r record; n integer := 0; v_due date;
 BEGIN
+    PERFORM fn_audit_chain_lock_now();                 -- V056: 체인 잠금 → 행 순서
     FOR r IN SELECT av.asset_id, av.vuln_id FROM asset_vulnerabilities av JOIN vuln_cases c USING (asset_id, vuln_id)
              WHERE c.state = 'CLOSED' AND c.close_reason = 'RISK_ACCEPTED' AND c.accepted_until < fn_kst_date(p_now)
              ORDER BY av.asset_id, av.vuln_id FOR NO KEY UPDATE OF av
@@ -2773,10 +2818,12 @@ CREATE FUNCTION public.fn_vcase_is_actor(p_user bigint, p_asset integer, p_vuln 
     LANGUAGE sql STABLE
     SET search_path TO 'pg_catalog', 'public', 'pg_temp'
     AS $$
-    SELECT EXISTS (SELECT 1 FROM vuln_case_history h
-                   WHERE h.asset_id = p_asset AND h.vuln_id = p_vuln AND h.actor_user_id = p_user
+    WITH f AS (SELECT fn_vcase_cycle_floor(p_asset, p_vuln) AS floor_id)
+    SELECT EXISTS (SELECT 1 FROM vuln_case_history h, f
+                   WHERE h.asset_id = p_asset AND h.vuln_id = p_vuln AND h.actor_user_id = p_user AND h.history_id > f.floor_id
                      AND h.action IN ('RESPOND', 'REQUEST_REVIEW', 'PROPOSE_CLOSE'))
-        OR EXISTS (SELECT 1 FROM vuln_case_responses r WHERE r.asset_id = p_asset AND r.vuln_id = p_vuln AND r.app_user_id = p_user)
+        OR EXISTS (SELECT 1 FROM vuln_case_responses r, f
+                   WHERE f.floor_id = 0 AND r.asset_id = p_asset AND r.vuln_id = p_vuln AND r.app_user_id = p_user)
 $$;
 
 
@@ -2960,7 +3007,7 @@ END $$;
 CREATE FUNCTION public.fn_vcase_propose_close(p_asset integer, p_vuln integer, p_reason text, p_note text, p_version integer) RETURNS jsonb
     LANGUAGE sql SECURITY DEFINER
     SET search_path TO 'pg_catalog', 'public', 'pg_temp'
-    AS $$ SELECT fn_vcase_apply('PROPOSE_CLOSE', p_asset, p_vuln, p_version, p_reason => p_reason, p_note => p_note) $$;
+    AS $$ SELECT fn_audit_chain_lock_now(); SELECT fn_vcase_apply('PROPOSE_CLOSE', p_asset, p_vuln, p_version, p_reason => p_reason, p_note => p_note) $$;
 
 
 --
@@ -3004,7 +3051,7 @@ END $$;
 CREATE FUNCTION public.fn_vcase_reopen(p_asset integer, p_vuln integer, p_note text, p_assignee bigint, p_version integer) RETURNS jsonb
     LANGUAGE sql SECURITY DEFINER
     SET search_path TO 'pg_catalog', 'public', 'pg_temp'
-    AS $$ SELECT fn_vcase_apply('REOPEN', p_asset, p_vuln, p_version, p_assignee => p_assignee, p_note => p_note) $$;
+    AS $$ SELECT fn_audit_chain_lock_now(); SELECT fn_vcase_apply('REOPEN', p_asset, p_vuln, p_version, p_assignee => p_assignee, p_note => p_note) $$;
 
 
 --
@@ -3014,7 +3061,7 @@ CREATE FUNCTION public.fn_vcase_reopen(p_asset integer, p_vuln integer, p_note t
 CREATE FUNCTION public.fn_vcase_request_review(p_asset integer, p_vuln integer, p_version integer, p_note text DEFAULT NULL::text) RETURNS jsonb
     LANGUAGE sql SECURITY DEFINER
     SET search_path TO 'pg_catalog', 'public', 'pg_temp'
-    AS $$ SELECT fn_vcase_apply('REQUEST_REVIEW', p_asset, p_vuln, p_version, p_note => p_note) $$;
+    AS $$ SELECT fn_audit_chain_lock_now(); SELECT fn_vcase_apply('REQUEST_REVIEW', p_asset, p_vuln, p_version, p_note => p_note) $$;
 
 
 --
@@ -3024,7 +3071,7 @@ CREATE FUNCTION public.fn_vcase_request_review(p_asset integer, p_vuln integer, 
 CREATE FUNCTION public.fn_vcase_respond(p_asset integer, p_vuln integer, p_action text, p_request_id uuid, p_version integer) RETURNS jsonb
     LANGUAGE sql SECURITY DEFINER
     SET search_path TO 'pg_catalog', 'public', 'pg_temp'
-    AS $$ SELECT fn_vcase_apply('RESPOND', p_asset, p_vuln, p_version, p_text => p_action, p_request_id => p_request_id) $$;
+    AS $$ SELECT fn_audit_chain_lock_now(); SELECT fn_vcase_apply('RESPOND', p_asset, p_vuln, p_version, p_text => p_action, p_request_id => p_request_id) $$;
 
 
 --
@@ -3104,7 +3151,7 @@ END $$;
 CREATE FUNCTION public.fn_vcase_send_back(p_asset integer, p_vuln integer, p_note text, p_version integer) RETURNS jsonb
     LANGUAGE sql SECURITY DEFINER
     SET search_path TO 'pg_catalog', 'public', 'pg_temp'
-    AS $$ SELECT fn_vcase_apply('SEND_BACK', p_asset, p_vuln, p_version, p_note => p_note) $$;
+    AS $$ SELECT fn_audit_chain_lock_now(); SELECT fn_vcase_apply('SEND_BACK', p_asset, p_vuln, p_version, p_note => p_note) $$;
 
 
 --
@@ -3146,7 +3193,7 @@ END $$;
 CREATE FUNCTION public.fn_vcase_start(p_asset integer, p_vuln integer, p_version integer) RETURNS jsonb
     LANGUAGE sql SECURITY DEFINER
     SET search_path TO 'pg_catalog', 'public', 'pg_temp'
-    AS $$ SELECT fn_vcase_apply('START', p_asset, p_vuln, p_version) $$;
+    AS $$ SELECT fn_audit_chain_lock_now(); SELECT fn_vcase_apply('START', p_asset, p_vuln, p_version) $$;
 
 
 --
@@ -5462,6 +5509,20 @@ CREATE TRIGGER trg_audit_lock_app_users BEFORE INSERT OR DELETE OR UPDATE ON pub
 
 
 --
+-- Name: asset_vulnerabilities trg_audit_lock_asset_vulnerabilities; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER trg_audit_lock_asset_vulnerabilities BEFORE INSERT OR DELETE OR UPDATE ON public.asset_vulnerabilities FOR EACH STATEMENT EXECUTE FUNCTION public.fn_audit_chain_lock();
+
+
+--
+-- Name: assets trg_audit_lock_assets; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER trg_audit_lock_assets BEFORE INSERT OR DELETE OR UPDATE ON public.assets FOR EACH STATEMENT EXECUTE FUNCTION public.fn_audit_chain_lock();
+
+
+--
 -- Name: deadline_policy trg_audit_lock_deadline_policy; Type: TRIGGER; Schema: public; Owner: -
 --
 
@@ -5483,6 +5544,13 @@ CREATE TRIGGER trg_audit_lock_event_cases BEFORE DELETE OR UPDATE ON public.even
 
 
 --
+-- Name: nvd_cve_details trg_audit_lock_nvd_cve_details; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER trg_audit_lock_nvd_cve_details BEFORE INSERT OR DELETE OR UPDATE ON public.nvd_cve_details FOR EACH STATEMENT EXECUTE FUNCTION public.fn_audit_chain_lock();
+
+
+--
 -- Name: responses trg_audit_lock_responses; Type: TRIGGER; Schema: public; Owner: -
 --
 
@@ -5501,6 +5569,13 @@ CREATE TRIGGER trg_audit_lock_security_events BEFORE INSERT OR DELETE OR UPDATE 
 --
 
 CREATE TRIGGER trg_audit_lock_vuln_cases BEFORE DELETE OR UPDATE ON public.vuln_cases FOR EACH STATEMENT EXECUTE FUNCTION public.fn_audit_chain_lock();
+
+
+--
+-- Name: vulnerabilities trg_audit_lock_vulnerabilities; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER trg_audit_lock_vulnerabilities BEFORE INSERT OR DELETE OR UPDATE ON public.vulnerabilities FOR EACH STATEMENT EXECUTE FUNCTION public.fn_audit_chain_lock();
 
 
 --
@@ -6944,6 +7019,13 @@ REVOKE ALL ON FUNCTION public.fn_audit_chain_lock() FROM PUBLIC;
 
 
 --
+-- Name: FUNCTION fn_audit_chain_lock_now(); Type: ACL; Schema: public; Owner: -
+--
+
+REVOKE ALL ON FUNCTION public.fn_audit_chain_lock_now() FROM PUBLIC;
+
+
+--
 -- Name: FUNCTION fn_audit_hash(p_version smallint, p_prev text, p_table text, p_row_pk text, p_op text, p_old jsonb, p_new jsonb, p_actor text, p_changed_at timestamp with time zone, p_app_user_id bigint); Type: ACL; Schema: public; Owner: -
 --
 
@@ -7221,6 +7303,13 @@ GRANT ALL ON FUNCTION public.fn_case_close(p_event integer, p_version integer, p
 
 REVOKE ALL ON FUNCTION public.fn_case_close_now(p_event integer, p_reason text, p_note text, p_duplicate_of integer, p_version integer) FROM PUBLIC;
 GRANT ALL ON FUNCTION public.fn_case_close_now(p_event integer, p_reason text, p_note text, p_duplicate_of integer, p_version integer) TO svc_api;
+
+
+--
+-- Name: FUNCTION fn_case_cycle_floor(p_event integer); Type: ACL; Schema: public; Owner: -
+--
+
+REVOKE ALL ON FUNCTION public.fn_case_cycle_floor(p_event integer) FROM PUBLIC;
 
 
 --
@@ -7622,6 +7711,13 @@ GRANT ALL ON FUNCTION public.fn_vcase_close_now(p_asset integer, p_vuln integer,
 --
 
 REVOKE ALL ON FUNCTION public.fn_vcase_cycle() FROM PUBLIC;
+
+
+--
+-- Name: FUNCTION fn_vcase_cycle_floor(p_asset integer, p_vuln integer); Type: ACL; Schema: public; Owner: -
+--
+
+REVOKE ALL ON FUNCTION public.fn_vcase_cycle_floor(p_asset integer, p_vuln integer) FROM PUBLIC;
 
 
 --
@@ -9945,5 +10041,5 @@ GRANT SELECT ON TABLE public.vw_priority_vulnerabilities TO svc_dashboard;
 -- PostgreSQL database dump complete
 --
 
-\unrestrict CHdqkmW0hGqrhzavMReiayO4EPmS1cbxtGnUujWb2ClEqkNWvGiaWx6leincI2C
+\unrestrict MEaF5dtylK98WHyPantqTU9iszMvvGYhsLC8l73boTKeKLMDKOtiLD07gNfng1r
 

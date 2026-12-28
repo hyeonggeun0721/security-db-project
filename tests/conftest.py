@@ -40,6 +40,7 @@ import pytest
 
 SCRATCH_DB = "security_db_pytest"
 API_SCRATCH_DB = "security_db_pytest_api"   # API 시험(2-2B) 전용 — 앱이 자기 연결로 커밋하므로 다른 시험과 나눈다
+LOCK_SCRATCH_DB = "security_db_pytest_lock"  # 동시 실행·교착 시험(2-5A) 전용 — 여러 연결이 실제로 커밋한다
 LIVE_DB_FORBIDDEN = "security_db"     # 라이브 — 절대 접속 금지
 MAINT_DB = "template1"               # CREATE/DROP DATABASE 발행 전용 (항상 존재)
 TEST_CLUSTER_NAME = "security_db_test"   # compose db-test 의 -c cluster_name — 이 클러스터에서만 실행
@@ -51,9 +52,9 @@ def _connect(dbname):
     """허용된 dbname 만 접속한다. 그 외(특히 라이브 security_db)는 즉시 차단."""
     if dbname == LIVE_DB_FORBIDDEN:
         raise RuntimeError("안전장치: 라이브 DB(security_db) 접속은 이 스위트에서 금지됨")
-    if dbname not in (SCRATCH_DB, API_SCRATCH_DB, MAINT_DB):
+    if dbname not in (SCRATCH_DB, API_SCRATCH_DB, LOCK_SCRATCH_DB, MAINT_DB):
         raise RuntimeError(
-            f"안전장치: 허용 dbname 은 {SCRATCH_DB!r}·{API_SCRATCH_DB!r} 또는 유지보수용 {MAINT_DB!r} 뿐 (요청: {dbname!r})"
+            f"안전장치: 허용 dbname 은 {SCRATCH_DB!r}·{API_SCRATCH_DB!r}·{LOCK_SCRATCH_DB!r} 또는 유지보수용 {MAINT_DB!r} 뿐 (요청: {dbname!r})"
         )
     return psycopg2.connect(dbname=dbname)
 
@@ -162,6 +163,18 @@ def api_scratch_db():
             c.close()
         if not os.environ.get("PYTEST_KEEP_DB"):
             _drop_scratch(API_SCRATCH_DB)
+
+
+@pytest.fixture(scope="module")
+def lock_scratch_db():
+    """동시 실행 시험용 스크래치 DB(모듈마다 새로). 연결이 각자 커밋하므로 다른 시험 DB 와 나눈다."""
+    _assert_test_cluster()
+    _provision(LOCK_SCRATCH_DB)
+    try:
+        yield LOCK_SCRATCH_DB
+    finally:
+        if not os.environ.get("PYTEST_KEEP_DB"):
+            _drop_scratch(LOCK_SCRATCH_DB)
 
 
 @pytest.fixture(scope="session")

@@ -67,16 +67,20 @@ def embed_pending_events(conn, model, dry_run):
         return 0
 
     print(f"{len(rows)}건 이벤트 임베딩 생성 중...")
+    # 2-5A: 임베딩을 모두 만든 뒤에 UPDATE 한다. security_events UPDATE 는 감사 체인 잠금을 트랜잭션 끝까지 쥐므로,
+    # 계산을 UPDATE 사이에 두면 그동안 처리 동작(배정·조치)이 모두 기다린다(db-test: 20건 × 40ms → 맡기 0.9초 대기).
+    conn.commit()                                     # 위 SELECT 의 트랜잭션을 닫고 계산
+    vecs = []
     for event_id, description in rows:
-        vec = model.encode(description).tolist()
-        if not dry_run:
-            cur.execute(
-                "UPDATE security_events SET embedding = %s::vector WHERE event_id = %s",
-                (vec, event_id),
-            )
+        vecs.append((event_id, model.encode(description).tolist()))
         print(f"  - event_id={event_id} 임베딩 완료{' (dry-run, 미저장)' if dry_run else ''}")
 
     if not dry_run:
+        for event_id, vec in vecs:
+            cur.execute(
+                "UPDATE security_events SET embedding = %s::vector WHERE event_id = %s AND embedding IS NULL",
+                (vec, event_id),
+            )
         conn.commit()
     cur.close()
     return len(rows)
