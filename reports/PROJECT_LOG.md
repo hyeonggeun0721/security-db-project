@@ -9,7 +9,7 @@
 
 ## 현재 상태
 
-_최종 갱신: 2026-12-28 20:40 KST — **3단계 시작: 3-1 데이터 출처 완료**(V061 운영 적용 20:28). 운영 값은 12-28 20:31 기준_
+_최종 갱신: 2026-12-28 23:14 KST — **3-2A(이미지 취약점 점검, 코드·시험) 완료, 작업 브랜치에만 있음 · 운영에는 아직 적용 안 함**. 아래 운영 값은 3-1 때(12-28 20:31) 그대로이며 V062·V063 은 미적용. 다음은 3-2B(맥) — 할 일 순서는 히스토리 맨 위 항목_
 
 ### 1. 위치 · 환경
 - 경로 **`~/security_db_project/`**. GitHub **공개(PUBLIC)** 저장소 `origin` → `github.com/hyeonggeun0721/security-db-project`. 비밀번호·키·인증서·덤프는 절대 커밋 금지(`.gitignore`: `.env*`, `secrets/`, `deploy/certs/`, `db_backups/`, `logs/`, `*.dump`, `reports/private/` 등). 매 라운드 commit + push.
@@ -139,12 +139,65 @@ _최종 갱신: 2026-12-28 20:40 KST — **3단계 시작: 3-1 데이터 출처 
 |---|---|
 | 1. 운영 기반 | ✅ 완료(2026-12-25) |
 | 2. API·사용자 | ✅ 완료(2026-12-28) — 2-1 · 2-2A · 2-2B · 2-3 · 2-4 · 2-5 · 2-6. 계획 `reports/prompts/2-0_2단계_계획.md` |
-| 3. 실제 데이터 수집 | 진행 중 — ✅ 3-1 데이터 출처. 다음 3-2 Trivy, 그 뒤 Linux VM 로그 → edr-agent. 계획 `reports/prompts/3-0_3단계_계획.md` |
+| 3. 실제 데이터 수집 | 진행 중 — ✅ 3-1 데이터 출처 · 3-2A 이미지 점검 코드(운영 미적용). 다음 3-2B 맥에서 실제 검사·운영 적용, 그 뒤 Linux VM 로그 → edr-agent. 계획 `reports/prompts/3-0_3단계_계획.md` |
 | 4. 규모·품질 | 대용량 부하 테스트, 파티셔닝 재설계, RLS 성능, 테스트 확대, **확인 대기 건마다 `fn_case_can`을 부르는 구조를 한 번에 판정하도록 바꾸고 CI 기준도 1초로 되돌리기** |
 
 ---
 
 ## 히스토리
+
+### 2026-12-28 23:14 KST — 3단계(3-2A): 컨테이너 이미지 취약점 점검 — 코드·시험(클라우드, 운영 미적용)
+
+지시서 `reports/prompts/3-2_이미지취약점.md` 의 A 만 했다. 작업 브랜치 `claude/hopeful-ramanujan-0yhdm4`, `main` 에 합치지 않음. B 는 시작하지 않음.
+
+**한 것**
+- **V062** 예시 12건: CVE 번호 → `EXAMPLE-01`~`12`(번호·설명이 정확히 맞을 때만). 옛 번호와 그 번호로 받은 NVD·EPSS 행은 `example_vuln_cve_archive` 로 옮김(되돌릴 수 있음).
+- **V063** 출처 `trivy_image_scan`, 계정 `svc_image_scan`(가져오기 함수 실행만), 표 3개(대상·점검·발견), 가져오기 함수(전부 아니면 전무, 거부 조건), 새 표 RLS.
+- `scripts/import_image_scan.py`(Trivy JSON 읽기·`--dry-run`·`--confirm-zero`), `scripts/scan_images.sh`(소켓 없는 Trivy, 7일 판정·잠금·디스크·정리), `scripts/com.security-db.imagescan.plist`, 헬스체크 `image_scan`.
+- `scripts/nvd_sync.py` 나눠 처리: 키 없이 한 건 약 7초라 3600초 제한에 약 510건이 끝이다 → 한 번에 40분(약 340건)까지, 다음 날 이어서. 가짜 시계로 800건이 3일에 끝나고 매번 제한 안인 것을 시험.
+- 화면·JSON: 취약점 목록·할 일·현황에 데이터 종류(기본 실제만), "수정본 없는 취약점" 화면(`/unfixed`, 버튼 없음), 이미지 자산의 마지막 점검 시각·digest·취약점 DB 날짜, 처리 건 상세의 패키지별 고친 버전.
+- 시험 파일 4개 추가(`test_example_vulns_db.py`·`test_image_scan_db.py`·`test_image_scan_scripts.py`·`test_api_image_scan.py`).
+
+**확인한 것(클라우드, PostgreSQL 16)**
+- `scripts/cloud_test.sh` 전체를 파일 묶음 4개로 나눠 동시에 돌림: **735 passed · 2 skipped · 3 deselected**(242+201+207+85). 빠진 것은 원래 클라우드에서 안 도는 브라우저 시험 파일 2개와 Docker 시험 3개.
+- 빈 DB 에 V001~V063: 적용 63 · 미적용 0 · drift 0, V062·V063 검증절 출력이 기대값과 같음. V062·V063 전후 처리 건 25개의 상태·기한·등급 기준·버전 같음.
+- 예시 이벤트 설명 글의 옛 번호: 마이그레이션만으로 만든 DB 에서는 **0건**. 운영은 스크립트가 글을 보강한 적이 있어 다를 수 있다 → B 에서 V062 검증절 출력으로 센다.
+- 900줄(처리 건 450)을 한 번에 넣는 데 0.46초, 그동안 다른 처리가 기다린 최대 0.38초.
+- Trivy v0.77.0 결과 형식은 공식 소스(문서 `docs/`, `pkg/types`, `integration/testdata`)로 확인하고, 그 시험 자료 중 이미지 결과를 읽기 코드에 넣어 봄(패키지 목록이 없는 자료라 그 칸만 채움). 문서 사이트(trivy.dev)는 네트워크 정책으로 막혀 같은 내용을 소스에서 읽음.
+- Trivy 0.77.0 의 digest `sha256:6c905f47…` 가 ghcr.io 와 Docker Hub 에서 같음(레지스트리에 직접 조회).
+
+**확인하지 못한 것 → 3-2B 에서 확인**
+- 실제 Trivy 실행 전부(이 환경에 Docker 데몬이 없음): 읽기 전용·일반 사용자·권한 0 으로 도는지, 메모리 4GB·임시 폴더로 충분한지, 맥의 `docker save` 파일에서 `RepoTags`·`ImageID` 가 예상 모양인지, 높음·긴급만 고를 때도 패키지 목록이 함께 나오는지, `version` 이 취약점 DB 날짜를 내는지. 모양이 다르면 가져오기가 **거부**한다(잘못 들어가지는 않음).
+- `scan_images.sh` 는 가짜 docker 로 흐름만 봄. 맥의 bash 3.2·`df`·`mktemp` 와 launchd 에서는 안 돌려 봄. Trivy 이미지의 cosign 서명도 확인 안 함.
+- 브라우저 시험(새 화면 `/unfixed` 를 목록에 더함)·Docker 시험, PostgreSQL 15.20 이미지에서의 전체 시험, 이미지 빌드. GitHub Actions 는 `main` push·PR 에서만 돌아 이 브랜치에서는 **돌지 않았다**.
+- 운영 덤프에서의 V062(운영 12건의 번호·설명이 마이그레이션 원본 그대로인지 — 다르면 실패하고 되돌린다).
+
+**답 없음 → 추천안(되돌리기 쉬운 결정, 묻지 않고 정함)**
+- 이미지 자산 중요도: postgres 5 · api 4 · worker 3. digest 는 이미지 ID(`Metadata.ImageID`) — 우리가 만든 이미지는 레지스트리 digest 가 없다.
+- 등급은 Trivy 가 고른 값(배포판 우선). 점수는 NVD → 등급을 준 출처 → Red Hat → GitHub 순. 기존 CVE 행은 덮어쓰지 않음.
+- 관측값에 고친 버전을 넣지 않음(넣으면 고친 버전 번호만 바뀌어도 오탐이 다시 열림).
+- "취약점 DB 가 오래됨" = 7일 초과, "많던 것" = 지난번 10건 이상.
+- 수정본 없는 것은 `vulnerabilities` 에 넣지 않음(NVD 동기화 대상이 수백 건 늘지 않게). `source` 값 `TRIVY` 를 새로 만들고 점수·등급 불일치 뷰에서 뺌.
+- 예시 12건의 `source` 는 `MANUAL`. EPSS 로 이미 앞당겨진 기한은 그대로 둠(기한 불변). 다시 열리면 등급만으로 계산한다.
+- Trivy 를 두 단계로 나눔(DB 받기 = 인터넷 있음·이미지 안 보임 / 검사 = 네트워크 없음). 링크는 저장하지 않음.
+- 7일 판정은 DB 가 아니라 맥의 성공 기록 파일로 함(전용 계정에 읽기 권한을 주지 않으려고). DB 기준 확인은 헬스체크가 한다.
+- 자동 실행이 실패하면 그 실행마다 Discord 로 1번 알림(취약점 내용은 넣지 않음). 결과 폴더는 최근 8번만 남김.
+- 화면 `/unfixed` 는 메뉴가 아니라 취약점 화면의 링크로 연다. 자산 화면이 따로 없어 이미지 점검 정보도 여기와 JSON 에 보여 준다.
+
+**지시서와 다르게 하거나 더한 것**
+- `scripts/cloud_test.sh` 에 `CLOUD_TEST_PORT`(기본 5435 그대로) — 시험을 나눠 동시에 돌리려고. 지시서에 없는 작은 변경.
+- 시험 도우미 `new_vuln` 의 기본을 '실제 점검 결과'로 바꿈(화면 기본이 실제만이 되어서). 할 일 안내 문구도 바뀌어 그 문구를 보는 시험 1개를 고침.
+- `sql/schema_dump.sql` 은 PG 15.20 기준이라 여기서 갱신하지 않음 → B.
+
+**B 에서 할 일 순서(맥)**
+1. PR 또는 병합으로 CI(`migrate-check`) 통과 확인 → `git pull` → `bash scripts/run_tests.sh`(브라우저·Docker 시험 포함).
+2. 백업 → 운영 덤프로 예행연습: V062·V063 적용, 처리 건·기한·이력이 같은지, 검증절의 "설명 글에 옛 번호가 남은 이벤트" 건수 기록.
+3. 운영 적용 → `sql/schema_dump.sql` 갱신 → `scheduler`·`api` 이미지 다시 빌드·재시작. **DB 를 먼저** 올린다(새 헬스체크·화면이 새 표를 읽음).
+4. `bootstrap_role_passwords.py --roles svc_image_scan --pgpass-file secrets/pgpass --pgpass-host localhost --pgpass-port 5434 --no-print`(운영 접속 설정은 `RUN_ORDER.md`) → 헬스체크: `image_scan` 은 아직 SKIP 이 정상.
+5. Trivy 이미지 출처·digest(가능하면 cosign 서명) 확인 → `bash scripts/scan_images.sh --no-import` → 위 "확인하지 못한 것" 대조 → **이미지별 건수를 사용자에게 보여 주고 승인**.
+6. 승인 뒤 5번 끝에 출력된 가져오기 명령 실행 → 원본과 DB 건수·처리 건 몇 개 대조 → 한 번 더 넣어 "바뀐 것 없음" 확인 → `nvd_sync`·`epss` 손으로 한 번.
+7. launchd 등록. 6번처럼 가져오기만 따로 하면 성공 기록 파일이 없어 **첫 자동 실행이 다음 12:40 에 바로 돈다**(정상, 자동 실행 확인을 겸함) → 그 뒤 헬스체크 OK 확인.
+8. README·DEMO·「현재 상태」 갱신(수정본 없는 취약점의 구체 목록은 공개 저장소에 올리지 않음) → 커밋·push·CI → 멈춤(3-3 시작 안 함).
 
 ### 2026-12-28 KST — 3단계(3-1): 데이터 출처 — 수집(실제)·예시·합성
 

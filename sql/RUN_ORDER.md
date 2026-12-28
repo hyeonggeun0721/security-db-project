@@ -593,6 +593,43 @@ docker compose stop dashboard                          # 끄기
 - 헬스체크 `fresh_sim` 은 없앴다. `fresh_match` 는 "임베딩 안 된 이벤트가 들어온 지 30분 넘게 남았는가"로 본다
   (새 이벤트가 없으면 OK, 들어왔는데 threatlink 가 멈추면 FAIL).
 
+## 컨테이너 이미지 취약점 점검 (3-2) — V062·V063, `scripts/scan_images.sh`
+
+> 2026-12-28 에 코드·시험까지만 만들었다(3-2A). **운영 적용·실제 검사·자동 실행 등록은 3-2B(맥)** 에서 한다.
+
+- **V062**: 지어낸 내용에 실제 CVE 번호를 쓰던 예시 12건 → 번호를 비우고 `finding_ref` = `EXAMPLE-01`~`12`, `source` = `MANUAL`.
+  번호·설명이 예상과 하나라도 다르거나 처리 건·기한·이력이 바뀌면 실패하고 되돌린다. 옛 번호와 그 번호로 받아 둔 NVD·EPSS 행은
+  `example_vuln_cve_archive`(서비스 계정 권한 없음, 백업 계정 제외)에 옮겨 두었다. 이벤트 설명 글의 옛 번호는 고치지 않고 검증절이 건수만 출력한다.
+- **V063**: 출처 `trivy_image_scan`(수집), 계정 `svc_image_scan`(함수 `fn_image_scan_import` 실행만), 자산 종류 `CONTAINER_IMAGE`, `vulnerabilities.source` 값 `TRIVY`.
+
+  | 표 | 한 줄 | 비고 |
+  |---|---|---|
+  | `image_scan_targets` | 받는 이미지 | api·worker = 개발팀, postgres = 인프라팀. 여기 없는 이미지는 거부 |
+  | `image_scans` | 점검 1회 | digest(이미지 ID), Trivy 버전, 취약점 DB 날짜, OS, 건수 |
+  | `image_findings` | 이미지 × 번호 × 패키지 | 높음·긴급만. `vuln_id` 가 있으면 처리 건 있음, 없으면 "수정본 없음" |
+- **처리 건**은 이미지 × 번호당 하나, 고친 버전이 하나라도 있을 때만. 관측값은 `패키지 설치버전` 을 정해진 순서로 이은 글자(고친 버전은 넣지 않음 —
+  고친 버전 번호만 바뀌어도 오탐이 다시 열리는 것을 막는다). 고친 버전은 상세 화면의 '영향받는 패키지' 표에 있다.
+- **등급**은 Trivy 가 고른 값(배포판 등급 우선, 없으면 NVD 등). 이미 있던 CVE 행(NVD·예시)은 덮어쓰지 않는다. NVD 와 다른 것이 당연하므로 불일치 뷰 2개에서 `TRIVY` 행은 뺀다.
+- **거부(22023, 아무것도 안 남음)**: 형식, 모르는 이미지, 비었거나 OS 를 못 알아봄, 지난번보다 오래된 결과, 취약점 DB 가 7일 넘게 오래됨,
+  지난번 10건 이상이던 이미지가 0건. 마지막 것은 확인한 뒤 `--confirm-zero security-db/<이름>`.
+- 사라진 항목은 자동으로 닫지 않는다("마지막 점검에서 안 나옴"만 표시). 다시 나오면 V055 재발견 규칙.
+- 화면: `/vulns`·`/todo`·`/stats` 의 취약점도 `kind=real|example|all`(기본 real, 취약점에는 합성이 없음). 내 담당·내가 종료할 확인 대기는 항상 보인다. 수정본 없는 것은 `/unfixed`.
+  JSON: `/api/v1/image-scans`, `/api/v1/image-findings/unfixed`, `/api/v1/assets/{id}` 의 `image_scan`.
+
+### 점검 실행 (맥)
+```
+bash scripts/scan_images.sh --no-import      # 검사하고 건수만(DB 에 안 넣음). 끝에 나오는 import 명령으로 나중에 넣는다
+bash scripts/scan_images.sh                  # 검사 + 가져오기
+```
+- `docker save` 파일 → digest 로 고정한 Trivy 컨테이너. **Docker 소켓 없음**, 루트 읽기 전용, 권한 0, 일반 사용자. 취약점 DB 를 받는 단계만 인터넷이 되고(그때 이미지는 안 보임) 검사 단계는 네트워크가 없다.
+- 결과·취약점 DB 캐시: `logs/image_scan/`(gitignore, 700). 수정본 없는 취약점 목록이 들어 있으니 **공개 저장소에 올리지 않는다**. 결과는 최근 8번만 남는다.
+- 자동 실행: `scripts/com.security-db.imagescan.plist` — 매일 12:40 에 깨어나 마지막 성공(`logs/image_scan/last_success`)이 7일 지났을 때만 돈다. 등록(3-2B):
+  `cp scripts/com.security-db.imagescan.plist ~/Library/LaunchAgents/ && launchctl load ~/Library/LaunchAgents/com.security-db.imagescan.plist`
+- 헬스체크 `image_scan`: 이미지마다 마지막 성공이 10일 이내. 한 번도 안 돌았으면 SKIP.
+- **Trivy 올리기**: ghcr.io 와 Docker Hub 의 새 판 digest 가 같은지 보고 `scan_images.sh` 의 `TRIVY_IMAGE` 한 줄을 바꾼다. 서명 확인(cosign 이 있을 때):
+  `cosign verify ghcr.io/aquasecurity/trivy@sha256:… --certificate-identity-regexp 'https://github\.com/aquasecurity/trivy/\.github/workflows/.+' --certificate-oidc-issuer https://token.actions.githubusercontent.com`
+- **NVD 동기화 나눠 처리**: 키 없이 한 건 약 7초(대기 6초 + 응답) → 3600초 제한에 약 510건. 그래서 `nvd_sync.py` 는 한 번에 40분(약 340건, `NVD_SYNC_BUDGET_SEC`)까지만 하고 다음 날 잇는다(못 받은 것 → 오류 → 오래된 순, 20건마다 저장).
+
 ## 순서·의존성 표
 
 | V### | 파일 | 구분 | 선행 의존 |
@@ -1085,6 +1122,7 @@ RLS 테이블은 BYPASSRLS 대신 role 별 정책(`p_events_svc_*`, `p_assets_sv
 | `svc_dashboard` (V043) | SOC 대시보드 컨테이너 `soc_dashboard.py` | security_events(6컬럼)·responses(2)·vulnerabilities(2)·audit_log(6, 해시·변경값 제외)·threat_reports(3)·event_threat_matches(3)·nvd_watch_candidates(6) + 뷰 5개 | **없음** (+ `default_transaction_read_only=on`) | fn_cvss_band, fn_severity_rank (뷰 안 함수는 조회 role 기준 검사) | 5 · 30s |
 | `svc_deadline` (V055) | 기한 잡 `deadline_job.py` | — | — | fn_deadline_refresh, fn_deadline_digest_claim, fn_deadline_digest_mark (SECURITY DEFINER) | 2 · 60s |
 | `svc_loginwatch` (V059) | 로그인 이상 알림 `login_watch.py` | — | — | fn_login_alert_claim, fn_login_alert_mark (SECURITY DEFINER) | 2 · 30s |
+| `svc_image_scan` (V063) | 이미지 점검 가져오기 `import_image_scan.py`(맥, `scan_images.sh`) | — | — | fn_image_scan_import (SECURITY DEFINER) | 2 · 120s |
 
 - 모든 서비스 role 은 다른 테이블 쓰기·DELETE·DDL·감사로그 수정·role 생성이 거부된다(`tests/test_service_roles.py`, V039 검증절 20건).
 - 비밀번호는 마이그레이션에 넣지 않는다. 설정·갱신:
