@@ -90,7 +90,7 @@ python scripts/bootstrap_role_passwords.py --derive-pgpass localhost:5434 db:543
 #    RUN_ORDER 「대시보드 컨테이너」·「백업과 시점 복구」 참고
 
 # 4) 잡·백업·대시보드
-docker compose up -d backup scheduler dashboard
+docker compose up -d backup scheduler api        # 대시보드는 평소 꺼 둠(2-6) — 켜기: docker compose --profile dashboard up -d dashboard
 docker compose exec -u postgres backup pgbackrest --stanza=security_db stanza-create   # 처음 한 번
 docker compose exec -u postgres backup /deploy/scripts/run_job.sh pgbackrest_full
 docker compose exec -u app scheduler /app/scripts/run_job.sh healthcheck              # 8개 점검 OK 확인
@@ -98,7 +98,7 @@ docker compose exec -u app scheduler /app/scripts/run_job.sh healthcheck        
 # 5) SOC 대시보드 로그인 비밀번호 (해시만 secrets/ 에 저장, 셸 기록에 안 남음)
 python scripts/set_dashboard_password.py
 echo 'DASHBOARD_AUTH_HASH_SECRET_FILE=./secrets/dashboard_auth_hash' >> .env
-docker compose up -d --force-recreate dashboard   # http://127.0.0.1:8501
+docker compose --profile dashboard up -d --force-recreate dashboard   # http://127.0.0.1:8501 (8시간 뒤 스스로 멈춤)
 ```
 
 환경변수 전체 목록과 용도는 [`.env.example`](.env.example) 참고.

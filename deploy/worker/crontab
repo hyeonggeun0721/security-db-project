@@ -13,6 +13,8 @@
 5       *    *   *   *    /app/scripts/run_job.sh refresh_risk
 # 처리 기한(2-4): 위험 수용 만료·기한 재확인(매시 35분) / 요약 알림 하루 1건(09:00, 해당 건이 없으면 보내지 않음)
 35      *    *   *   *    /app/scripts/run_job.sh deadline_refresh
+# 로그인 이상 알림(2-6B): 15분 안 실패 20회 초과·관리자 계정 잠김 → Discord. 같은 상황은 한 번, 끝남 알림 없음
+*/5     *    *   *   *    /app/scripts/run_job.sh loginwatch
 # --- 일일 (launchd 와 같은 시각 + 새로 추가한 정비/수동 작업) ---
 0       3    *   *   *    /app/scripts/run_job.sh archive_audit
 10      3    *   *   *    /app/scripts/run_job.sh purge_job_runs

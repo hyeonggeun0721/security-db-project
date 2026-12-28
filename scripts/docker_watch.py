@@ -8,7 +8,8 @@ docker_watch.py — Docker 바깥(맥 launchd)에서 컨테이너 운영을 지�
 
 ■ 점검 항목 (OK / WARN / FAIL / SKIP + 사유)
   docker      `docker info` 가 제한시간(DOCKER_TIMEOUT) 안에 응답
-  containers  db·backup·scheduler·dashboard 가 running, 헬스체크가 있는 컨테이너는 healthy
+  containers  db·backup·scheduler·api 가 running, 헬스체크가 있는 컨테이너는 healthy.
+              dashboard 는 2-6 부터 **평소에 꺼 둔다**(compose profile) — 꺼져 있거나 없으면 정상, 켜져 있을 때만 healthy 확인
   scheduler   job_runs 의 마지막 alertpoll(2분 주기)이 10분 안 — 스케줄러가 실제로 잡을 돌리는지
               (컨테이너 db 127.0.0.1:5434, svc_healthcheck 읽기 전용, sslmode=verify-full)
   disk        맥 디스크 여유: 20GB 미만 WARN, 10GB 미만 FAIL(위험). GB = 10^9 바이트
@@ -48,6 +49,8 @@ DEFAULT_LOG_FILE = PROJ / "logs" / "dockerwatch.log"
 
 DEFAULT_CONTAINERS = ("security-db-postgres", "security-db-backup", "security-db-scheduler", "security-db-dashboard",
                       "security-db-api")
+# 2-6B: 평소 꺼 두는 것 — 꺼짐·없음은 장애가 아니다. 켜져 있으면 다른 것과 같이 본다
+OPTIONAL_CONTAINERS = ("security-db-dashboard",)
 DOCKER_TIMEOUT = 20                         # 초. Docker Desktop 이 멈추면 CLI 가 무한정 기다린다
 ALERTPOLL_MAX_AGE = dt.timedelta(minutes=10)
 GB = 1_000_000_000
@@ -85,17 +88,21 @@ def eval_docker(rc, out, err):
     return CheckResult("docker", "FAIL", f"Docker 응답 없음 (rc={rc}: {first[0][:150] if first else '출력 없음'})")
 
 
-def eval_containers(inspected, expected):
-    """inspected: docker inspect JSON 목록(없는 컨테이너는 빠져 있음). expected: 감시할 이름들."""
+def eval_containers(inspected, expected, optional=OPTIONAL_CONTAINERS):
+    """inspected: docker inspect JSON 목록(없는 컨테이너는 빠져 있음). expected: 감시할 이름들.
+    optional: 평소 꺼 두는 컨테이너 — 없거나 running 이 아니면 '꺼짐'으로만 적고, running 일 때만 healthy 를 본다."""
     by_name = {c.get("Name", "").lstrip("/"): c for c in inspected}
-    bad, ok = [], []
+    bad, ok, off = [], [], []
     for name in expected:
         c = by_name.get(name)
+        st = (c or {}).get("State") or {}
+        status = st.get("Status", "?")
+        if name in optional and (c is None or status != "running"):
+            off.append(name)
+            continue
         if c is None:
             bad.append(f"{name} 없음")
             continue
-        st = c.get("State") or {}
-        status = st.get("Status", "?")
         health = (st.get("Health") or {}).get("Status")
         if status != "running":
             bad.append(f"{name} {status}" + (f"(exit {st.get('ExitCode')})" if status == "exited" else ""))
@@ -105,7 +112,8 @@ def eval_containers(inspected, expected):
             ok.append(name)
     if bad:
         return CheckResult("containers", "FAIL", ", ".join(bad))
-    return CheckResult("containers", "OK", f"{len(ok)}개 실행 중(헬스체크 있는 것은 healthy)")
+    tail = f", 꺼 둠: {', '.join(n.removeprefix('security-db-') for n in off)}" if off else ""
+    return CheckResult("containers", "OK", f"{len(ok)}개 실행 중(헬스체크 있는 것은 healthy){tail}")
 
 
 def eval_scheduler(last_alertpoll, now, awake_for=None, err=None):

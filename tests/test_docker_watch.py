@@ -66,6 +66,24 @@ def test_containers_fail(mutate, expect):
     assert r.status == "FAIL" and expect in r.reason
 
 
+@pytest.mark.parametrize("dash", [None, "exited", "created"])
+def test_dashboard_off_is_not_a_failure(dash):
+    # 2-6B: 대시보드는 평소 꺼 둔다 — 없거나 멈춰 있어도 OK, 이유에 '꺼 둠'
+    cs = _all_ok()
+    if dash is None:
+        cs.pop(3)
+    else:
+        cs[3] = _c(NAMES[3], dash, exit_code=124)
+    r = dw.eval_containers(cs, NAMES)
+    assert r.status == "OK" and "꺼 둠: dashboard" in r.reason
+
+
+def test_other_containers_are_not_optional():
+    cs = _all_ok()
+    cs[4] = _c(NAMES[4], "exited", exit_code=1)
+    assert dw.eval_containers(cs, NAMES).status == "FAIL"
+
+
 def test_containers_without_healthcheck_only_need_running():
     # backup·scheduler 는 헬스체크가 없다 — running 이면 OK
     assert dw.eval_containers([_c(NAMES[1]), _c(NAMES[2])], NAMES[1:3]).status == "OK"

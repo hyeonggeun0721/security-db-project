@@ -2,7 +2,7 @@
 -- PostgreSQL database dump
 --
 
-\restrict deVTnhcgPP2s2aEcdvbluxsMGGRupw2b4tM91a1EYnrgmEfpL4eGsG9DCiz7kjG
+\restrict gdCOnCftBaRpiDn1kchF6ipeddzbVOJC9Xg9iOQ1RHnf0O3SIlWgbe8XDjwrwqf
 
 -- Dumped from database version 15.20 (Debian 15.20-1.pgdg12+1)
 -- Dumped by pg_dump version 15.20 (Homebrew)
@@ -2425,6 +2425,121 @@ CREATE FUNCTION public.fn_kst_date(p_at timestamp with time zone) RETURNS date
 
 
 --
+-- Name: fn_login_alert_claim(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.fn_login_alert_claim() RETURNS jsonb
+    LANGUAGE plpgsql SECURITY DEFINER
+    SET search_path TO 'pg_catalog', 'public', 'pg_temp'
+    AS $$
+DECLARE
+    v_win   interval := fn_login_alert_window();
+    v_from  timestamptz := now() - v_win;
+    v_fail  integer; v_users integer; v_unknown integer; v_mfa integer;
+    v_state login_alert_state%ROWTYPE;
+    r       record;
+    v_new   integer := 0;
+BEGIN
+    -- 동시에 두 번 돌아도 한 번만(잡 잠금이 있지만 DB 에서도)
+    PERFORM pg_advisory_xact_lock(45170059);
+
+    -- (1) 실패 몰림
+    SELECT count(*), count(DISTINCT user_id), count(*) FILTER (WHERE user_id IS NULL),
+           count(*) FILTER (WHERE event_type = 'MFA_FAIL')
+      INTO v_fail, v_users, v_unknown, v_mfa
+      FROM auth_events
+     WHERE event_type IN ('LOGIN_FAIL', 'MFA_FAIL') AND occurred_at > v_from AND occurred_at <= now();
+    SELECT * INTO v_state FROM login_alert_state WHERE kind = 'burst' FOR UPDATE;
+    IF v_fail > fn_login_alert_threshold() THEN
+        IF NOT v_state.active THEN
+            INSERT INTO alert_log (alert_type, ref_key, severity, summary, payload)
+            VALUES ('LOGIN_ANOMALY', 'burst:' || to_char(clock_timestamp() AT TIME ZONE 'Asia/Seoul', 'YYYY-MM-DD"T"HH24:MI:SS.US'), 'HIGH',
+                    format('최근 %s분 동안 로그인 실패 %s회(기준 %s회 초과) — 있는 계정 %s개, 없는 아이디 %s회, 2단계 코드 실패 %s회',
+                           extract(epoch FROM v_win)::int / 60, v_fail, fn_login_alert_threshold(), v_users, v_unknown, v_mfa),
+                    jsonb_build_object('kind', 'burst', 'failures', v_fail, 'accounts', v_users, 'unknown_login', v_unknown,
+                                       'mfa_failures', v_mfa, 'window_minutes', extract(epoch FROM v_win)::int / 60))
+            ON CONFLICT (alert_type, ref_key) DO NOTHING;
+            v_new := v_new + 1;
+            UPDATE login_alert_state SET active = true, since = now(), checked_at = now() WHERE kind = 'burst';
+        ELSE
+            UPDATE login_alert_state SET checked_at = now() WHERE kind = 'burst';
+        END IF;
+    ELSE
+        -- 끝남: 알리지 않고 표시만 내린다
+        UPDATE login_alert_state SET active = false, since = NULL, checked_at = now() WHERE kind = 'burst';
+    END IF;
+
+    -- (2) 관리자 잠김 — 지금 관리자인 계정의 LOCKED 기록. 같은 계정이 그 앞 1시간 안에도 잠겼으면 같은 상황
+    FOR r IN
+        SELECT ev.event_id, ev.user_id, ev.occurred_at
+          FROM auth_events ev JOIN app_users u ON u.user_id = ev.user_id
+         WHERE ev.event_type = 'LOCKED' AND u.role = 'ADMIN' AND ev.occurred_at > v_from AND ev.occurred_at <= now()
+           AND NOT EXISTS (SELECT 1 FROM auth_events p
+                            WHERE p.user_id = ev.user_id AND p.event_type = 'LOCKED'
+                              AND p.occurred_at >= ev.occurred_at - interval '1 hour'
+                              AND (p.occurred_at < ev.occurred_at OR (p.occurred_at = ev.occurred_at AND p.event_id < ev.event_id)))
+         ORDER BY ev.occurred_at, ev.event_id
+    LOOP
+        INSERT INTO alert_log (alert_type, ref_key, severity, summary, payload)
+        VALUES ('LOGIN_ANOMALY', 'admin_locked:' || r.event_id, 'HIGH',
+                format('관리자 계정 하나(사용자 번호 #%s)가 로그인 실패로 잠겼습니다(%s). 본인이 아니면 사용자 관리에서 확인하세요.',
+                       r.user_id, to_char(r.occurred_at AT TIME ZONE 'Asia/Seoul', 'MM-DD HH24:MI')),
+                jsonb_build_object('kind', 'admin_locked', 'user_id', r.user_id))
+        ON CONFLICT (alert_type, ref_key) DO NOTHING;
+        IF FOUND THEN v_new := v_new + 1; END IF;
+    END LOOP;
+
+    -- 보낼 것: 아직 못 보낸 것 중 15분 안에 만든 것만(늦게 돌아도 옛 알림을 새것처럼 보내지 않음)
+    RETURN jsonb_build_object(
+        'new', v_new,
+        'failures', v_fail,
+        'burst_active', (SELECT active FROM login_alert_state WHERE kind = 'burst'),
+        'send', coalesce((SELECT jsonb_agg(jsonb_build_object('alert_id', alert_id, 'ref_key', ref_key, 'summary', summary,
+                                                              'kind', payload ->> 'kind') ORDER BY alert_id)
+                            FROM alert_log
+                           WHERE alert_type = 'LOGIN_ANOMALY' AND channels = '{}' AND created_at > v_from), '[]'));
+END $$;
+
+
+--
+-- Name: FUNCTION fn_login_alert_claim(); Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON FUNCTION public.fn_login_alert_claim() IS 'V059 로그인 이상(15분 실패 20회 초과·관리자 잠김) 찾기 + 보낼 목록. svc_loginwatch';
+
+
+--
+-- Name: fn_login_alert_mark(bigint, text[]); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.fn_login_alert_mark(p_alert_id bigint, p_channels text[]) RETURNS void
+    LANGUAGE sql SECURITY DEFINER
+    SET search_path TO 'pg_catalog', 'public', 'pg_temp'
+    AS $$
+    UPDATE alert_log SET channels = coalesce(p_channels, '{}')
+    WHERE alert_id = p_alert_id AND alert_type = 'LOGIN_ANOMALY' AND channels = '{}'
+$$;
+
+
+--
+-- Name: fn_login_alert_threshold(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.fn_login_alert_threshold() RETURNS integer
+    LANGUAGE sql IMMUTABLE
+    AS $$ SELECT 20 $$;
+
+
+--
+-- Name: fn_login_alert_window(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.fn_login_alert_window() RETURNS interval
+    LANGUAGE sql IMMUTABLE
+    AS $$ SELECT interval '15 minutes' $$;
+
+
+--
 -- Name: fn_purge_auth_events(interval); Type: FUNCTION; Schema: public; Owner: -
 --
 
@@ -3542,7 +3657,7 @@ CREATE TABLE public.alert_log (
     is_synthetic boolean DEFAULT false NOT NULL,
     payload jsonb,
     created_at timestamp with time zone DEFAULT now() NOT NULL,
-    CONSTRAINT alert_log_alert_type_check CHECK ((alert_type = ANY (ARRAY['CRITICAL_EVENT'::text, 'AUDIT_CHAIN'::text, 'HEALTH'::text, 'DEADLINE_DIGEST'::text])))
+    CONSTRAINT alert_log_alert_type_check CHECK ((alert_type = ANY (ARRAY['CRITICAL_EVENT'::text, 'AUDIT_CHAIN'::text, 'HEALTH'::text, 'DEADLINE_DIGEST'::text, 'LOGIN_ANOMALY'::text])))
 );
 
 
@@ -4180,6 +4295,26 @@ CREATE SEQUENCE public.job_runs_run_id_seq
 --
 
 ALTER SEQUENCE public.job_runs_run_id_seq OWNED BY public.job_runs.run_id;
+
+
+--
+-- Name: login_alert_state; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.login_alert_state (
+    kind text NOT NULL,
+    active boolean DEFAULT false NOT NULL,
+    since timestamp with time zone,
+    checked_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT login_alert_state_kind_check CHECK ((kind = 'burst'::text))
+);
+
+
+--
+-- Name: TABLE login_alert_state; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.login_alert_state IS 'V059 로그인 이상 알림 상태(몰림이 이어지는 동안 다시 알리지 않게). 함수만 쓴다';
 
 
 --
@@ -5222,6 +5357,14 @@ ALTER TABLE ONLY public.event_types
 
 ALTER TABLE ONLY public.job_runs
     ADD CONSTRAINT job_runs_pkey PRIMARY KEY (run_id);
+
+
+--
+-- Name: login_alert_state login_alert_state_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.login_alert_state
+    ADD CONSTRAINT login_alert_state_pkey PRIMARY KEY (kind);
 
 
 --
@@ -7851,6 +7994,22 @@ REVOKE ALL ON FUNCTION public.fn_flow_rule(p_action text, p_state text, p_assign
 
 
 --
+-- Name: FUNCTION fn_login_alert_claim(); Type: ACL; Schema: public; Owner: -
+--
+
+REVOKE ALL ON FUNCTION public.fn_login_alert_claim() FROM PUBLIC;
+GRANT ALL ON FUNCTION public.fn_login_alert_claim() TO svc_loginwatch;
+
+
+--
+-- Name: FUNCTION fn_login_alert_mark(p_alert_id bigint, p_channels text[]); Type: ACL; Schema: public; Owner: -
+--
+
+REVOKE ALL ON FUNCTION public.fn_login_alert_mark(p_alert_id bigint, p_channels text[]) FROM PUBLIC;
+GRANT ALL ON FUNCTION public.fn_login_alert_mark(p_alert_id bigint, p_channels text[]) TO svc_loginwatch;
+
+
+--
 -- Name: FUNCTION fn_purge_auth_events(p_retention interval); Type: ACL; Schema: public; Owner: -
 --
 
@@ -10313,5 +10472,5 @@ GRANT SELECT ON TABLE public.vw_priority_vulnerabilities TO svc_dashboard;
 -- PostgreSQL database dump complete
 --
 
-\unrestrict deVTnhcgPP2s2aEcdvbluxsMGGRupw2b4tM91a1EYnrgmEfpL4eGsG9DCiz7kjG
+\unrestrict gdCOnCftBaRpiDn1kchF6ipeddzbVOJC9Xg9iOQ1RHnf0O3SIlWgbe8XDjwrwqf
 

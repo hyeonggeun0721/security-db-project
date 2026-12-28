@@ -517,6 +517,32 @@ https://localhost:8443 — 로그인하면 **할 일**로. JavaScript 없음(CSP
   할 일의 '내가 종료할 수 있는 확인 대기'는 건마다 규칙 함수(`fn_case_can`, COST 1000)를 부르므로 확인 대기가 수천 건이 되면 느려진다.
 - 시험: `tests/test_api_web_pages.py`(TestClient 20), `tests/test_api_web_browser.py`(Chromium 4 — 4역할 흐름·위험 수용·사용자 만들기 → 첫 로그인 → 2단계·좁은 화면/키보드/라벨). 스크린숏 `WEB_SCREENSHOTS=1 bash scripts/run_tests.sh -k web_browser` → `screenshots/2-5_*.png`.
 
+## 대시보드 평소 끄기 + 로그인 이상 알림 (2-6B) — V059, `compose.yaml`·`scripts/login_watch.py`, 2026-12-28
+
+**대시보드(Streamlit, 8501)는 평소에 꺼 둔다**(사용자 결정) — 공용 비밀번호 하나로 모든 부서 데이터가 보이고 2단계 인증이 없어 앱의 권한 구분을 우회한다.
+compose 의 profile `dashboard` 에만 있어 `docker compose up -d` 로는 뜨지 않는다.
+```
+docker compose --profile dashboard up -d dashboard     # 켜기 (http://127.0.0.1:8501)
+docker compose stop dashboard                          # 끄기
+```
+- 켜 둔 채 잊지 않게: `DASHBOARD_MAX_RUNTIME`(기본 `8h`)이 지나면 스스로 멈춘다(`timeout`, 종료 코드 124). `restart: "no"` 라 Docker·맥을 다시 켜도 살아나지 않는다.
+- 바깥 감시(dockerwatch)는 꺼진·없는 대시보드를 장애로 보지 않고(`containers OK … 꺼 둠: dashboard`), 켜져 있을 때만 healthy 를 본다. 헬스체크는 원래 대시보드를 보지 않는다.
+
+**로그인 이상 알림**(사용자 결정 — 알리기만, 로그인은 막지 않음)
+| 상황 | 기준 | 같은 상황 |
+|---|---|---|
+| 실패 몰림 | 지금부터 15분 안 `LOGIN_FAIL`+`MFA_FAIL` **20회 초과**(없는 아이디 포함) | 몰린 상태가 이어지는 동안 1번(`login_alert_state`). 기준 이하로 내려가면 알림 없이 표시만 내림 → 다시 몰리면 새 알림 |
+| 관리자 잠김 | 지금 ADMIN 인 계정의 `LOCKED` 가 15분 안 | 같은 계정이 그 앞 1시간 안에도 잠겼으면 같은 상황 |
+- 잡 `loginwatch`(5분, role `svc_loginwatch` — 함수 2개 EXECUTE 만). 판단은 `fn_login_alert_claim()`, 보낸 뒤 `fn_login_alert_mark()`. 기록은 `alert_log` `LOGIN_ANOMALY`.
+- **끝났다는 알림은 없다.** 늦게 돌아도(맥이 자다 깸) 언제나 '지금부터 15분 전'까지만 보므로 지난 일을 새 일처럼 보내지 않는다. 못 보낸 알림은 15분 안이면 다음 실행이 다시 보내고(exit 1), 지나면 버린다.
+- 본문은 건수·계정 수·없는 아이디 수·2단계 실패 수, 관리자 잠김은 사용자 번호와 시각뿐 — **아이디 원문·비밀번호·토큰·주소 없음**.
+- 수동 실행: `docker compose exec -u app scheduler /app/scripts/run_job.sh loginwatch` (`--dry-run` 은 `python scripts/login_watch.py --dry-run`).
+- 끄기: `deploy/worker/crontab` 의 `loginwatch` 줄을 막고 worker 이미지 재빌드 → scheduler 재시작, `scripts/healthcheck.py` `JOB_PERIODS` 에서도 뺀다.
+- role 비밀번호(처음 한 번): 2-4 의 `svc_deadline` 과 같은 방법(`--roles svc_loginwatch` → `--derive-roles svc_loginwatch` 그 한 줄만 `secrets/pgpass_container` 에 덧붙임).
+- 기준을 바꾸려면 새 마이그레이션으로 `fn_login_alert_window()`·`fn_login_alert_threshold()` 를 바꾼다.
+- 시험: `tests/test_login_watch_db.py`(20/21회 경계·2단계 실패 포함, 몰림 1번·끝남 무알림·다시 몰림, 16분 전 기록 무시·오래된 미발송 버림, 재시도, 관리자 잠김 1시간 규칙·다른 역할 무알림, 본문에 아이디·주소 없음, role 최소권한, 잡 스크립트 가짜 notify),
+  `tests/test_docker_watch.py`(대시보드 꺼짐 OK, 다른 컨테이너는 그대로 FAIL).
+
 ## 순서·의존성 표
 
 | V### | 파일 | 구분 | 선행 의존 |
@@ -1008,6 +1034,7 @@ RLS 테이블은 BYPASSRLS 대신 role 별 정책(`p_events_svc_*`, `p_assets_sv
 | `security_manager` (V004) | 사람용(1-5 부터 대시보드는 svc_dashboard) | 대시보드 테이블·뷰 전부 SELECT | audit_log INSERT ⚠️(V014 설계 — 대시보드에는 불필요, 회수 후보) | — | 15 · 30s |
 | `svc_dashboard` (V043) | SOC 대시보드 컨테이너 `soc_dashboard.py` | security_events(6컬럼)·responses(2)·vulnerabilities(2)·audit_log(6, 해시·변경값 제외)·threat_reports(3)·event_threat_matches(3)·nvd_watch_candidates(6) + 뷰 5개 | **없음** (+ `default_transaction_read_only=on`) | fn_cvss_band, fn_severity_rank (뷰 안 함수는 조회 role 기준 검사) | 5 · 30s |
 | `svc_deadline` (V055) | 기한 잡 `deadline_job.py` | — | — | fn_deadline_refresh, fn_deadline_digest_claim, fn_deadline_digest_mark (SECURITY DEFINER) | 2 · 60s |
+| `svc_loginwatch` (V059) | 로그인 이상 알림 `login_watch.py` | — | — | fn_login_alert_claim, fn_login_alert_mark (SECURITY DEFINER) | 2 · 30s |
 
 - 모든 서비스 role 은 다른 테이블 쓰기·DELETE·DDL·감사로그 수정·role 생성이 거부된다(`tests/test_service_roles.py`, V039 검증절 20건).
 - 비밀번호는 마이그레이션에 넣지 않는다. 설정·갱신:
@@ -1060,6 +1087,7 @@ docker compose restart db                       # 시작 명령이 deploy/certs 
 | healthcheck | 30분 | svc_healthcheck | `HEALTHCHECK_MODE=container` — launchd 대신 `jobs` 점검(job_runs) |
 | refresh_risk | 매시 05분 | svc_maintenance | `fn_refresh_risk_score()` — pg_cron 이 없어 그동안 미실행 |
 | deadline_refresh | 매시 35분 | svc_deadline | 위험 수용 만료·기한 다시 맞춤(2-4) |
+| loginwatch | 5분 | svc_loginwatch | 로그인 이상 알림(2-6): 15분 실패 20회 초과·관리자 잠김. 같은 상황 1번, 끝남 알림 없음 |
 | archive_audit | 03:00 | svc_maintenance | `fn_archive_audit_log(interval '1 year')` — V014 기본값 |
 | purge_job_runs | 03:10 | svc_maintenance | `fn_purge_job_runs()` — job_runs 90일 보존(V041) |
 | purge_auth_events | 03:20 | svc_maintenance | `fn_purge_auth_events()` — 인증 기록 1년·끝난 세션 30일(V050, 2-2B) |

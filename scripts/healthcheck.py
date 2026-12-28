@@ -86,6 +86,7 @@ JOB_PERIODS = {
     "purge_auth_events": dt.timedelta(days=1),   # 2-2B
     "deadline_refresh": dt.timedelta(hours=1),   # 2-4
     "deadline_digest": dt.timedelta(days=1),     # 2-4 (해당 건이 없어도 exit 0)
+    "loginwatch": dt.timedelta(minutes=5),       # 2-6 로그인 이상 알림(해당 없으면 exit 0)
     "backup": dt.timedelta(days=1),
     "auditverify": dt.timedelta(days=1),
     "nvd_sync": dt.timedelta(days=1),
