@@ -692,7 +692,7 @@ bash scripts/scan_images.sh                  # 검사 + 가져오기
   `NoNewPrivs 0`·seccomp 2·PID 1 이름(postgres·supercronic)·`HOME=/var/lib/postgresql`·환경 변수 이름 목록·자식 프로세스 사용자·`StopSignal SIGINT`·정지 시 fast shutdown —
   **모두 같다.** 권한은 넓어지지 않았다.
   - 처음 쓴 `setpriv --init-groups` 는 추가 그룹에 주 그룹 999 까지 넣어 gosu 와 달랐다(`101 999`). 그래서 `/etc/group` 에서 주 그룹을 뺀 목록을 `--groups` 로 준다.
-- `RUN rm /usr/local/bin/gosu` 를 먼저 둔 뒤 스크립트를 넣는다. 덮어쓰기만 하면 Trivy 가 아래 층의 Go 바이너리를 그대로 본다(셸 스크립트는 Go 분석 대상이 아니라 덮어쓴 것으로 치지 않음).
+- `RUN rm /usr/local/bin/gosu` 를 먼저 둔 뒤 스크립트를 넣는다. 덮어쓰기만 하면 Trivy 가 아래 층의 Go 바이너리를 그대로 본다(셸 스크립트는 Go 분석 대상이 아니라 덮어쓴 것으로 치지 않는 것으로 본다 — 추정. 지우는 층을 넣자 사라진 것은 확인).
 - **바탕 이미지의 아래 층(tar)에는 원래 gosu 파일이 남는다** — 실행되는 파일 시스템에는 없다(지운 층이 가림). `docker save` 로 꺼낸 tar 를 풀어 보면 보인다.
   환경 변수 `GOSU_VERSION=1.20` 도 바탕 이미지 설정이라 남는다(쓰이지 않음).
 
