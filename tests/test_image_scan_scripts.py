@@ -268,7 +268,7 @@ def test_scan_runs_trivy_without_socket_and_with_least_privilege(sh):
     for c in runs[2:]:
         assert any(v.endswith(":/in:ro") for v in c) and "--skip-db-update" in c and "HIGH,CRITICAL" in c
     assert [c[3] for c in calls if c[0] == "save"] == ["security-db/api:2-2",
-                                                       "security-db/postgres:15.20-pgvector0.8.0-pgbackrest2.60.2", "security-db/worker:2-2"]
+                                                       "security-db/postgres:15.20-pgvector0.8.0-pgbackrest2.60.2-3-2c", "security-db/worker:3-2c"]
     assert py.count("--report") == 3 and "--dry-run" not in py
     assert abs(int((sh.base / "last_success").read_text()) - time.time()) < 60
     assert stat.S_IMODE(sh.base.stat().st_mode) == 0o700

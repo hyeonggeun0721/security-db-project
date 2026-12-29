@@ -668,6 +668,71 @@ bash scripts/scan_images.sh                  # 검사 + 가져오기
 - 오탐·위험 수용·중복 종료는 건마다 이유가 달라 묶지 않는다.
 - 측정(db-test): 50건 묶음 배정 0.14~0.15초, 그동안 다른 사람의 한 건 처리 최대 0.05초.
 
+## 이미지 고치기 (3-2C-2) — 2026-12-29, DB 변경 없음
+
+처리 건 38(고친 버전 있음)을 없애려고 이미지 두 개를 새로 만들었다. api 이미지는 바꾸지 않았다.
+
+| 무엇 | 건수 | 바꾼 것 |
+|---|---|---|
+| postgres 이미지의 gosu(Go 1.24.6 stdlib) | 30 | gosu 를 빼고 Debian `setpriv`(util-linux)를 부르는 셸 스크립트 `deploy/postgres/gosu-setpriv.sh` 로 바꿈 |
+| postgres·worker 이미지의 supercronic(Go 1.27.4 stdlib) | postgres 1 · worker 5 | 같은 v0.2.52 소스(커밋 고정)를 Go 1.27.5 로 직접 빌드 |
+| worker 의 파이썬 `jaraco.context`·`wheel`(setuptools 안에 딸린 것) | 2 | `setuptools`·`wheel` 을 지움(API 이미지와 같게) |
+
+- **태그**: 새 이미지는 `security-db/postgres:15.20-pgvector0.8.0-pgbackrest2.60.2-3-2c`(db·db-test·backup)와 `security-db/worker:3-2c`(scheduler·dashboard).
+  옛 이미지는 그대로 두고 되돌리기용 태그를 하나 더 붙였다: `…pgbackrest2.60.2-pre3-2c`(`4a13bfe43147`) · `security-db/worker:2-2-pre3-2c`(`d9101722862b`).
+  옛 태그 `…pgbackrest2.60.2` · `worker:2-2` 도 지우지 않았다. **지우지 않는다**(사용자 승인 없이).
+- **되돌리기**: `compose.yaml` 의 네 줄을 `-pre3-2c` 태그로 바꾸고 `docker compose up -d --no-deps db backup scheduler`. 데이터 디렉터리·WAL·pgBackRest 저장소 형식은 바뀌지 않아
+  그대로 뜬다(예행연습에서 옛 → 새로 같은 볼륨 재시작을 확인. 반대 방향도 같은 PG 15.20·pgBackRest 2.60.2).
+
+### gosu → setpriv
+- 부르는 곳은 두 군데뿐이다: 공식 `docker-entrypoint.sh`·`docker-ensure-initdb.sh` 의 `exec gosu postgres "$BASH_SOURCE" "$@"`, `deploy/backup/entrypoint.sh` 의 `exec gosu postgres "$@"`.
+  공식 스크립트를 고치지 않으려고 같은 경로(`/usr/local/bin/gosu`)에 스크립트를 둔다.
+- 스크립트는 **`gosu postgres 명령 [인자…]` 하나만** 받는다. 다른 사용자, `사용자:그룹`, 숫자 id, 명령 없음, root 가 아닐 때는 거부한다(종료 코드 64).
+- **실행 정보 비교(옛 이미지 → 새 이미지, db 와 backup 의 PID 1)**: 사용자 999·그룹 999·추가 그룹 `101`(ssl-cert)·capability 전부 0(Prm·Eff·Amb)·경계 `a80425fb`·
+  `NoNewPrivs 0`·seccomp 2·PID 1 이름(postgres·supercronic)·`HOME=/var/lib/postgresql`·환경 변수 이름 목록·자식 프로세스 사용자·`StopSignal SIGINT`·정지 시 fast shutdown —
+  **모두 같다.** 권한은 넓어지지 않았다.
+  - 처음 쓴 `setpriv --init-groups` 는 추가 그룹에 주 그룹 999 까지 넣어 gosu 와 달랐다(`101 999`). 그래서 `/etc/group` 에서 주 그룹을 뺀 목록을 `--groups` 로 준다.
+- `RUN rm /usr/local/bin/gosu` 를 먼저 둔 뒤 스크립트를 넣는다. 덮어쓰기만 하면 Trivy 가 아래 층의 Go 바이너리를 그대로 본다(셸 스크립트는 Go 분석 대상이 아니라 덮어쓴 것으로 치지 않음).
+- **바탕 이미지의 아래 층(tar)에는 원래 gosu 파일이 남는다** — 실행되는 파일 시스템에는 없다(지운 층이 가림). `docker save` 로 꺼낸 tar 를 풀어 보면 보인다.
+  환경 변수 `GOSU_VERSION=1.20` 도 바탕 이미지 설정이라 남는다(쓰이지 않음).
+
+### supercronic 직접 빌드
+- 두 Dockerfile 의 첫 단계(`AS supercronic`)는 **글자 하나까지 같다**(`tests/test_image_build.py` 가 확인).
+  - Go 이미지 `golang:1.27.5-bookworm@sha256:d545147393d9…`(digest 고정, `GOTOOLCHAIN=local`).
+  - 소스는 태그가 아닌 커밋 `f3c366a413c50a240d91f52df125c3d5d2ad2896`(v0.2.52)으로 받고 HEAD 를 대조.
+  - `go mod download` + `go mod verify`(go.sum 해시, `GOSUMDB=sum.golang.org`), `-trimpath`, `CGO_ENABLED=0`, 공식과 같은 `-X main.Version=v0.2.52`.
+  - 빌드 안에서 `go version` 이 go1.27.5 인지, `supercronic -test` 가 통과하는지 확인. 최종 이미지에는 바이너리만 복사한다(Go·git 없음).
+- 확인: 두 이미지의 바이너리 sha256 이 같음, `go version -m` 이 go1.27.5·모듈 `github.com/aptible/supercronic v0.0.0-20261130183200-f3c366a413c5`,
+  `-version` 이 v0.2.52. scheduler·backup crontab `-test` 통과(`scripts/ci_worker_smoke.sh`). 운영 재시작 직후 예약 잡이 시각에 돌았다(loginwatch 15:45:00 등).
+- **공식 빌드로 돌아가기**(supercronic 새 판이 고쳐진 Go 로 나오면):
+  1. 두 Dockerfile 에서 `AS supercronic` 단계와 `COPY --from=supercronic …` 를 지운다.
+  2. 옛 방식(커밋 `37d2253` 의 `deploy/worker/Dockerfile` 31~41줄, `git show 37d2253:deploy/worker/Dockerfile`)처럼 릴리스 파일을 받아 sha256 을 대조한다.
+     새 판의 sha256 은 GitHub 릴리스 자산 digest 와 직접 받은 파일을 대조해 정한다(1-3 과 같은 방법).
+  3. `tests/test_image_build.py` 의 supercronic 시험을 고치고, 이미지 태그를 올린 뒤 이 절의 확인을 다시 한다.
+
+### worker 파이썬
+- `jaraco.context` 5.3.0·`wheel` 0.45.1 은 setuptools 79.0.1 이 안에 들고 있는 것이다(맨 위 `wheel` 0.46.3 과 별개).
+- 런타임에 setuptools 를 쓰는 곳: torch 의 `torch/utils/cpp_extension.py`(C++ 확장 빌드)뿐. 잡·대시보드는 쓰지 않는다. torch 메타데이터가 `setuptools>=77.0.3` 을 요구해 `pip check` 는 경고하지만 실행과 무관하다.
+- 확인: 잡 스크립트 26개 컴파일·주요 13개 import·대시보드 의존성(`ci_worker_smoke.sh`), 운영 `hfcache` 볼륨을 읽기 전용으로 붙여 실제 임베딩 1건(768차원),
+  Streamlit 대시보드를 컨테이너 안에서 띄워 `/_stcore/health` ok.
+- 다시 필요하면(예: torch C++ 확장 빌드) setuptools 84 이상을 넣는다 — 84.2.1 은 jaraco.context 6.1.0·wheel 0.46.3 을 들고 있다.
+
+### 예행연습 `scripts/image_rehearsal.sh`
+- 운영과 분리된 일회용 compose 프로젝트(`security-db-rehearsal`, 포트 `127.0.0.1:5437`, 볼륨 3개, 이번에 새로 만든 비밀번호·저장소 키는 `/tmp/secdb-rehearsal`(700)).
+  끝나면 성공·실패 모두 컨테이너·볼륨·폴더를 지운다. 이미지는 지우지 않는다.
+- `fresh <새 이미지>`: 빈 볼륨 → initdb(gosu 스크립트 경로) → 마이그레이션 → stanza → 전체 백업 → check → WAL 보관 → `pitr_drill latest`.
+- `existing <옛> <새> [덤프]`: 옛 이미지로 덤프 복원 → stanza → 전체 백업 → **새 이미지로 같은 볼륨 재시작** → 지문(이벤트·처리 건·상태 해시·감사 로그·vector 판) 같음 → 차등 백업 → check → WAL 보관 → 드릴.
+- 데이터를 넣는 동안은 `archive_command=/bin/true` 로 둔다. stanza 가 없을 때 archive-push 의 비동기 자식이 실패하면 PID 1(postgres)이 그 고아 프로세스를 거두며
+  서버를 재시작하기 때문이다(운영은 stanza 가 이미 있어 해당 없음, 1-4 도입 순서와 같다).
+
+### 운영 적용(12-29 15:44)
+- 맥 전체 시험 769 → 읽기 전용 지문 → 덤프 백업(`security_db_20261229_154437.dump`) + pgBackRest 차등 → `docker compose up -d --no-deps db backup scheduler`
+  (db 다시 healthy 까지 약 7초) → PID 1 실행 정보 확인 → 헬스체크 8개 OK → pgbackrest check → WAL 보관(실패 0) → `pitr_drill latest`(RTO 2.1초, RPO 약 8초)
+  → 바깥 감시 4개 OK → 지문 전후 같음.
+- 다시 검사·가져오기(`scripts/scan_images.sh`, 매주 자동 실행과 같은 길): 처리 건 38 모두 **마지막 점검에서 안 나옴**, 새 처리 건 0.
+  고친 버전 있는 높음·긴급 0(세 이미지 모두). 수정본 없음은 그대로(api 33 · postgres 42 · worker 34, 모두 Debian 12 패키지).
+- 처리 건은 닫지 않았다. 닫는 일은 사용자가 화면에서 한다.
+
 ## 순서·의존성 표
 
 | V### | 파일 | 구분 | 선행 의존 |
@@ -1200,7 +1265,7 @@ docker compose restart db                       # 시작 명령이 deploy/certs 
 > 호출량이 작아(CVE 12개) 제한에 걸리진 않지만, 전환 전까지만 이 상태로 둔다.
 
 구성: `deploy/worker/Dockerfile`(python:3.11-slim-bookworm digest 고정, `requirements.txt -c requirements.lock`, torch CPU 휠,
-`postgresql-client-15` 15.20, supercronic v0.2.52 sha256 검증, 비root `app`(uid 10001)) · `deploy/worker/crontab` ·
+`postgresql-client-15` 15.20, supercronic v0.2.52 sha256 검증 — 3-2C-2 부터는 같은 소스를 Go 1.27.5 로 직접 빌드, 비root `app`(uid 10001)) · `deploy/worker/crontab` ·
 `deploy/worker/entrypoint.sh`(root 로 secrets 를 `/run/app`(tmpfs)에 app 소유 600 으로 복사 → `HOME=/app` 으로 app 권한으로 내려감) ·
 `scripts/run_job.sh`(잡 → 서비스 role·명령·제한시간, 결과를 `job_runs`(V041)에 기록) · `.dockerignore`(허용 목록: scripts·requirements·deploy/worker 만).
 런타임 비밀은 compose `secrets:` 로만: `secrets/pgpass_container`(주소만 `db:5432` 인 pgpass), `deploy/certs/ca.crt`, Discord 웹훅(선택).

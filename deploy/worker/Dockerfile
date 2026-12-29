@@ -4,13 +4,30 @@
 #   docker compose build scheduler      # dashboard 도 같은 이미지(security-db/worker:<단계>)를 쓴다
 # 실행: compose.yaml 의 scheduler — entrypoint 가 secrets 를 /run/app 으로 복사하고 app(비root)으로 supercronic 실행
 ARG PY_IMAGE=python:3.11-slim-bookworm@sha256:239247b4474bd06f64928957080b8b3f0e6b889288c1d1c9cbe77ad489628254
-FROM ${PY_IMAGE}
 
-ARG TARGETARCH
+# ---- supercronic: 고정한 소스 커밋을 고쳐진 Go 로 직접 빌드 (3-2C) ------------------------------
+# 공식 v0.2.52 바이너리는 Go 1.27.4 로 만들어져 Go 표준 라이브러리 취약점(높음 5건)이 남는다. 같은 소스(태그 v0.2.52 의 커밋)를
+# Go 1.27.5 로 빌드한다. 의존성은 go.sum 해시 + sum.golang.org 로 확인(go mod verify). 빌드 도구는 이 단계에만 있다.
+# 이 단계는 deploy/postgres/Dockerfile 과 deploy/worker/Dockerfile 에 글자 그대로 같다(tests/test_image_build.py 가 확인).
+# 공식 새 판(고쳐진 Go 로 빌드된 것)이 나오면 되돌린다: sql/RUN_ORDER.md 「이미지 고치기 (3-2C)」.
+FROM golang:1.27.5-bookworm@sha256:d545147393d9f53226bb60624f0f53a6173493c9d3eb456ec800e15b9152036e AS supercronic
 ARG SUPERCRONIC_VERSION=v0.2.52
-# GitHub 릴리스 자산 digest 와 직접 받은 파일의 sha256 을 대조해 고정(2026-12-22)
-ARG SUPERCRONIC_SHA256_AMD64=e618162b8c48b42027460defcfebf68349011c99c65e263a9965623a035be48f
-ARG SUPERCRONIC_SHA256_ARM64=24b5a952bd025cb4d49f900b9c68e3d7c525e155296b08457cb9bc6514be2a1d
+ARG SUPERCRONIC_COMMIT=f3c366a413c50a240d91f52df125c3d5d2ad2896
+ENV CGO_ENABLED=0 GOTOOLCHAIN=local GOFLAGS=-mod=readonly GOPROXY=https://proxy.golang.org GOSUMDB=sum.golang.org
+RUN set -eux; \
+    git init -q /src; cd /src; \
+    git fetch -q --depth 1 https://github.com/aptible/supercronic.git "${SUPERCRONIC_COMMIT}"; \
+    git checkout -q FETCH_HEAD; \
+    test "$(git rev-parse HEAD)" = "${SUPERCRONIC_COMMIT}"; \
+    go mod download; \
+    go mod verify; \
+    go build -trimpath -ldflags "-X 'main.Version=${SUPERCRONIC_VERSION}'" -o /out/supercronic .; \
+    go version /out/supercronic | grep -q ': go1\.27\.5$'; \
+    printf '* * * * * true\n' > /tmp/ct; /out/supercronic -test /tmp/ct; \
+    chmod 755 /out/supercronic
+# ------------------------------------------------------------------------------------------------
+
+FROM ${PY_IMAGE}
 
 ENV TZ=Asia/Seoul \
     PYTHONDONTWRITEBYTECODE=1 \
@@ -28,17 +45,8 @@ RUN set -eux; \
     rm -rf /var/lib/apt/lists/*; \
     pg_dump --version | grep -q ' 15\.\(2[0-9]\|[3-9][0-9]\)'
 
-# supercronic — 아키텍처별 바이너리를 받아 sha256 검증
-RUN set -eux; \
-    case "${TARGETARCH}" in \
-        amd64) SHA="${SUPERCRONIC_SHA256_AMD64}" ;; \
-        arm64) SHA="${SUPERCRONIC_SHA256_ARM64}" ;; \
-        *) echo "지원하지 않는 아키텍처: ${TARGETARCH}" >&2; exit 1 ;; \
-    esac; \
-    python -c "import urllib.request,sys; urllib.request.urlretrieve(sys.argv[1], '/usr/local/bin/supercronic')" \
-        "https://github.com/aptible/supercronic/releases/download/${SUPERCRONIC_VERSION}/supercronic-linux-${TARGETARCH}"; \
-    echo "${SHA}  /usr/local/bin/supercronic" | sha256sum -c -; \
-    chmod 755 /usr/local/bin/supercronic
+# supercronic — 위 단계에서 직접 빌드한 것(3-2C)
+COPY --from=supercronic /out/supercronic /usr/local/bin/supercronic
 
 # 파이썬 운영 의존성만 (pytest/playwright 같은 dev 의존성 제외). torch 는 CPU 휠(CI 와 같은 방식)
 COPY requirements.txt requirements.lock /tmp/req/
@@ -46,6 +54,10 @@ RUN set -eux; \
     TORCH_VER="$(grep -E '^torch==' /tmp/req/requirements.lock | cut -d= -f3)"; \
     pip install "torch==${TORCH_VER}" --index-url https://download.pytorch.org/whl/cpu; \
     pip install -r /tmp/req/requirements.txt -c /tmp/req/requirements.lock; \
+    # 3-2C: setuptools(안에 옛 wheel·jaraco.context 가 들어 있음)·wheel 은 실행에 쓰지 않는다 — API 이미지처럼 지운다.
+    # torch 가 setuptools 를 의존성으로 적어 두었지만 C++ 확장 빌드(torch.utils.cpp_extension)에만 쓴다. 잡·대시보드 import 는 ci_worker_smoke.sh 가 확인
+    pip uninstall -y setuptools wheel; \
+    ! python -c "import setuptools" 2>/dev/null; \
     rm -rf /tmp/req
 
 # 비root 실행 사용자 + 볼륨 마운트 지점(이름 있는 볼륨이 처음 만들어질 때 이 소유권을 물려받는다)

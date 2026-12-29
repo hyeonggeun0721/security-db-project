@@ -9,18 +9,19 @@
 
 ## 현재 상태
 
-_최종 갱신: 2026-12-29 14:20 KST — **3-2C-1 완료(화면 준비, V064 운영 적용 13:43) + 보완(이 화면 모두 고르기·모두 풀기, api 14:16 배포)**: 프로그램 이름 구분·거르기·묶음 처리. **다음은 사용자가 화면에서 38건 배정·조치 시작 → C-2(이미지 고치기)**. 3-2 완료(A 클라우드 + B 맥): 첫 실제 데이터 = 이 노트북의 이미지 3개 Trivy 결과(12-29 00:19). 운영 값은 12-29 13:45 기준_
+_최종 갱신: 2026-12-29 16:00 KST — **3-2C-2 완료(이미지 고치기, 운영 15:44)**: gosu → setpriv, supercronic Go 1.27.5 직접 빌드, worker setuptools·wheel 제거. 다시 검사에서 처리 건 38 모두 "마지막 점검에서 안 나옴". **다음은 사용자가 화면에서 조치 등록·완료 요청·종료 → README 문구 정리**. 3-2C-1(화면 준비, V064) 완료. 3-2 완료(A 클라우드 + B 맥): 첫 실제 데이터 = 이 노트북의 이미지 3개 Trivy 결과(12-29 00:19). 운영 값은 12-29 15:45 기준_
 
 ### 1. 위치 · 환경
 - 경로 **`~/security_db_project/`**. GitHub **공개(PUBLIC)** 저장소 `origin` → `github.com/hyeonggeun0721/security-db-project`. 비밀번호·키·인증서·덤프는 절대 커밋 금지(`.gitignore`: `.env*`, `secrets/`, `deploy/certs/`, `db_backups/`, `logs/`, `*.dump`, `reports/private/` 등). 매 라운드 commit + push.
 - **운영 = Docker Compose(`compose.yaml`)**, 2026-12-25 00:07 전환. 맥 한 대, 모든 포트 127.0.0.1 만(외부 공개한 적 없음).
   | 서비스 | 이미지 | 하는 일 |
   |---|---|---|
-  | `db` (`security-db-postgres`) | 자체 `security-db/postgres:15.20-pgvector0.8.0-pgbackrest2.60.2` | **PostgreSQL 15.20** + **pgvector 0.8.0**, `127.0.0.1:5434`, WAL 보관 |
-  | `scheduler` | `security-db/worker:2-2` (python 3.11, supercronic) | 잡 15개(3-1 에서 synth 뺌) + 밀린 잡 확인, 비root(uid 10001). 12-29 13:44 3-2C-1 배포로 재시작 |
+  | `db` (`security-db-postgres`) | 자체 `security-db/postgres:15.20-pgvector0.8.0-pgbackrest2.60.2-3-2c`(gosu 대신 setpriv 스크립트, supercronic 직접 빌드) | **PostgreSQL 15.20** + **pgvector 0.8.0**, `127.0.0.1:5434`, WAL 보관 |
+  | `scheduler` | `security-db/worker:3-2c` (python 3.11, supercronic 직접 빌드, setuptools·wheel 없음) | 잡 15개(3-1 에서 synth 뺌) + 밀린 잡 확인, 비root(uid 10001). 12-29 15:44 3-2C-2 로 재시작 |
   | `backup` | DB 이미지와 같음 | pgBackRest, 네트워크 없음, pgdata 읽기 전용 |
   | `api` (`security-db-api`) | `security-db/api:2-2` (python 3.11-slim, 해시 검증 lock, setuptools·wheel 없음) | FastAPI 웹 화면 + JSON, **`https://localhost:8443`**, `python -m app.serve`(받기 시한 10초·처리 중 요청 64개·해시 경로 16개), uid 10001·읽기 전용 FS·cap_drop ALL. 12-29 14:16 3-2C-1 보완 배포로 재시작. **앱 사용자 2명**(사용자가 만든 계정 — 손대지 않음) |
-  | `dashboard` | `security-db/worker:2-2` | Streamlit, **평소 꺼 둠**(profile `dashboard`, 2-6B). 켜면 `127.0.0.1:8501`, 8시간 뒤 스스로 멈춤 |
+  | `dashboard` | `security-db/worker:3-2c` | Streamlit, **평소 꺼 둠**(profile `dashboard`, 2-6B). 켜면 `127.0.0.1:8501`, 8시간 뒤 스스로 멈춤 |
+- 되돌리기용 옛 이미지 태그(지우지 않음): `security-db/postgres:…pgbackrest2.60.2-pre3-2c` · `security-db/worker:2-2-pre3-2c` — 방법은 `RUN_ORDER.md` 「이미지 고치기 (3-2C-2)」.
 - 대시보드 켜기 `docker compose --profile dashboard up -d dashboard` · 끄기 `docker compose --profile dashboard stop dashboard`.
 - 맥 launchd: **바깥 감시 `com.security-db.dockerwatch`**(5분, 알림만) + **이미지 점검 `com.security-db.imagescan`**(3-2B, 매일 12:40 깨어나 마지막 성공이 7일 지났을 때만 Trivy 검사·가져오기). 첫 자동 검사는 2027-01-05 12:40. 옛 launchd 7종은 `~/Library/LaunchAgents/disabled_security_db/`(지우지 않음).
 - **Homebrew PostgreSQL 15.20(5432)**: 같은 서버에 다른 DB 가 있어 계속 돈다. 이 프로젝트의 `security_db` 는 `default_transaction_read_only=on` 으로 잠금(되돌리기용).
@@ -77,7 +78,7 @@ _최종 갱신: 2026-12-29 14:20 KST — **3-2C-1 완료(화면 준비, V064 운
 - **테스트 격리**: pytest 는 `scripts/run_tests.sh` → 일회용 `db-test` 에서만(conftest 가 `cluster_name` 확인).
 
 ### 5. 테스트 · CI
-- pytest **764개**(`run_tests.sh`, 12-29 14:1x 맥 전체 통과). 3-2C-1 추가: `test_image_target_db.py`·`test_api_vuln_bulk.py`, 브라우저 묶음 배정 1개, 가져오기 경로 1개 — 실제 브라우저(Playwright Chromium) 시험 포함. 3-2A 추가: `test_example_vulns_db.py`·`test_image_scan_db.py`·`test_image_scan_scripts.py`·`test_api_image_scan.py`. 시험의 '수집' 이벤트는 시험 DB 에만 있는 출처 `pytest_collected`(conftest)로 넣는다.
+- pytest **769개**(`run_tests.sh`, 12-29 15:4x 맥 전체 통과). 3-2C-2 추가: `test_image_build.py`(5개). 3-2C-1 추가: `test_image_target_db.py`·`test_api_vuln_bulk.py`, 브라우저 묶음 배정 1개, 가져오기 경로 1개 — 실제 브라우저(Playwright Chromium) 시험 포함. 3-2A 추가: `test_example_vulns_db.py`·`test_image_scan_db.py`·`test_image_scan_scripts.py`·`test_api_image_scan.py`. 시험의 '수집' 이벤트는 시험 DB 에만 있는 출처 `pytest_collected`(conftest)로 넣는다.
 - CI(`migrate-check.yml`, 매 push): DB·워커·API 이미지 빌드 → pip-audit(API 실패 처리, 워커 경고) → 빈 DB 에 V001~최신 → `미적용 0 · drift 0` → API 컨테이너 스모크 → pytest. 최근 성공 run 52455360443(`b2a938a`, 3-2C-1 보완) — 764 passed, V001~V064 재현 64·0·0, API 스모크 통과.
 - CI·pytest 가 대신하지 않는 검증: `RUN_ORDER.md` 「CI 에서 빠지는 검증」.
 - 시험 스크립트 두 개: 맥 `scripts/run_tests.sh`(db-test 컨테이너, 전체) · 클라우드 `scripts/cloud_test.sh`(Docker 없이 PG 16, 브라우저·Docker 시험 제외, 맥에서는 종료 코드 2). 작업 규칙은 루트 `CLAUDE.md`.
@@ -94,6 +95,7 @@ _최종 갱신: 2026-12-29 14:20 KST — **3-2C-1 완료(화면 준비, V064 운
 - **3단계 실제 데이터 수집(2026-12-28~)**: 계획 `reports/prompts/3-0_3단계_계획.md`.
   - **3-1** 데이터 출처(V061): 수집·예시·합성 구분, 넣는 계정은 자기 출처로만, 기한은 수집만, 화면·JSON 데이터 종류 거르기(기본 실제만), 합성 생성 중지, 헬스체크 fresh_match 재정의.
   - **3-2C-1** 화면 준비(V064): 프로그램 위치(Trivy Target, 언어 패키지만)·옛 줄 옮겨 적기·같은 점검에 경로만 채우기, 목록 프로그램 이름·마지막 점검 칸·거르기(이미지·프로그램·마지막 점검), 묶음 처리(배정·조치 시작·조치 등록·완료 요청·종료, 50건까지, 건마다 기존 DB 함수, 이 화면 모두 고르기·모두 풀기 링크), 한 건 종료 시 '아직 점검에 나옴' 경고.
+  - **3-2C-2** 이미지 고치기: gosu → setpriv 스크립트(실행 정보 같음), supercronic 소스 커밋 고정·Go 1.27.5 직접 빌드(두 이미지 같은 단계), worker setuptools·wheel 제거, 일회용 예행연습 `scripts/image_rehearsal.sh`, 운영 적용·다시 검사에서 38건 모두 안 나옴.
   - **3-2** 이미지 취약점(V062·V063): 예시 취약점 번호 `EXAMPLE-01`~`12`, Trivy(digest 고정·cosign 확인·소켓 없음) → 전부 아니면 전무 가져오기, 고친 버전 있는 것만 처리 건, '수정본 없음' 화면, 매주 자동 실행(launchd), 헬스체크 image_scan.
 
 ### 7. 알려진 한계
@@ -118,7 +120,10 @@ _최종 갱신: 2026-12-29 14:20 KST — **3-2C-1 완료(화면 준비, V064 운
 - **스케줄러 컨테이너 하나가 모든 잡 role 비밀번호를 가짐** — 뚫리면 전부 노출(`svc_backup` 은 전체 읽기). 2-6C 에서 정리 role 은 하한으로 막았다(V060).
 - **같은 세션을 두 곳에서 동시에 쓸 수 있음** — 쿠키를 훔치면 세션도 훔친다(HttpOnly·Secure·SameSite=Strict·30분 미사용 만료로 줄임).
 - **주소별 로그인 제한 없음** — 컨테이너 안에서는 모든 요청이 게이트웨이 주소로 보인다. 계정별 잠금 + 해시 경로 상한 + 이상 알림까지만.
-- **이미지의 고치지 않은 취약점** — 이제 DB 에 들어 있다(3-2): 처리 건 38(고친 버전 있음 — postgres 31·worker 5 는 이미지 안 Go 프로그램 gosu·supercronic 의 stdlib, worker 2 는 파이썬 패키지 `jaraco.context`·`wheel`), 수정본 없음 109(모두 Debian 12 패키지). 이미지를 새로 만드는 일은 3-2 범위 밖 → 다음 작업. 워커 lock `pillow` 1건(고친 판 없음, CI 경고).
+- **이미지의 고치지 않은 취약점** — 고친 버전 있는 높음·긴급은 0(3-2C-2 이미지 고치기 뒤 다시 검사, 처리 건 38 은 사용자가 닫을 차례). 수정본 없음 109(api 33·postgres 42·worker 34, 모두 Debian 12 패키지)는 고칠 판이 나올 때까지 남음. 워커 lock `pillow` 1건(고친 판 없음, CI 경고).
+- **postgres 바탕 이미지의 아래 층에 원래 gosu 파일이 남음** — 실행되는 파일 시스템에는 없다(3-2C-2). 바탕 이미지를 gosu 없이 직접 만들기 전까지.
+- **supercronic 을 직접 빌드함** — 공식 새 판이 고쳐진 Go 로 나오면 공식 파일 + sha256 대조로 돌아간다(`RUN_ORDER.md`).
+- **worker 에 setuptools 없음** — torch C++ 확장 빌드가 필요해지면 setuptools 84 이상을 넣는다. `pip check` 는 torch 가 요구한다고 경고한다.
 - **묶음 처리는 웹 화면만**(JSON API 없음) — 건마다 기존 함수를 부르므로 JSON 으로는 한 건씩 같은 결과를 낼 수 있다.
 - **프로그램 이름은 경로의 마지막 부분**(`gosu`·`supercronic`·`Python`) — 같은 이름의 프로그램이 다른 경로에 있으면 상세 화면의 경로로 구분한다.
 - **예시 이벤트 설명 글 27건에 옛 CVE 번호가 남음** — V062 는 고치지 않고 건수만 셌다(지시서). 이벤트는 예시로 표시된다.
@@ -149,12 +154,65 @@ _최종 갱신: 2026-12-29 14:20 KST — **3-2C-1 완료(화면 준비, V064 운
 |---|---|
 | 1. 운영 기반 | ✅ 완료(2026-12-25) |
 | 2. API·사용자 | ✅ 완료(2026-12-28) — 2-1 · 2-2A · 2-2B · 2-3 · 2-4 · 2-5 · 2-6. 계획 `reports/prompts/2-0_2단계_계획.md` |
-| 3. 실제 데이터 수집 | 진행 중 — ✅ 3-1 데이터 출처 · ✅ 3-2 이미지 취약점(첫 실제 데이터) · ✅ 3-2C-1 화면 준비 → 사용자 배정·조치 시작 → 3-2C-2 이미지 고치기. 그다음 3-3 이후 Linux VM 로그 → edr-agent. 계획 `reports/prompts/3-0_3단계_계획.md` |
+| 3. 실제 데이터 수집 | 진행 중 — ✅ 3-1 데이터 출처 · ✅ 3-2 이미지 취약점(첫 실제 데이터) · ✅ 3-2C-1 화면 준비 · ✅ 3-2C-2 이미지 고치기 → 사용자 종료·README 정리. 그다음 3-3 이후 Linux VM 로그 → edr-agent. 계획 `reports/prompts/3-0_3단계_계획.md` |
 | 4. 규모·품질 | 대용량 부하 테스트, 파티셔닝 재설계, RLS 성능, 테스트 확대, **확인 대기 건마다 `fn_case_can`을 부르는 구조를 한 번에 판정하도록 바꾸고 CI 기준도 1초로 되돌리기** |
 
 ---
 
 ## 히스토리
+
+### 2026-12-29 16:00 KST — 3단계(3-2C-2): 이미지 고치기 — gosu → setpriv · supercronic 직접 빌드 · worker setuptools 제거(맥, 운영 적용)
+
+지시서 `reports/prompts/3-2C_취약점_고치기.md` C-2. DB 변경 없음(마이그레이션 없음). 처리 건은 배정·종료하지 않았고 운영에 로그인하지 않았다. 3-3 은 시작하지 않았다.
+
+**시작 조건**: 운영 읽기 전용으로 "조치 중" **38건** 확인(postgres 31·worker 7, 사용자가 배정·조치 시작). 신규 33·종료 8.
+
+**한 것**
+- **gosu → setpriv**(postgres 이미지, 30건): `deploy/postgres/gosu-setpriv.sh` 를 `/usr/local/bin/gosu` 로. `gosu postgres 명령 [인자…]` 만 받고 나머지와 root 가 아닐 때는 64 로 거부.
+  Dockerfile 은 `RUN rm /usr/local/bin/gosu` 다음에 스크립트를 넣는다(덮어쓰기만 하면 Trivy 가 아래 층 Go 바이너리를 계속 봄 — 첫 빌드에서 30건이 그대로 나와 알아냄).
+- **supercronic 직접 빌드**(postgres 1·worker 5): 두 Dockerfile 에 글자까지 같은 첫 단계 — Go 1.27.5(digest 고정), v0.2.52 커밋 고정·HEAD 대조, `go mod verify`, 빌드 안에서 Go 판·`-test` 확인.
+  최종 이미지에는 바이너리만.
+- **worker 파이썬**(2건): `pip uninstall -y setuptools wheel`(API 이미지와 같게), 빌드 안에서 import 안 됨 확인.
+- 새 태그 `…pgbackrest2.60.2-3-2c` · `worker:3-2c`(compose 4줄, `test_image_scan_scripts.py` 기대값). 옛 이미지에 되돌리기 태그 `-pre3-2c` 를 더 붙임(옛 태그·이미지 지우지 않음).
+- `tests/test_image_build.py`(5개): supercronic 단계가 두 파일에서 같고 고정돼 있음, gosu 지움 → 스크립트 순서, setuptools·wheel 제거, compose 태그,
+  만든 이미지의 스크립트 동작(id·추가 그룹·HOME·capability 0·거부 5가지, 도커 없으면 건너뜀).
+- `scripts/image_rehearsal.sh`: 일회용 compose 프로젝트로 처음 시작·기존 데이터로 시작 예행연습(아래).
+- 문서: `sql/RUN_ORDER.md` 「이미지 고치기 (3-2C-2)」(되돌리기·공식 supercronic 으로 돌아가기·gosu 아래 층 남음), 1-3 워커 구성 한 줄.
+
+**결정(답 없음 → 추천안, 되돌리기 쉬움)**
+- 옛 태그를 덮어쓰지 않고 새 태그를 만듦 — 옛 이미지가 그대로 남아 되돌리기가 compose 4줄.
+- gosu 대체 스크립트는 `--init-groups` 대신 주 그룹을 뺀 `--groups` — `--init-groups` 는 추가 그룹에 999 를 더 넣어 gosu 와 달랐다(처음 비교에서 발견, 고친 뒤 같음).
+- worker 의 setuptools 는 올리지 않고 지움(지시서·2-6C 계획). torch C++ 확장 빌드만 쓰고 잡·대시보드는 쓰지 않음.
+- 예행연습은 db-test 가 아닌 별도 일회용 프로젝트(포트 5437) — db-test 는 `run_tests.sh` 가 만들고 지우므로 옛 → 새 이미지 전환을 해 볼 수 없다.
+
+**확인한 것**
+- 이미지: supercronic 두 이미지 바이너리 sha256 같음, `go version -m` go1.27.5·커밋 f3c366a413c5, `-version` v0.2.52. worker `ci_worker_smoke.sh` 통과,
+  운영 hfcache 읽기 전용으로 실제 임베딩(768차원), Streamlit health ok, setuptools·wheel 없음.
+- **실행 정보 비교**(옛 → 새, 일회용 컨테이너, db 와 backup PID 1): 사용자·그룹·추가 그룹 101·capability(Prm·Eff·Amb 0, Bnd a80425fb)·NoNewPrivs·seccomp·
+  PID 1 이름·HOME·환경 변수 이름·자식 프로세스·StopSignal SIGINT·fast shutdown — **모두 같음**.
+- 맥 전체 시험 **769 passed**(db-test 가 새 postgres 이미지로 initdb — gosu 스크립트 경로).
+- 예행연습(`image_rehearsal.sh`, 최종 이미지로 다시 한 번 더):
+  - 처음 시작: initdb → 마이그레이션 → stanza → 전체 백업 → check → WAL 보관(실패 0) → 최신 시점 드릴 RTO 2.0초.
+  - 기존 데이터: 옛 이미지에 12-29 13:43 운영 덤프 복원 → 전체 백업 → 새 이미지로 같은 볼륨 재시작(5초) → 지문 같음(이벤트 3,923·처리 건 79·상태 해시·감사 9,200·vector 0.8.0)
+    → 차등 백업 → check → WAL 보관 → 드릴 RTO 2.1초. 끝나고 컨테이너·볼륨·비밀 폴더 지움.
+  - 처음엔 데이터 복원 중 db 가 재시작했다 — stanza 전 archive-push 실패가 원인(PID 1 이 고아 프로세스를 거둠). 예행연습에서만 데이터를 넣는 동안 보관을 끄도록 고침(운영과 무관).
+- **운영 적용(15:44)**: 읽기 전용 지문 → 덤프 백업 `security_db_20261229_154437.dump` + pgBackRest 차등 → `docker compose up -d --no-deps db backup scheduler`
+  (db 다시 healthy 까지 약 7초) → PID 1: db·backup 999/추가 그룹 101/CapEff 0, scheduler 10001 → 헬스체크 8개 OK → pgbackrest check → WAL 보관 실패 0
+  → `pitr_drill latest` RTO 2.1초·RPO 약 8초 → 바깥 감시 4개 OK → 지문 전후 같음. 재시작 뒤 예약 잡이 시각대로 돎(loginwatch 15:45:00, alertpoll 15:46:00, 오류 로그 없음).
+- **다시 검사·가져오기**(`scan_images.sh`, 15:45, 회차 6~8): 처리 건 38 모두 **마지막 점검에서 안 나옴**(postgres 31·worker 7, 표에서 직접 계산 —
+  `fn_vcase_missing_since` 는 앱 세션의 볼 수 있는 자산만 보므로 세션 없이는 비어 있음). 새 처리 건 0. 고친 버전 있는 높음·긴급은 세 이미지 모두 0.
+  수정본 없음은 그대로(api 33·postgres 42·worker 34, 모두 Debian 12 패키지). 남은 것·새로 나온 것 없음.
+
+**확인하지 못한 것**
+- 운영 화면을 직접 열어 보지 않았다(로그인하지 않음). '안 나옴' 표시는 같은 규칙을 표에서 계산해 확인했다.
+- 새벽 잡(백업·드릴·NVD 등)은 새 이미지로 아직 한 번도 시각에 돌지 않았다(손으로 백업·check·드릴만 돌림). `cloud_test.sh` 는 돌리지 않았다.
+
+**조치 등록 글(사용자가 화면에서 묶음 조치 등록에 쓸 것)**
+- gosu(postgres, 30건): "postgres 이미지에서 gosu(Go 1.24.6)를 지우고 Debian setpriv 를 부르는 스크립트로 바꿈(3-2C-2, 이미지 …-3-2c). 옛·새 이미지의 PID 1 사용자·그룹·capability 가 같음을 확인했고, 12-29 15:45 다시 검사에서 이 항목이 나오지 않음."
+- supercronic(postgres 1·worker 5): "supercronic v0.2.52 를 같은 소스 커밋으로 Go 1.27.5 에서 직접 빌드해 두 이미지에 넣음(3-2C-2). go1.27.5 빌드·crontab 검사·예약 잡 실행을 확인했고, 12-29 15:45 다시 검사에서 이 항목이 나오지 않음."
+- python(worker 2건): "worker 이미지에서 setuptools·wheel 을 지움(jaraco.context·wheel 은 setuptools 안에 딸린 것, 런타임에 쓰지 않음, 3-2C-2). 잡 import·실제 임베딩·대시보드 기동을 확인했고, 12-29 15:45 다시 검사에서 이 항목이 나오지 않음."
+
+**지시서와 다르게 한 것**: 없음. README 의 "아직 고치지 않았습니다"는 지시대로 두었다(사용자가 종료한 뒤 고침).
 
 ### 2026-12-29 14:20 KST — 3단계(3-2C-1 보완): 이 화면 모두 고르기 · 모두 풀기(api 만 배포)
 
