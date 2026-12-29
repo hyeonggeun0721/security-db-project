@@ -191,7 +191,7 @@ awk '/^-- @migrate:verify/{f=1} f' sql/V014__audit_log_hardening.sql | psql -X -
 | role | 할 수 있는 것 | 못 하는 것 |
 |---|---|---|
 | `svc_api` | 업무 4테이블 조회(아래 정책), `departments`, `app_users`(해시 제외), `fn_app_*`·`fn_api_asset_ip` | 해시·`app_sessions`·`audit_log` 조회, IP·embedding 컬럼, 소유자 권한 뷰·매트뷰, 다른 role 로 `SET ROLE`(소속 없음), 쓰기(2-3·2-4) |
-| `svc_auth` | `app_users` 조회(해시 포함), 로그인 함수 `fn_auth_*`(V050) | 업무 테이블 전부, `app_sessions`·2단계·잠금·인증 기록 테이블 직접 접근(V050 에서 회수 — 함수로만) |
+| `svc_auth` | 로그인 함수 `fn_auth_*`(V050·V065) — 표는 하나도 직접 못 읽음(V065 가 `app_users` 조회 회수) | 업무 테이블 전부, `app_sessions`·2단계·잠금·인증 기록 테이블 직접 접근(V050 에서 회수 — 함수로만) |
 
 **세션 토큰 → 사용자**
 1. 로그인 시 API(svc_auth)가 난수 토큰을 만들어 브라우저 쿠키로 주고, DB 에는 `sha256(토큰)` 32바이트만 `app_sessions.token_hash` 에 넣는다.
@@ -243,7 +243,7 @@ awk '/^-- @migrate:verify/{f=1} f' sql/V014__audit_log_hardening.sql | psql -X -
 | 임시 비밀번호 | `must_change_password`(관리자가 만들거나 초기화한 계정) 인 동안은 비밀번호 변경만 |
 | 토큰 | 43자(256비트 base64url) 이상만 받는다. DB 에는 sha256 만 |
 
-**로그인 흐름 (svc_auth, 모두 SECURITY DEFINER 함수 · 토큰은 함수 인자 = 바인드 파라미터)**
+**로그인 흐름 (svc_auth, 모두 SECURITY DEFINER 함수 · 토큰은 함수 인자 = 바인드 파라미터)** — ⚠️ V065 부터 바뀜: 「로그인 구조 (3-3)」. 아래 1·2·4·5 의 함수 모양은 V064 까지의 것
 1. `fn_auth_lookup(아이디)` → 해시·활성·잠금. 없는 아이디면 0행 — API 는 가짜 해시로 같은 시간 검증.
 2. 틀림 → `fn_auth_login_failed(user_id | NULL, HMAC, 주소)`. 맞음 → `fn_auth_login_succeeded(user_id, 새 토큰, 주소, UA)` → 세션(2단계 전).
 3. `fn_auth_session_state(토큰)` 로 2단계 필요·등록 여부·임시 비밀번호 확인.
@@ -507,6 +507,7 @@ https://localhost:8443 — 로그인하면 **할 일**로. JavaScript 없음(CSP
   버전이 바뀌었으면(409) 새로 불러온 상태와 함께 **입력한 글을 그대로** 돌려준다.
 - **이스케이프**: 저장된 글자(설명·조치·사유·표시 이름·관측 내용)는 전부 이스케이프. `safe` 는 서버가 만든 QR SVG 하나뿐. 시험: `<script>`·`onerror`·따옴표가 글자로 보이고 실행되지 않음.
 - **사용자 관리 재확인(V057)** — 사용자 만들기·**역할 변경**·비밀번호 초기화·2단계 초기화는 같은 폼에서 **내 현재 비밀번호를 다시 입력**해야 한다.
+  0. (V065 부터 1·2 는 DB 가 확인: `fn_auth_password_begin` → `fn_auth_reauth_finish`)
   1. 앱이 argon2 로 확인. 틀리면 `fn_auth_reauth_failed`(2-2A 규칙 — 로그인 실패와 같이 세어 5번이면 잠금·세션 종료).
   2. 맞으면 `fn_auth_reauth_ok`(svc_auth)가 **이 세션**에 `app_sessions.reauth_at` 을 남김.
   3. 위 4가지 관리 함수가 `fn_admin_consume_reauth()` 로 5분 안의 표시를 **지우고** 진행, 없으면 42501 `reauth_required`. → JSON 으로 바로 불러도 DB 가 거부한다.
@@ -733,6 +734,68 @@ bash scripts/scan_images.sh                  # 검사 + 가져오기
   고친 버전 있는 높음·긴급 0(세 이미지 모두). 수정본 없음은 그대로(api 33 · postgres 42 · worker 34, 모두 Debian 12 패키지).
 - 처리 건은 닫지 않았다. 닫는 일은 사용자가 화면에서 한다.
 
+## 로그인 구조 (3-3) — V065·V066
+
+> 3-3A(코드·시험)까지 됨. **운영에는 아직 적용하지 않았다** — 적용은 3-3B(맥).
+
+### 무엇이 바뀌나
+- 전에는 API 가 비밀번호·2단계 코드를 확인하고 DB 함수는 그 말을 믿었다. V065 부터 **DB 가 근거를 받아 직접 확인**한다. "맞았다/틀렸다"를 알리기만 하던 함수는 없앴다.
+- **비밀번호**: API 는 `fn_auth_password_params(아이디)` 로 소금값과 계산 조건만 받아 argon2id 결과값(32바이트)을 만들어 보낸다. DB 는 `sha256(결과값)` 만 갖고 비교한다.
+  - 저장 형식 `$argon2id-sha256$v=19$m=65536,t=3,p=4$소금값$sha256(결과값)`. 저장값을 읽어도 그것으로 로그인할 수 없다. 옛 형식·다른 조건은 제약이 거부한다.
+  - V065 가 옛 해시를 그 자리에서 바꾼다. 비밀번호는 그대로 쓴다.
+  - 없는 아이디에는 `app_auth_secret` 의 난수 키로 만든 늘 같은 가짜 소금값. 계산 조건은 모든 계정이 같다. **조건을 올리려면 새 마이그레이션 + `passwords.py` 를 함께** 바꿔야 한다.
+- **2단계**: `app_user_mfa.secret_sha256 = sha256(비밀키)`. API 가 푼 비밀키와 코드를 보내면 DB 가 비밀키를 확인하고 RFC 6238 코드를 직접 계산한다(앞뒤 1단계, 재사용 차단). 확인값이 없으면 통과할 수 없다(복구 코드는 됨).
+- `svc_auth` 는 `app_users` 를 직접 읽을 수 없다. pgcrypto 는 전용 스키마 `secdb_crypto` 에 두고 아무 서비스 role 에도 열지 않는다(함수 안에서만).
+
+### 시도 → 커밋 → 결과 (두 트랜잭션)
+`svc_auth` 를 쥔 사람은 트랜잭션도 마음대로 한다. 결과를 본 뒤 되돌리면 실패 기록이 사라지므로 확인을 둘로 나눴다.
+
+| 할 일 | 시도 (번호만 돌려줌) | 결과 (**시도가 커밋된 뒤 다른 트랜잭션에서만**) |
+|---|---|---|
+| 로그인 | `fn_auth_login_begin(아이디, 결과값, HMAC, 주소)` | `fn_auth_login_finish(번호, 새 토큰, UA)` |
+| 재확인 | `fn_auth_password_begin(토큰, 결과값, 주소)` | `fn_auth_reauth_finish(토큰, 번호)` |
+| 비밀번호 변경 | 〃 | `fn_auth_change_password(토큰, 번호, 새 해시, 새 토큰)` |
+| 2단계 등록 시작 | — | `fn_auth_mfa_begin(토큰, 암호문, sha256(비밀키), 주소)` |
+| 2단계 코드 | `fn_auth_mfa_code_begin(토큰, 비밀키, 코드, 주소)` | `fn_auth_mfa_complete(토큰, 번호, 새 토큰, 복구 코드[]\|NULL)` |
+| 복구 코드 | `fn_auth_recovery_begin(토큰, 코드, 주소)` | `fn_auth_recovery_complete(토큰, 번호, 새 토큰)` |
+
+- 시도는 `app_auth_attempts` 에 남는다(맞았는지는 결과 단계 전까지 아무도 못 봄). 한 번만 쓰고 60초 뒤 무효. 그 사이 비밀번호·비밀키가 바뀌거나 비활성이 되면 실패.
+- **결과를 받지 않은 시도도 5회 한도에 든다.** 60초가 지나면 실패로 적는다(다음 시도 때, 또는 `loginwatch` 가 5분마다).
+- 잠금 시각은 `clock_timestamp()`, 트랜잭션은 READ COMMITTED 만 받는다(오래 연 트랜잭션·옛 스냅샷으로 피하지 못하게).
+- 2단계 대기 세션은 비밀번호 재확인을 할 수 없다. 받아 주면 실패 횟수가 지워져 2단계 코드를 잠금 없이 계속 맞혀 볼 수 있었다(V057 부터 있던 길, 웹 화면이 아니라 DB 함수에서).
+- 잠금 순서: 감사 체인 → `app_users` → `app_login_state` → `app_auth_attempts` → 나머지.
+
+### 비밀값이 새는 길
+- 결과값과 풀린 비밀키는 비밀번호만큼 민감하다. 서버 측 바인드 인자로만 보낸다.
+- `deploy/postgres/postgresql.conf` 에 `log_parameter_max_length = 0`(와 `_on_error = 0`) — 나중에 느린 문장 로그를 켜도 인자는 적히지 않는다.
+- 시험(`test_login_secrets_leave_no_trace`)이 서버 로그·`pg_stat_activity`·감사 로그·인증 기록·API 로그를 실제로 뒤진다. 일부러 낸 오류와 느린 문장 로그를 켠 경우도 본다.
+
+### 관리자 로그인 알림 (V066)
+- 관리자가 2단계까지 마치고 로그인할 때마다 Discord 로 한 번. 복구 코드로 들어온 경우와 2단계를 새로 등록한 경우는 제목·문장이 다르다. 시각과 사용자 번호만 보낸다.
+- `loginwatch`(5분)가 보내므로 **로그인 뒤 최대 5분쯤 늦게 도착**한다. 못 보내면 다음 실행이 15분 안에서 다시 보낸다.
+- 되돌아보는 시간은 40분이다. 그래서 **적용 직후 첫 실행은 그 전 40분 안의 관리자 로그인도 알린다**(정상). 스케줄러가 40분 넘게 멈췄다 켜지면 그 사이 로그인은 알리지 않는다(`auth_events` 에는 있음).
+
+### 운영 적용 순서 (3-3B, 맥)
+1. `bash scripts/run_tests.sh` 전체 → 백업(pg_dump + pgBackRest) → 운영 덤프로 예행연습(V065·V066·확인값 채우기까지).
+2. 사용자에게 묻고 답을 기다린다: 지금 관리자로 로그인되는가, 복구 코드를 갖고 있는가.
+3. 새 api·worker 이미지를 **미리** 빌드하고, 지금 이미지는 `…-pre3-3` 태그로 남긴다.
+4. DB 설정 반영: 바뀐 `postgresql.conf` 를 다시 읽히고 `SHOW log_parameter_max_length` 가 `0` 인지 본다.
+5. `migrate.py up`(V065·V066) → 바로 `python3 scripts/fill_mfa_verifier.py`(미리 보기) → `--apply` → api·scheduler 를 새 이미지로 재시작.
+   V065 와 api 재시작 사이에는 새 로그인이 안 된다(옛 API 가 없어진 함수를 부름). 로그인해 있던 세션은 유지된다.
+6. 옛 결과값이 있던 자리 치우기: `VACUUM FULL app_users;` `VACUUM pg_statistic;`
+7. `loginwatch` 를 손으로 한 번 → 헬스체크 → 사용자가 직접 로그인(관리자 2단계, 부서 담당자) → Discord 알림 확인.
+
+### 되돌리기
+- `sha256` 은 되돌릴 수 없으므로 **V065 만 거꾸로 돌리는 방법은 없다.**
+- 적용이 도중에 실패하면 한 트랜잭션이라 전부 저절로 되돌아간다. 옛 API 를 그대로 쓰면 된다.
+- 적용 뒤 문제가 있으면 먼저 고칠 수 있는 것부터: 2단계만 안 되면 `fill_mfa_verifier.py` 다시, 계정 하나면 `scripts/api_admin.py recover`.
+- 그래도 안 되면 api·scheduler 를 멈추고 적용 직전 덤프로 복원 + `-pre3-3` 이미지. **적용 뒤에 처리한 내용은 사라진다**(사용자 승인 필요).
+
+### 막지 못하는 것
+- **API 컨테이너 전체가 뚫린 경우**: 그때 로그인하는 사람의 비밀번호를 볼 수 있고, 2단계 비밀키도 풀 수 있다.
+- `svc_auth` 를 쥔 사람이 일부러 틀려 계정을 잠그는 것(서비스 방해). 로그인해 있던 세션은 유지된다.
+- 적용 전 백업·WAL 에는 옛 결과값이 남는다. 신경 쓰이면 적용 뒤 비밀번호를 바꾼다.
+
 ## 순서·의존성 표
 
 | V### | 파일 | 구분 | 선행 의존 |
@@ -775,6 +838,8 @@ bash scripts/scan_images.sh                  # 검사 + 가져오기
 | V035 | `reembed_korean_model` | 임베딩 모델 교체: `threat_reports`/`security_events` 의 `embedding` 을 `VECTOR(384)`→`VECTOR(768)` 로 DROP+ADD, HNSW 인덱스 재생성, `event_threat_matches` TRUNCATE. 모델 `all-MiniLM-L6-v2`→`jhgan/ko-sroberta-multitask` | 2, 33. `@migrate:verify`. 적용 후 `generate_embeddings.py` + `event_threat_linker.py` 로 전량 재임베딩 |
 | V036 | `cleanup_sim_threat_matches` | **데이터 정리**: `event_threat_matches` 에서 `match_type='THREAT_REPORT'` 이면서 `[SIM]` 합성 이벤트 발인 행 삭제(6건). 합성 이벤트가 실 위협 인텔과 매칭되는 걸 막음. `link_threat_reports()` 쿼리에도 `[SIM]%` 제외 추가(재발 방지) | 33(`event_threat_matches`). `@migrate:verify` |
 | V037 | `rotate_exposed_role_passwords` | **보안**: V016 에 평문 커밋된 role 비밀번호 폐기 기록. 본문은 6개 role 에 `COMMENT ON ROLE`(멱등)로 "V016 값은 노출·폐기, `bootstrap_role_passwords.py` 로 로테이션됨" 기록. **⚠️ 선행 조건: `python3 scripts/bootstrap_role_passwords.py` 를 먼저 실행**해 6개 role 비밀번호를 랜덤값으로 교체해 둔 상태여야 함. `@migrate:verify`(옛 비밀번호 로그인 실패 테스트 — 현재 trust 인증이라 SKIP, scram 전환 후 재검증) | 16 |
+| V065 | `auth_verify_in_db` | **보안**: DB 가 비밀번호(sha256(argon2id 결과값))·2단계 코드를 직접 확인, 시도 → 결과 두 단계, pgcrypto(`secdb_crypto`). 적용 뒤 `scripts/fill_mfa_verifier.py --apply` 와 새 API 이미지 필요 | 46~52, 57. 「로그인 구조 (3-3)」 |
+| V066 | `admin_login_alert` | 관리자 로그인 알림(`ADMIN_LOGIN`), 버려진 확인 시도 정리 | 59, 65 |
 
 각 그룹(V018~20, V021~26)은 대체로 상호 독립이며 표 순서가 자연스럽다.
 V021(search_path)은 V022(EXECUTE 회수)보다 먼저 — 함수 정의를 만지므로.
@@ -1224,7 +1289,7 @@ RLS 테이블은 BYPASSRLS 대신 role 별 정책(`p_events_svc_*`, `p_assets_sv
 | `security_manager` (V004) | 사람용(1-5 부터 대시보드는 svc_dashboard) | 대시보드 테이블·뷰 전부 SELECT | audit_log INSERT ⚠️(V014 설계 — 대시보드에는 불필요, 회수 후보) | — | 15 · 30s |
 | `svc_dashboard` (V043) | SOC 대시보드 컨테이너 `soc_dashboard.py` | security_events(6컬럼)·responses(2)·vulnerabilities(2)·audit_log(6, 해시·변경값 제외)·threat_reports(3)·event_threat_matches(3)·nvd_watch_candidates(6) + 뷰 5개 | **없음** (+ `default_transaction_read_only=on`) | fn_cvss_band, fn_severity_rank (뷰 안 함수는 조회 role 기준 검사) | 5 · 30s |
 | `svc_deadline` (V055) | 기한 잡 `deadline_job.py` | — | — | fn_deadline_refresh, fn_deadline_digest_claim, fn_deadline_digest_mark (SECURITY DEFINER) | 2 · 60s |
-| `svc_loginwatch` (V059) | 로그인 이상 알림 `login_watch.py` | — | — | fn_login_alert_claim, fn_login_alert_mark (SECURITY DEFINER) | 2 · 30s |
+| `svc_loginwatch` (V059) | 로그인 이상 알림 `login_watch.py` | — | — | fn_login_alert_claim, fn_login_alert_mark (SECURITY DEFINER, V066: 관리자 로그인 알림 포함) | 2 · 30s |
 | `svc_image_scan` (V063) | 이미지 점검 가져오기 `import_image_scan.py`(맥, `scan_images.sh`) | — | — | fn_image_scan_import (SECURITY DEFINER) | 2 · 120s |
 
 - 모든 서비스 role 은 다른 테이블 쓰기·DELETE·DDL·감사로그 수정·role 생성이 거부된다(`tests/test_service_roles.py`, V039 검증절 20건).

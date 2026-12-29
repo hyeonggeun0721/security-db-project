@@ -205,8 +205,8 @@ def change_password(db: Database, s: Session, current: str, new: str, addr: str 
         return MfaResult(False, message=err)
     tok = security.new_token()
     try:
+        phc = passwords.hash_password(new)               # 시도를 적기 전에 — 여기서 503(바쁨)이 나도 실패로 세지 않게
         attempt = _password_begin(db, s, current, addr)
-        phc = passwords.hash_password(new)
         with db.auth_tx() as cur:
             cur.execute("SELECT fn_auth_change_password(%s, %s, %s, %s) AS sid", (s.token, attempt, phc, tok))
             sid = cur.fetchone()["sid"]
