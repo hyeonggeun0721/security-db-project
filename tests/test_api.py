@@ -84,8 +84,8 @@ def mkuser(adb, app, role, dept=None, *, mfa=None, must_change=False, active=Tru
         secret = None
         if mfa:
             secret = security.new_totp_secret()
-            cur.execute("INSERT INTO app_user_mfa (user_id, secret_ciphertext, enabled_at) VALUES (%s, %s, now())",
-                        (uid, app.state.keys.encrypt_totp(uid, secret)))
+            cur.execute("INSERT INTO app_user_mfa (user_id, secret_ciphertext, secret_sha256, enabled_at) VALUES (%s, %s, %s, now())",
+                        (uid, app.state.keys.encrypt_totp(uid, secret), security.totp_verifier(secret)))
     return U(uid, login, password, role, dept, secret)
 
 
@@ -566,7 +566,7 @@ def test_password_policy_and_change_flow(env, adb):
     assert c.get("/api/v1/assets").status_code == 200
     assert other.get("/api/v1/me").status_code == 200, "다른 사용자 세션과는 무관"
     phc = sql1(adb, "SELECT password_hash FROM app_users WHERE user_id = %s", (u.uid,))[0]
-    assert phc.startswith("$argon2id$") and new not in phc
+    assert phc.startswith("$argon2id-sha256$") and new not in phc
 
 
 def test_reauth_failures_lock_and_end_that_session(env, adb):

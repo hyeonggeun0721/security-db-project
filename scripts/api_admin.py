@@ -103,6 +103,7 @@ def cmd_status(conn, _a):
         cur.execute("""
             SELECT u.login_name, u.display_name, u.is_active,
                    (l.locked_until > now()) AS locked, m.enabled_at IS NOT NULL AS mfa,
+                   (m.enabled_at IS NOT NULL AND m.secret_sha256 IS NULL) AS mfa_not_ready,
                    (SELECT count(*) FROM app_user_recovery_codes r WHERE r.user_id = u.user_id AND r.used_at IS NULL),
                    (SELECT count(*) FROM app_sessions s WHERE s.user_id = u.user_id AND s.revoked_at IS NULL
                                                          AND s.expires_at > now())
@@ -112,9 +113,9 @@ def cmd_status(conn, _a):
         rows = cur.fetchall()
     if not rows:
         print("관리자 없음 — create-admin 으로 만든다")
-    for login, name, active, locked, mfa, codes, sess in rows:
+    for login, name, active, locked, mfa, not_ready, codes, sess in rows:
         print(f"{login:<20} {name:<16} {'활성' if active else '비활성'}  {'잠김' if locked else '-'}  "
-              f"2단계 {'등록' if mfa else '미등록'}  복구코드 {codes}개 남음  세션 {sess}")
+              f"2단계 {'확인값 없음(fill_mfa_verifier.py)' if not_ready else '등록' if mfa else '미등록'}  복구코드 {codes}개 남음  세션 {sess}")
     conn.rollback()
 
 
@@ -171,6 +172,8 @@ def cmd_recover(conn, a):
             event(cur, "MFA_RESET", uid)
             done.append("2단계 초기화(다음 로그인 때 다시 등록)")
         if a.unlock or phc:
+            # 결과를 받지 않은 확인 시도를 먼저 정리한다 — 남겨 두면 풀자마자 실패로 세어진다(V065)
+            cur.execute("SELECT fn_auth_settle_user(%s, interval '0')", (uid,))
             cur.execute("UPDATE app_login_state SET failed_count = 0, window_started_at = NULL, locked_until = NULL "
                         "WHERE user_id = %s", (uid,))
             event(cur, "UNLOCK", uid)

@@ -13,6 +13,7 @@ import time
 import psycopg2
 import pytest
 
+from authkit import PHC
 from conftest import _connect
 from test_event_cases_db import DEPT, actions_for, call, case, new_event, ok, user
 from test_vuln_cases_db import import_scan, kst_today, new_vuln, vactions, vcall, vcase
@@ -114,7 +115,6 @@ def test_vuln_cycle_boundaries_reopen_redetect_expiry(su):
 # ---------------------------------------------------------------------------
 # 2. 잠금 순서 — 실제로 커밋하는 여러 연결
 # ---------------------------------------------------------------------------
-PHC = "$argon2id$v=19$m=65536,t=3,p=4$c2FsdHNhbHRzYWx0$aGFzaGhhc2hoYXNoaGFzaGhhc2g"
 
 
 @pytest.fixture(scope="module")
