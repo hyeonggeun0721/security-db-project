@@ -81,7 +81,7 @@ _최종 갱신: 2026-12-30 01:40 KST — **3-3 완료(운영 적용 12-30 01:16)
 
 ### 5. 테스트 · CI
 - pytest **804개**(`run_tests.sh`, 12-30 01:00 맥 전체 통과). 3-3A 추가: `test_auth_verify_db.py`(svc_auth 공격 목표 1~5)·`test_auth_upgrade.py`(V064 → V065 옮기기), 비밀값 흔적 찾기, V066 알림. 3-2C-2 추가: `test_image_build.py`(5개). 3-2C-1 추가: `test_image_target_db.py`·`test_api_vuln_bulk.py`, 브라우저 묶음 배정 1개, 가져오기 경로 1개 — 실제 브라우저(Playwright Chromium) 시험 포함. 3-2A 추가: `test_example_vulns_db.py`·`test_image_scan_db.py`·`test_image_scan_scripts.py`·`test_api_image_scan.py`. 시험의 '수집' 이벤트는 시험 DB 에만 있는 출처 `pytest_collected`(conftest)로 넣는다.
-- CI(`migrate-check.yml`, 매 push): DB·워커·API 이미지 빌드 → pip-audit(API 실패 처리, 워커 경고) → 빈 DB 에 V001~최신 → `미적용 0 · drift 0` → API 컨테이너 스모크 → pytest. 최근 성공 run 52538956983(`356e1fe`, 3-2C 마무리) — 769 passed, V001~V064 재현 64·0·0, API 스모크 통과.
+- CI(`migrate-check.yml`, 매 push): DB·워커·API 이미지 빌드 → pip-audit(API 실패 처리, 워커 경고) → 빈 DB 에 V001~최신 → `미적용 0 · drift 0` → API 컨테이너 스모크 → pytest. 최근 성공 run 52563086466(`02c4c8d`, 3-3B) — 804 passed, V001~V066 재현 66·0·0, API 스모크 통과.
 - CI·pytest 가 대신하지 않는 검증: `RUN_ORDER.md` 「CI 에서 빠지는 검증」.
 - 시험 스크립트 두 개: 맥 `scripts/run_tests.sh`(db-test 컨테이너, 전체) · 클라우드 `scripts/cloud_test.sh`(Docker 없이 PG 16, 브라우저·Docker 시험 제외, 맥에서는 종료 코드 2). 작업 규칙은 루트 `CLAUDE.md`.
 
@@ -195,6 +195,8 @@ _최종 갱신: 2026-12-30 01:40 KST — **3-3 완료(운영 적용 12-30 01:16)
 **결정(되돌리기 쉬워 추천안대로)**
 - 이미지 태그는 그대로 두고 새로 빌드, 옛 것은 `-pre3-3` 태그(RUN_ORDER 와 같음 — compose·CI·시험의 태그를 바꾸지 않으려고).
 - 적용 뒤 pgBackRest 는 차등이 아니라 전체 백업(적용 뒤 상태를 새 기준으로).
+
+**CI**: run 52563086466(`02c4c8d`) 성공 — 804 passed, 빈 DB V001~V066 재현 66·0·0, API 스모크 통과.
 
 **지시서와 다르게 한 것**: 없음. RUN_ORDER 4번 "다시 읽기" 대신 db 컨테이너를 다시 만들었다(사용자 지시, 이유는 위). 확인 쿼리에서 열 이름을 잘못 써 운영 DB 로그에 ERROR 1줄(읽기 전용, 영향 없음).
 
