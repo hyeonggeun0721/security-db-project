@@ -593,5 +593,7 @@ def test_screen_response_time_with_thousands_of_events(env, adb, people):
     # 2-6A 에서 '내가 종료할 확인 대기'에 합성 건도 넣어 fn_case_can 호출이 약 400 → 600 건이 됐다.
     # 측정(분석가 /todo, 이벤트 5,000·확인 대기 600): 로컬 226 ms, CI 1.08 초·1.12 초(같은 커밋 두 번) — CI 기계가 약 5배 느림.
     # 4단계: 확인 대기 건마다 fn_case_can 을 부르는 구조를 한 번에 판정하도록 바꾸고 CI 기준도 1초로 되돌린다.
-    limit = 2.0 if os.environ.get("CI") else 1.0
+    # 3-3A(사용자 결정 2026-12-30): 클라우드 세션도 CI 처럼 느려(1.01~1.06초, 바꾸기 전 코드도 1.06초) 2초. 맥은 1초 그대로.
+    slow_machine = os.environ.get("CI") or os.environ.get("CLAUDE_CODE_REMOTE") == "true"
+    limit = 2.0 if slow_machine else 1.0
     assert max(out.values()) < limit, (limit, out)

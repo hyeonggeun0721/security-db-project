@@ -1,19 +1,21 @@
-"""비밀번호: argon2id 해시 + 정책. FastAPI 에 의존하지 않는다(첫 관리자 스크립트 scripts/api_admin.py 도 같이 쓴다)."""
+"""비밀번호: argon2id 계산 + 정책. 맞는지는 DB 가 판단한다(V065) — 여기서는 결과값만 만든다. FastAPI 에 의존하지 않는다(첫 관리자 스크립트 scripts/api_admin.py 도 같이 쓴다)."""
 from __future__ import annotations
 
+import base64
+import hashlib
 import re
 import secrets
 import threading
 from pathlib import Path
 
-from argon2 import PasswordHasher
-from argon2.exceptions import InvalidHashError, VerificationError, VerifyMismatchError
+from argon2.low_level import ARGON2_VERSION, Type, hash_secret_raw
 
 MIN_LEN = 12
 MAX_LEN = 128           # 아주 긴 입력으로 해시 비용을 키우는 것을 막는다
 
-# argon2id(RFC 9106 의 낮은 메모리 권장값 = argon2-cffi 기본): t=3, m=64 MiB, p=4
-_hasher = PasswordHasher()
+# argon2id(RFC 9106 의 낮은 메모리 권장값): t=3, m=64 MiB, p=4. DB 의 제약(app_users_password_hash_phc)도 이 값만 받는다 —
+# 바꾸려면 새 마이그레이션과 함께(모두 같은 조건이어야 있는 아이디를 구별할 수 없다)
+MEMORY_KIB, TIME_COST, PARALLELISM, HASH_LEN, SALT_LEN = 65536, 3, 4, 32, 16
 
 _COMMON_FILE = Path(__file__).with_name("common_passwords.txt")
 _SEQUENCES = ("0123456789", "abcdefghijklmnopqrstuvwxyz", "qwertyuiop", "asdfghjkl", "zxcvbnm", "1qaz2wsx3edc")
@@ -91,21 +93,21 @@ class _NullCtx:
         return False
 
 
-def hash_password(password: str) -> str:
+def derive(password: str, salt: bytes) -> bytes:
+    """argon2id 결과값(32바이트). **비밀번호만큼 민감하다** — 바인드 인자로 DB 확인 함수에만 넘기고, 저장·기록하지 않는다."""
+    if len(salt) != SALT_LEN:
+        raise ValueError("소금값 길이")
+    raw = (password if isinstance(password, str) else "")[:MAX_LEN].encode("utf-8", "surrogatepass")
     with _guard():
-        return _hasher.hash(password)
+        return hash_secret_raw(raw, salt, TIME_COST, MEMORY_KIB, PARALLELISM, HASH_LEN, Type.ID, ARGON2_VERSION)
 
 
-def verify_password(phc: str | None, password: str) -> bool:
-    """맞으면 True. 해시가 없거나 깨졌어도 같은 비용을 쓴다(가짜 해시로 검증)."""
-    target = phc if phc else DUMMY_HASH
-    try:
-        with _guard():
-            ok = _hasher.verify(target, password[:MAX_LEN] if isinstance(password, str) else "")
-    except (VerifyMismatchError, VerificationError, InvalidHashError):
-        ok = False
-    return bool(ok) and bool(phc)
+def _b64(b: bytes) -> str:
+    return base64.b64encode(b).decode().rstrip("=")
 
 
-# 없는 아이디도 같은 시간이 걸리게 하는 가짜 해시(시작할 때 한 번, 같은 파라미터)
-DUMMY_HASH = _hasher.hash(secrets.token_urlsafe(24))
+def hash_password(password: str) -> str:
+    """새 비밀번호의 저장값: 결과값이 아니라 sha256(결과값). 이 글자로는 로그인할 수 없다."""
+    salt = secrets.token_bytes(SALT_LEN)
+    verifier = hashlib.sha256(derive(password, salt)).digest()
+    return f"$argon2id-sha256$v={ARGON2_VERSION}$m={MEMORY_KIB},t={TIME_COST},p={PARALLELISM}${_b64(salt)}${_b64(verifier)}"

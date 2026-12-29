@@ -75,10 +75,16 @@ def constant_eq(a: str | None, b: str | None) -> bool:
 
 
 # ---------------------------------------------------------------------------
-# TOTP (RFC 6238, SHA-1, 6자리, 30초) — 앞뒤 1단계까지 허용, 맞은 시간 단계를 돌려준다(DB 가 재사용 차단)
+# TOTP (RFC 6238, SHA-1, 6자리, 30초) — 코드 확인은 DB 가 한다(V065: 비밀키 확인·앞뒤 1단계·재사용 차단).
+# totp_at 은 시험·점검용(DB 계산과 같은지 비교)
 # ---------------------------------------------------------------------------
 def new_totp_secret() -> bytes:
     return secrets.token_bytes(20)
+
+
+def totp_verifier(secret: bytes) -> bytes:
+    """DB 가 비밀키를 확인하는 값(app_user_mfa.secret_sha256)."""
+    return hashlib.sha256(secret).digest()
 
 
 def b32(secret: bytes) -> str:
@@ -90,18 +96,6 @@ def totp_at(secret: bytes, step: int, digits: int = TOTP_DIGITS) -> str:
     off = mac[-1] & 0x0F
     code = (struct.unpack(">I", mac[off:off + 4])[0] & 0x7FFFFFFF) % (10 ** digits)
     return str(code).zfill(digits)
-
-
-def totp_match(secret: bytes, code: str, now: float | None = None, window: int = 1) -> int | None:
-    code = (code or "").strip().replace(" ", "")
-    if not re.fullmatch(r"\d{6}", code):
-        return None
-    t = int((time.time() if now is None else now) // TOTP_PERIOD)
-    found = None
-    for s in range(t - window, t + window + 1):          # 모두 계산(맞은 위치로 시간이 달라지지 않게)
-        if hmac.compare_digest(totp_at(secret, s), code):
-            found = s
-    return found
 
 
 def otpauth_uri(issuer: str, login: str, secret: bytes) -> str:

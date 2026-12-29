@@ -1,4 +1,9 @@
-"""로그인·2단계·비밀번호 흐름(HTML 과 JSON 이 함께 쓴다). 판단의 근거는 DB 함수(V050~V052)의 결과다."""
+"""로그인·2단계·비밀번호 흐름(HTML 과 JSON 이 함께 쓴다). 맞는지는 **DB 함수가 직접 판단**한다(V065).
+
+- API 는 근거(argon2id 결과값, 푼 TOTP 비밀키와 코드)를 보내고, DB 가 비교·계산·실패 기록·잠금을 모두 한다.
+- 확인은 트랜잭션 두 개다: …_begin(시도를 적음, 결과는 모름) → 커밋 → …_finish/…_complete(결과). 같은 트랜잭션이면 DB 가 거부한다.
+- 결과값과 비밀키는 비밀번호만큼 민감하다. 서버 측 바인드 인자로만 넘긴다(db.py).
+"""
 from __future__ import annotations
 
 import ipaddress
@@ -78,31 +83,28 @@ class LoginResult:
     message: str = GENERIC_LOGIN_FAIL
 
 
+def _password_proof(db: Database, login_name: str, password: str) -> bytes:
+    """소금값을 받아 argon2id 결과값을 만든다. 없는 아이디도 DB 가 늘 같은 가짜 소금값을 준다. 계산 중에는 연결을 잡지 않는다."""
+    with db.auth_tx() as cur:
+        cur.execute("SELECT salt FROM fn_auth_password_params(%s)", (login_name,))
+        salt = bytes(cur.fetchone()["salt"])
+    return passwords.derive(password or "", salt)
+
+
 def login(db: Database, keys: security.Keys, login_name: str, password: str, addr: str | None,
           ua: str | None) -> LoginResult:
-    """없는 아이디·틀린 비밀번호·잠김·비활성 모두 같은 메시지, argon2 검증 1회 + DB 호출 2번으로 같은 경로."""
+    """없는 아이디·틀린 비밀번호·잠김·비활성 모두 같은 메시지, 같은 경로(argon2 1회 + DB 트랜잭션 3번). 이유는 API 도 모른다."""
     login_name = (login_name or "").strip()[:200]
+    proof = _password_proof(db, login_name, password)
     with db.auth_tx() as cur:
-        cur.execute("SELECT user_id, password_hash, is_active, locked_until FROM fn_auth_lookup(%s)", (login_name,))
-        row = cur.fetchone()
-    ok = passwords.verify_password(row["password_hash"] if row else None, password or "")
-    if row is None:
-        with db.auth_tx() as cur:
-            cur.execute("SELECT fn_auth_login_failed(NULL, %s, %s)", (keys.login_hmac(login_name), addr))
-        return LoginResult(False)
-    uid = row["user_id"]
-    if not ok or not row["is_active"] or row["locked_until"] is not None:
-        # 잠긴 동안·비활성 계정의 시도도 기록만(잠금 연장은 DB 가 하지 않음). 비밀번호가 맞았는지는 응답에 드러내지 않는다
-        with db.auth_tx() as cur:
-            cur.execute("SELECT fn_auth_login_failed(%s, NULL, %s)", (uid, addr))
-        return LoginResult(False)
+        cur.execute("SELECT fn_auth_login_begin(%s, %s, %s, %s) AS attempt",
+                    (login_name, proof, keys.login_hmac(login_name), addr))
+        attempt = cur.fetchone()["attempt"]
     token = security.new_token()
-    try:
-        with db.auth_tx() as cur:
-            cur.execute("SELECT fn_auth_login_succeeded(%s, %s, %s, %s)", (uid, token, addr, ua))
-    except psycopg.errors.InsufficientPrivilege:          # 그 사이에 잠김·비활성
-        return LoginResult(False)
-    return LoginResult(True, token=token, message="")
+    with db.auth_tx() as cur:
+        cur.execute("SELECT fn_auth_login_finish(%s, %s, %s) AS sid", (attempt, token, ua))
+        sid = cur.fetchone()["sid"]
+    return LoginResult(False) if sid is None else LoginResult(True, token=token, message="")
 
 
 def logout(db: Database, token: str, addr: str | None) -> None:
@@ -123,127 +125,107 @@ class MfaResult:
 
 
 def mfa_begin(db: Database, keys: security.Keys, s: Session, issuer: str, addr: str | None) -> tuple[str, str, str]:
-    """등록 시작: (otpauth URI, 수동 입력용 base32, QR SVG). 비밀키는 암호문만 DB 에."""
+    """등록 시작: (otpauth URI, 수동 입력용 base32, QR SVG). DB 에는 암호문과 sha256(비밀키)만."""
     secret = security.new_totp_secret()
     blob = keys.encrypt_totp(s.user_id, secret)
     with db.auth_tx() as cur:
-        cur.execute("SELECT fn_auth_mfa_begin(%s, %s, %s)", (s.token, blob, addr))
+        cur.execute("SELECT fn_auth_mfa_begin(%s, %s, %s, %s)", (s.token, blob, security.totp_verifier(secret), addr))
     uri = security.otpauth_uri(issuer, s.login_name, secret)
     return uri, security.b32(secret), security.qr_svg(uri)
 
 
-def _mfa_secret(db: Database, keys: security.Keys, s: Session) -> tuple[bytes | None, bool]:
-    with db.auth_tx() as cur:
-        cur.execute("SELECT secret_ciphertext, enabled FROM fn_auth_mfa_state(%s)", (s.token,))
-        row = cur.fetchone()
-    if row is None:
-        return None, False
-    return keys.decrypt_totp(s.user_id, row["secret_ciphertext"]), row["enabled"]
+LOCKED_OUT = "실패가 많아 계정이 잠겼습니다. 15분 뒤에 다시 로그인하세요."
 
 
-def _failed(db: Database, s: Session, addr: str | None) -> MfaResult:
+def _not_ok(db: Database, s: Session, message: str) -> MfaResult:
+    """확인 실패 뒤: 이 세션도 끊겼는지(5회째) 보고 문구를 고른다. 기록·잠금은 DB 가 이미 했다."""
+    if load_session(db, s.token) is None:
+        return MfaResult(False, message=LOCKED_OUT, session_ended=True)
     with db.auth_tx() as cur:
-        cur.execute("SELECT fn_auth_mfa_failed(%s, %s) AS locked", (s.token, addr))
-        locked = cur.fetchone()["locked"]
-    if locked is not None:
-        return MfaResult(False, message="실패가 많아 계정이 잠겼습니다. 15분 뒤에 다시 로그인하세요.", session_ended=True)
-    return MfaResult(False, message="코드가 맞지 않습니다.")
+        cur.execute("SELECT fn_auth_session_locked(%s) AS locked", (s.token,))
+        if cur.fetchone()["locked"]:
+            return MfaResult(False, message="계정이 잠겨 있어 지금은 확인할 수 없습니다.")
+    return MfaResult(False, message=message)
 
 
 def mfa_verify(db: Database, keys: security.Keys, s: Session, code: str, addr: str | None,
                enrolling: bool = False) -> MfaResult:
-    """코드 확인. enrolling=True 면 등록 확인(복구 코드 발급)."""
-    secret, enabled = _mfa_secret(db, keys, s)
-    if secret is None or (enrolling and enabled) or (not enrolling and not enabled):
+    """코드 확인. enrolling=True 면 등록 확인(복구 코드 발급). 비밀키를 풀어 코드와 함께 DB 에 보내면 DB 가 계산한다."""
+    with db.auth_tx() as cur:
+        cur.execute("SELECT secret_ciphertext, enabled, ready FROM fn_auth_mfa_state(%s)", (s.token,))
+        row = cur.fetchone()
+    if row is None or enrolling == row["enabled"]:
         return MfaResult(False, message="2단계 인증 상태가 맞지 않습니다. 처음부터 다시 하세요.")
-    step = security.totp_match(secret, code)
-    if step is None:
-        return _failed(db, s, addr)
+    if not row["ready"]:                             # V065 적용 뒤 fill_mfa_verifier.py 를 아직 안 돌림 — DB 도 통과시키지 않는다
+        return MfaResult(False, message="이 계정의 2단계 확인값이 아직 준비되지 않았습니다. 복구 코드를 쓰거나 관리자에게 알리세요.")
+    secret = keys.decrypt_totp(s.user_id, row["secret_ciphertext"])
+    with db.auth_tx() as cur:
+        cur.execute("SELECT fn_auth_mfa_code_begin(%s, %s, %s, %s) AS attempt",
+                    (s.token, secret, (code or "").strip().replace(" ", ""), addr))
+        attempt = cur.fetchone()["attempt"]
     codes = security.new_recovery_codes() if enrolling else None
     new = security.new_token()
     with db.auth_tx() as cur:
-        cur.execute("SELECT fn_auth_mfa_complete(%s, %s, %s, %s, %s) AS sid", (s.token, step, new, codes, addr))
+        cur.execute("SELECT fn_auth_mfa_complete(%s, %s, %s, %s) AS sid", (s.token, attempt, new, codes))
         sid = cur.fetchone()["sid"]
-    if sid is None:                                  # 재사용 코드 또는 잠김 — DB 가 실패로 셈
-        st = load_session(db, s.token)
-        if st is None:
-            return MfaResult(False, message="실패가 많아 계정이 잠겼습니다. 15분 뒤에 다시 로그인하세요.", session_ended=True)
-        return MfaResult(False, message="이미 쓴 코드이거나 지금은 확인할 수 없습니다. 다음 코드를 기다려 입력하세요.")
+    if sid is None:
+        return _not_ok(db, s, "코드가 맞지 않거나 이미 쓴 코드입니다. 다음 코드를 기다려 입력하세요.")
     return MfaResult(True, token=new, recovery_codes=codes)
 
 
 def mfa_recovery(db: Database, s: Session, code: str, addr: str | None) -> MfaResult:
+    with db.auth_tx() as cur:
+        cur.execute("SELECT fn_auth_recovery_begin(%s, %s, %s) AS attempt", (s.token, security.normalize_recovery(code), addr))
+        attempt = cur.fetchone()["attempt"]
     new = security.new_token()
     with db.auth_tx() as cur:
-        cur.execute("SELECT fn_auth_recovery_complete(%s, %s, %s, %s) AS sid",
-                    (s.token, security.normalize_recovery(code), new, addr))
+        cur.execute("SELECT fn_auth_recovery_complete(%s, %s, %s) AS sid", (s.token, attempt, new))
         sid = cur.fetchone()["sid"]
     if sid is None:
-        if load_session(db, s.token) is None:
-            return MfaResult(False, message="실패가 많아 계정이 잠겼습니다. 15분 뒤에 다시 로그인하세요.", session_ended=True)
-        return MfaResult(False, message="복구 코드가 맞지 않습니다.")
+        return _not_ok(db, s, "복구 코드가 맞지 않습니다.")
     return MfaResult(True, token=new)
 
 
 # ---------------------------------------------------------------------------
-# 비밀번호 변경
+# 세션 안에서 현재 비밀번호 확인 — 비밀번호 변경, 관리 동작 재확인
 # ---------------------------------------------------------------------------
-def change_password(db: Database, s: Session, current: str, new: str, addr: str | None) -> MfaResult:
+def _password_begin(db: Database, s: Session, password: str, addr: str | None):
+    proof = _password_proof(db, s.login_name, password)
     with db.auth_tx() as cur:
-        cur.execute("SELECT password_hash, locked_until FROM fn_auth_lookup(%s)", (s.login_name,))
-        row = cur.fetchone()
-    if row is None:
-        return MfaResult(False, message="세션이 끝났습니다.", session_ended=True)
-    if row["locked_until"] is not None:
-        passwords.verify_password(None, current or "")          # 같은 비용
-        return MfaResult(False, message="계정이 잠겨 있어 지금은 비밀번호를 바꿀 수 없습니다.")
-    if not passwords.verify_password(row["password_hash"], current or ""):
-        with db.auth_tx() as cur:
-            cur.execute("SELECT fn_auth_reauth_failed(%s, %s) AS locked", (s.token, addr))
-            locked = cur.fetchone()["locked"]
-        if locked is not None:
-            ended = load_session(db, s.token) is None
-            return MfaResult(False, message="실패가 많아 계정이 잠겼습니다.", session_ended=ended)
-        return MfaResult(False, message="현재 비밀번호가 맞지 않습니다.")
+        cur.execute("SELECT fn_auth_password_begin(%s, %s, %s) AS attempt", (s.token, proof, addr))
+        return cur.fetchone()["attempt"]
+
+
+def change_password(db: Database, s: Session, current: str, new: str, addr: str | None) -> MfaResult:
+    """새 비밀번호 규칙을 먼저 본다(DB 를 부르기 전, 입력만으로 정해지므로 현재 비밀번호가 맞는지는 드러나지 않는다)."""
     err = passwords.policy_error(new, s.login_name, s.display_name)
+    if err is None and new == current:
+        err = "지금과 다른 비밀번호를 쓰세요."
     if err:
         return MfaResult(False, message=err)
-    if new == current:
-        return MfaResult(False, message="지금과 다른 비밀번호를 쓰세요.")
-    phc = passwords.hash_password(new)
     tok = security.new_token()
     try:
+        phc = passwords.hash_password(new)               # 시도를 적기 전에 — 여기서 503(바쁨)이 나도 실패로 세지 않게
+        attempt = _password_begin(db, s, current, addr)
         with db.auth_tx() as cur:
-            cur.execute("SELECT fn_auth_change_password(%s, %s, %s, %s)", (s.token, phc, tok, addr))
-    except psycopg.errors.InsufficientPrivilege:
-        return MfaResult(False, message="지금은 비밀번호를 바꿀 수 없습니다.")
+            cur.execute("SELECT fn_auth_change_password(%s, %s, %s, %s) AS sid", (s.token, attempt, phc, tok))
+            sid = cur.fetchone()["sid"]
+    except psycopg.errors.InsufficientPrivilege:          # 그 사이 세션이 끝남
+        return MfaResult(False, message="세션이 끝났습니다.", session_ended=True)
+    if sid is None:
+        return _not_ok(db, s, "현재 비밀번호가 맞지 않습니다.")
     return MfaResult(True, token=tok)
 
 
-# ---------------------------------------------------------------------------
-# 현재 비밀번호 재확인(2-5, V057) — 사용자 만들기·역할 변경·비밀번호·2단계 초기화 직전.
-# 맞으면 DB 가 이 세션에 5분짜리 1회 표시를 남기고, 관리 함수가 그 표시를 쓰고 지운다. 틀리면 2-2A 규칙대로 실패 횟수에 합산.
-# ---------------------------------------------------------------------------
 def reauth(db: Database, s: Session, password: str, addr: str | None) -> MfaResult:
-    with db.auth_tx() as cur:
-        cur.execute("SELECT password_hash, locked_until FROM fn_auth_lookup(%s)", (s.login_name,))
-        row = cur.fetchone()
-    if row is None:
-        return MfaResult(False, message="세션이 끝났습니다.", session_ended=True)
-    if row["locked_until"] is not None:
-        passwords.verify_password(None, password or "")
-        return MfaResult(False, message="계정이 잠겨 있습니다.")
-    if not passwords.verify_password(row["password_hash"], password or ""):
+    """현재 비밀번호 재확인(2-5, V057) — 맞으면 DB 가 이 세션에 5분짜리 1회 표시를 남기고, 관리 함수가 그 표시를 쓰고 지운다."""
+    try:
+        attempt = _password_begin(db, s, password, addr)
         with db.auth_tx() as cur:
-            cur.execute("SELECT fn_auth_reauth_failed(%s, %s) AS locked", (s.token, addr))
-            locked = cur.fetchone()["locked"]
-        if locked is not None:
-            ended = load_session(db, s.token) is None
-            return MfaResult(False, message="실패가 많아 계정이 잠겼습니다.", session_ended=ended)
-        return MfaResult(False, message="현재 비밀번호가 맞지 않습니다.")
-    with db.auth_tx() as cur:
-        cur.execute("SELECT fn_auth_reauth_ok(%s, %s) AS ok", (s.token, addr))
-        ok = cur.fetchone()["ok"]
+            cur.execute("SELECT fn_auth_reauth_finish(%s, %s) AS ok", (s.token, attempt))
+            ok = cur.fetchone()["ok"]
+    except psycopg.errors.InsufficientPrivilege:
+        return MfaResult(False, message="세션이 끝났습니다.", session_ended=True)
     if not ok:
-        return MfaResult(False, message="지금은 확인할 수 없습니다. 다시 로그인하세요.")
+        return _not_ok(db, s, "현재 비밀번호가 맞지 않습니다.")
     return MfaResult(True)

@@ -13,9 +13,9 @@ import psycopg2
 import psycopg2.errors
 import pytest
 
+from authkit import PHC, phc_of, try_login
 from conftest import SCRATCH_DB, _connect
 
-PHC = "$argon2id$v=19$m=65536,t=3,p=4$c2FsdHNhbHRzYWx0$aGFzaGhhc2hoYXNoaGFzaGhhc2g"   # 형식만 맞춘 가짜
 DEPT = "개발팀"
 OTHER_DEPT = "인프라팀"
 TABLES = ("assets", "security_events", "responses", "asset_vulnerabilities")
@@ -320,17 +320,14 @@ def test_v046_app_department_setting_has_no_effect_for_svc_api(su):
 def test_v046_svc_auth_reaches_only_login_tables(su):
     cur = su.cursor()
     uid, _ = make_user(cur, "MANAGER")
-    cur.execute("SET LOCAL ROLE svc_auth")
-    cur.execute("SELECT password_hash FROM app_users WHERE user_id = %s", (uid,))
-    assert cur.fetchone()[0] == PHC
     # V050 부터 세션은 함수로만 만든다/폐기한다 (직접 INSERT·UPDATE 권한 회수)
-    tok = secrets.token_urlsafe(32)
-    cur.execute("SELECT fn_auth_login_succeeded(%s, %s, NULL, NULL)", (uid, tok))
-    assert cur.fetchone()[0] is not None
+    tok = try_login(cur, uid)
+    assert tok is not None
+    cur.execute("SET LOCAL ROLE svc_auth")
     cur.execute("SELECT fn_auth_logout(%s, NULL)", (tok,))
     assert cur.fetchone()[0] is True
     for stmt in ("SELECT count(*) FROM security_events", "SELECT count(*) FROM assets",
-                 "SELECT count(*) FROM app_sessions",
+                 "SELECT count(*) FROM app_sessions", "SELECT password_hash FROM app_users", "SELECT user_id FROM app_users",
                  "INSERT INTO app_sessions (token_hash, user_id, expires_at) VALUES ('\\x00', 1, now())",
                  "DELETE FROM app_sessions", "UPDATE app_users SET role = 'ADMIN'"):
         cur.execute("SAVEPOINT s")
@@ -433,7 +430,7 @@ def test_v047_human_roles_lost_direct_insert_but_changes_still_audited(su):
 def test_v047_app_users_changes_audited_without_password_hash(su):
     cur = su.cursor()
     uid, _ = make_user(cur, "DEPT_USER", DEPT)
-    new_hash = PHC.replace("aGFzaGhhc2h", "Y2hhbmdlZGN")
+    new_hash = phc_of(b"changed-proof")
     cur.execute("UPDATE app_users SET role = 'MANAGER', department = %s, is_active = false WHERE user_id = %s", (OTHER_DEPT, uid))
     cur.execute("UPDATE app_users SET password_hash = %s WHERE user_id = %s", (new_hash, uid))
     cur.execute("SELECT operation, old_data, new_data FROM audit_log WHERE table_name = 'app_users' AND row_pk = %s "

@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """
-login_watch.py — 로그인 이상 알림 (2-6B, V059). 스케줄러 컨테이너에서 run_job.sh loginwatch 로 5분마다(role svc_loginwatch).
+login_watch.py — 로그인 이상·관리자 로그인 알림 (2-6B V059, 3-3A V066). 스케줄러 컨테이너에서 run_job.sh loginwatch 로 5분마다(role svc_loginwatch).
 
-  알리는 것(사용자 결정): 15분 안에 전체 로그인 실패(아이디·비밀번호·2단계 코드)가 20회를 넘을 때, 관리자 계정이 잠길 때.
+  알리는 것(사용자 결정): 15분 안에 전체 로그인 실패(아이디·비밀번호·2단계 코드)가 20회를 넘을 때, 관리자 계정이 잠길 때,
+  관리자가 2단계까지 마치고 로그인할 때마다 한 번(복구 코드·2단계 새 등록은 다르게 적음). 로그인 뒤 최대 5분쯤 늦게 도착한다.
   로그인을 막지는 않는다(계정별 5회 잠금은 2-2A 그대로).
 
+  결과를 받지 않고 버린 확인 시도(V065)를 실패로 정리하는 일도 이 함수가 한다.
   판단은 DB 함수 fn_login_alert_claim() 하나가 한다 — 같은 상황은 한 번만, 끝났다는 알림은 없음, 늦게 돌아도 '지금부터
   15분 전'까지만 보므로 지난 일을 새 일처럼 보내지 않는다. 이 스크립트는 받은 목록을 보내고 fn_login_alert_mark 로 표시한다.
   본문은 DB 가 만든 요약(건수·계정 수·사용자 번호)뿐 — 아이디 원문·비밀번호·토큰·주소 없음.
@@ -27,7 +29,9 @@ from alert_notifier import notify  # noqa: E402
 
 DB_NAME = os.environ.get("PGDATABASE", "security_db")
 DB_USER = os.environ.get("LOGINWATCH_DB_USER") or None
-TITLE = {"burst": "🚨 security_db 로그인 실패 몰림", "admin_locked": "🔒 security_db 관리자 계정 잠김"}
+TITLE = {"burst": "🚨 security_db 로그인 실패 몰림", "admin_locked": "🔒 security_db 관리자 계정 잠김",
+         "admin_login": "🔑 security_db 관리자 로그인", "admin_login_recovery": "⚠️ security_db 관리자 로그인 — 복구 코드",
+         "admin_login_enroll": "⚠️ security_db 관리자 로그인 — 2단계 새로 등록"}
 
 
 def connect():
@@ -50,7 +54,9 @@ def run(conn, dry_run=False, send=None):
         if dry_run:
             print(f"(dry-run) 보내지 않음: {a['summary']}")
             continue
-        channels = send(TITLE.get(a["kind"], "security_db 로그인 이상"), a["summary"], subtitle=a["ref_key"])
+        # 관리자 로그인은 시각과 사용자 번호만(사용자 결정) — 기록 번호가 든 ref_key 도 붙이지 않는다
+        subtitle = None if a["kind"].startswith("admin_login") else a["ref_key"]
+        channels = send(TITLE.get(a["kind"], "security_db 로그인 이상"), a["summary"], subtitle=subtitle)
         with conn.cursor() as cur:
             cur.execute("SELECT fn_login_alert_mark(%s, %s)", (a["alert_id"], channels))
         conn.commit()

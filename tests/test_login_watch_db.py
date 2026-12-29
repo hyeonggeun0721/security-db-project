@@ -54,8 +54,8 @@ def cur(su):
     # 이 시험만의 상태: 다른 시험이 남긴 실패·잠김·알림을 치운다(롤백되므로 다른 시험에 영향 없음).
     # auth_events 는 추가만 — 정리 함수와 같은 표시(auth_events.maintenance)를 이 트랜잭션에만 켠다
     c.execute("SET LOCAL auth_events.maintenance = 'on'")
-    c.execute("DELETE FROM auth_events WHERE event_type IN ('LOGIN_FAIL', 'MFA_FAIL', 'LOCKED')")
-    c.execute("DELETE FROM alert_log WHERE alert_type = 'LOGIN_ANOMALY'")
+    c.execute("DELETE FROM auth_events WHERE event_type IN ('LOGIN_FAIL', 'MFA_FAIL', 'LOCKED', 'MFA_OK', 'MFA_ENROLL', 'RECOVERY_USED')")
+    c.execute("DELETE FROM alert_log WHERE alert_type IN ('LOGIN_ANOMALY', 'ADMIN_LOGIN')")
     c.execute("UPDATE login_alert_state SET active = false, since = NULL")
     return c
 
@@ -148,6 +148,60 @@ def test_alert_text_has_no_login_name_secret_or_address(cur):
         assert set(payload) <= {"kind", "failures", "accounts", "unknown_login", "mfa_failures", "window_minutes", "user_id"}
 
 
+# ---------------------------------------------------------------------------
+# V066 관리자 로그인 알림
+# ---------------------------------------------------------------------------
+def _ev(cur, uid, kind, ago="1 minute"):
+    cur.execute("INSERT INTO auth_events (occurred_at, event_type, user_id, client_addr) VALUES (now() - %s::interval, %s, %s, '10.9.9.9')",
+                (ago, kind, uid))
+
+
+def test_each_completed_admin_login_alerts_once(cur):
+    admin, analyst = new_user(cur, "ADMIN", login="secretadminname"), new_user(cur, "ANALYST")
+    _ev(cur, admin, "LOGIN_OK")                                 # 비밀번호만 맞음 — 아직 로그인이 아님
+    _ev(cur, admin, "MFA_FAIL")
+    _ev(cur, analyst, "MFA_OK")                                 # 관리자가 아님
+    assert _claim(cur)["send"] == []
+    for kind in ("MFA_OK", "RECOVERY_USED", "MFA_ENROLL"):
+        _ev(cur, admin, kind)
+    d = _claim(cur)
+    assert d["new"] == 3 and [a["kind"] for a in d["send"]] == ["admin_login", "admin_login_recovery", "admin_login_enroll"]
+    texts = [a["summary"] for a in d["send"]]
+    assert "복구 코드" in texts[1] and "새로 등록" in texts[2] and all(f"#{admin}" in s for s in texts)
+    cur.execute("SELECT to_char((now() - interval '1 minute') AT TIME ZONE 'Asia/Seoul', 'MM-DD HH24:MI')")
+    assert cur.fetchone()[0] in texts[0]
+    cur.execute("SELECT string_agg(summary || payload::text || ref_key, ' ') FROM alert_log WHERE alert_type = 'ADMIN_LOGIN'")
+    blob = cur.fetchone()[0]
+    assert "secretadminname" not in blob and "10.9.9.9" not in blob
+    again = _claim(cur)                                         # 아직 못 보냄 → 같은 것을 다시 줄 뿐 새로 만들지 않음
+    assert again["new"] == 0 and len(again["send"]) == 3
+    for a in d["send"]:
+        _mark(cur, a["alert_id"])
+    assert _claim(cur) | {"failures": 0} == again | {"failures": 0, "send": []}
+    _ev(cur, admin, "MFA_OK", ago="10 seconds")                 # 다음 로그인은 따로
+    assert _claim(cur)["new"] == 1
+
+
+def test_admin_login_committed_late_is_still_reported_but_old_ones_are_not(cur):
+    admin = new_user(cur, "ADMIN")
+    _ev(cur, admin, "MFA_OK", ago="35 minutes")                 # 늦게 커밋된 로그인(세션은 30분이면 죽음)
+    _ev(cur, admin, "MFA_OK", ago="41 minutes")
+    d = _claim(cur)
+    assert d["new"] == 1 and len(d["send"]) == 1
+
+
+def test_loginwatch_settles_abandoned_attempts(cur):
+    from authkit import PROOF, call
+    uid = new_user(cur, "ADMIN")
+    cur.execute("SELECT login_name FROM app_users WHERE user_id = %s", (uid,))
+    name = cur.fetchone()[0]
+    for _ in range(5):
+        call(cur, "SELECT fn_auth_login_begin(%s, %s, NULL, NULL)", (name, PROOF))
+    cur.execute("UPDATE app_auth_attempts SET begun_at = begun_at - interval '61 seconds' WHERE user_id = %s", (uid,))
+    d = _claim(cur)
+    assert d["failures"] == 5 and [a["kind"] for a in d["send"]] == ["admin_locked"], "같은 실행에서 잠김까지 알린다"
+
+
 def test_svc_loginwatch_is_minimal(cur):
     cur.execute("SELECT rolsuper, rolbypassrls, rolcanlogin FROM pg_roles WHERE rolname = 'svc_loginwatch'")
     assert cur.fetchone() == (False, False, True)
@@ -199,8 +253,8 @@ def job(scratch_db, monkeypatch):
     def clean():
         with admin.cursor() as cur:
             cur.execute("SET auth_events.maintenance = 'on'")
-            cur.execute("DELETE FROM auth_events WHERE event_type IN ('LOGIN_FAIL', 'MFA_FAIL', 'LOCKED')")
-            cur.execute("DELETE FROM alert_log WHERE alert_type = 'LOGIN_ANOMALY'")
+            cur.execute("DELETE FROM auth_events WHERE event_type IN ('LOGIN_FAIL', 'MFA_FAIL', 'LOCKED', 'MFA_OK', 'MFA_ENROLL', 'RECOVERY_USED')")
+            cur.execute("DELETE FROM alert_log WHERE alert_type IN ('LOGIN_ANOMALY', 'ADMIN_LOGIN')")
             cur.execute("UPDATE login_alert_state SET active = false, since = NULL")
     clean()
     monkeypatch.setattr(login_watch, "notify", fake_notify)
@@ -224,3 +278,15 @@ def test_login_watch_job_sends_once_and_fails_when_undelivered(job, capsys):
     assert mod.main(["--dry-run"]) == 0 and len(sent) == 2
     out = capsys.readouterr().out
     assert "10.9.9.9" not in out
+
+
+def test_admin_login_job_message_has_only_time_and_user_number(job):
+    mod, sent, _, admin = job
+    with admin.cursor() as cur:
+        uid = new_user(cur, "ADMIN")
+        _ev(cur, uid, "MFA_OK")
+        _ev(cur, uid, "RECOVERY_USED")
+    assert mod.main([]) == 0 and len(sent) == 2
+    assert "관리자 로그인" in sent[0][0] and "복구 코드" in sent[1][0]
+    assert all(s[2] is None and "10.9.9.9" not in s[1] and f"#{uid}" in s[1] for s in sent)
+    assert mod.main([]) == 0 and len(sent) == 2

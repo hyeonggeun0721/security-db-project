@@ -6,15 +6,15 @@
 """
 import hashlib
 import secrets
-from contextlib import contextmanager
+import uuid
 
 import psycopg2
 import psycopg2.errors
 import pytest
 
-PHC = "$argon2id$v=19$m=65536,t=3,p=4$c2FsdHNhbHRzYWx0$aGFzaGhhc2hoYXNoaGFzaGhhc2g"   # 형식만 맞춘 가짜
-PHC2 = "$argon2id$v=19$m=65536,t=3,p=4$b3RoZXJzYWx0c2FsdA$b3RoZXJoYXNob3RoZXJoYXNoaGFzaA"
-CIPHER = b"\x01" * 60                                   # 암호문 자리(형식만)
+from authkit import (CIPHER, PHC, PHC2, PROOF, PROOF2, SECRET_SHA, WRONG, as_role, call, change_password, committed,
+                     locked_until, mfa_begin, mfa_code, reauth_finish, recover, totp, try_login)
+
 DEPT = "개발팀"
 OTHER_DEPT = "인프라팀"
 
@@ -22,17 +22,6 @@ OTHER_DEPT = "인프라팀"
 # ---------------------------------------------------------------------------
 # 도우미
 # ---------------------------------------------------------------------------
-@contextmanager
-def as_role(cur, role, token=None):
-    cur.execute(f"SET LOCAL ROLE {role}")
-    cur.execute("SELECT set_config('app.session', %s, true)", (token or "",))
-    try:
-        yield
-    finally:
-        cur.execute("RESET ROLE")
-        cur.execute("SELECT set_config('app.session', '', true)")
-
-
 def raises(cur, role, sql, args, exc, token=None):
     """role(+토큰) 으로 sql 을 실행하면 exc 가 나야 한다. 세이브포인트로 트랜잭션을 살려 둔다."""
     cur.execute("SAVEPOINT e")
@@ -51,10 +40,9 @@ def new_user(cur, role, dept=None, *, login=None, must_change=False, active=True
     return cur.fetchone()[0]
 
 
-def login(cur, uid, addr="10.0.0.1"):
-    tok = secrets.token_urlsafe(32)
-    with as_role(cur, "svc_auth"):
-        cur.execute("SELECT fn_auth_login_succeeded(%s, %s, %s, 'pytest')", (uid, tok, addr))
+def login(cur, uid, addr="10.0.0.1", proof=PROOF):
+    tok = try_login(cur, uid, proof, addr)
+    assert tok is not None
     return tok
 
 
@@ -67,20 +55,14 @@ def whoami(cur, tok):
 def enroll_mfa(cur, tok, step=1000, codes=None):
     """등록 시작 + 첫 코드 확인. (새 토큰, 복구 코드 원문) 을 돌려준다."""
     codes = codes or [secrets.token_hex(5) for _ in range(10)]
-    new = secrets.token_urlsafe(32)
-    with as_role(cur, "svc_auth"):
-        cur.execute("SELECT fn_auth_mfa_begin(%s, %s, NULL)", (tok, CIPHER))
-        cur.execute("SELECT fn_auth_mfa_complete(%s, %s, %s, %s, NULL)", (tok, step, new, codes))
-        assert cur.fetchone()[0] is not None
+    mfa_begin(cur, tok)
+    new = mfa_code(cur, tok, step, recovery=codes)
+    assert new is not None
     return new, codes
 
 
 def mfa_complete(cur, tok, step):
-    new = secrets.token_urlsafe(32)
-    with as_role(cur, "svc_auth"):
-        cur.execute("SELECT fn_auth_mfa_complete(%s, %s, %s, NULL, NULL)", (tok, step, new))
-        sid = cur.fetchone()[0]
-    return new if sid is not None else None
+    return mfa_code(cur, tok, step)
 
 
 def admin_session(cur):
@@ -91,10 +73,8 @@ def admin_session(cur):
 
 
 def reauth(cur, tok):
-    """V057: 앱이 현재 비밀번호를 확인했다고 치고 svc_auth 로 재확인 표시를 남긴다."""
-    with as_role(cur, "svc_auth"):
-        cur.execute("SELECT fn_auth_reauth_ok(%s, '10.0.0.1')", (tok,))
-        assert cur.fetchone()[0] is True
+    """V057·V065: 맞는 비밀번호로 재확인 표시를 남긴다."""
+    assert reauth_finish(cur, tok) is True
 
 
 def age_session(cur, tok, created_ago, used_ago):
@@ -105,12 +85,10 @@ def age_session(cur, tok, created_ago, used_ago):
 
 
 def failures(cur, uid, n, addr="10.0.0.9"):
-    out = None
-    with as_role(cur, "svc_auth"):
-        for _ in range(n):
-            cur.execute("SELECT fn_auth_login_failed(%s, NULL, %s)", (uid, addr))
-            out = cur.fetchone()[0]
-    return out
+    """틀린 비밀번호 n번. 잠겼으면 풀리는 시각, 아니면 None."""
+    for _ in range(n):
+        assert try_login(cur, uid, WRONG, addr) is None
+    return locked_until(cur, uid)
 
 
 def events(cur, uid, types=None):
@@ -174,9 +152,7 @@ def test_v049_dept_user_sees_only_self_staff_see_all(su):
     with as_role(cur, "svc_api", login(cur, mgr_uid)):
         cur.execute("SELECT count(*) FROM app_users")
         assert cur.fetchone()[0] == total
-    with as_role(cur, "svc_auth"):
-        cur.execute("SELECT count(*) FROM app_users")
-        assert cur.fetchone()[0] == total
+    raises(cur, "svc_auth", "SELECT count(*) FROM app_users", None, psycopg2.errors.InsufficientPrivilege)   # V065: 함수로만
 
 
 # ---------------------------------------------------------------------------
@@ -234,8 +210,9 @@ def test_v050_touch_writes_at_most_once_a_minute(su):
 def test_v050_short_token_refused(su):
     cur = su.cursor()
     uid = new_user(cur, "MANAGER")
-    raises(cur, "svc_auth", "SELECT fn_auth_login_succeeded(%s, %s, NULL, NULL)", (uid, "short"),
-           psycopg2.errors.InvalidParameterValue)
+    cur.execute("SELECT login_name FROM app_users WHERE user_id = %s", (uid,))
+    a = committed(cur, call(cur, "SELECT fn_auth_login_begin(%s, %s, NULL, NULL)", (cur.fetchone()[0], PROOF)))
+    raises(cur, "svc_auth", "SELECT fn_auth_login_finish(%s, %s, NULL)", (a, "short"), psycopg2.errors.InvalidParameterValue)
 
 
 def test_v050_logout_kills_token_immediately(su):
@@ -272,11 +249,10 @@ def test_v050_unknown_login_stored_only_as_hmac(su):
     cur = su.cursor()
     typed = "Secret-Password-typed-in-name-box!"
     hmac_value = hashlib.sha256(b"pretend-hmac").digest()
-    with as_role(cur, "svc_auth"):
-        cur.execute("SELECT count(*) FROM fn_auth_lookup(%s)", (typed,))
-        assert cur.fetchone()[0] == 0
-        cur.execute("SELECT fn_auth_login_failed(NULL, %s, '10.0.0.7')", (hmac_value,))
-        assert cur.fetchone()[0] is None
+    a = committed(cur, call(cur, "SELECT fn_auth_login_begin(%s, %s, %s, '10.0.0.7')", (typed, WRONG, hmac_value)))
+    cur.execute("SELECT position(%s in a::text) FROM app_auth_attempts a WHERE attempt_id = %s", (typed, a))
+    assert cur.fetchone()[0] == 0
+    assert call(cur, "SELECT fn_auth_login_finish(%s, %s, NULL)", (a, secrets.token_urlsafe(32))) is None
     cur.execute("SELECT user_id, login_hmac, detail FROM auth_events WHERE login_hmac = %s", (hmac_value,))
     row = cur.fetchone()
     assert row[0] is None and bytes(row[1]) == hmac_value and row[2] == {"unknown_login": True}
@@ -293,18 +269,13 @@ def test_v050_five_failures_lock_15min_keeps_authenticated_session(su):
     assert failures(cur, uid, 4) is None
     locked = failures(cur, uid, 1)
     assert locked is not None
-    cur.execute("SELECT %s::timestamptz = now() + interval '15 minutes'", (locked,))
+    cur.execute("SELECT %s::timestamptz - clock_timestamp() BETWEEN interval '14 minutes 50 seconds' AND interval '15 minutes'", (locked,))
     assert cur.fetchone()[0]
     assert whoami(cur, live) == (uid, "MANAGER"), "인증을 끝낸 기존 세션은 유지(V052)"
-    with as_role(cur, "svc_auth"):
-        cur.execute("SELECT locked_until IS NOT NULL FROM fn_auth_lookup((SELECT login_name FROM app_users WHERE user_id = %s))",
-                    (uid,))
-        assert cur.fetchone()[0]
-    raises(cur, "svc_auth", "SELECT fn_auth_login_succeeded(%s, %s, NULL, NULL)", (uid, secrets.token_urlsafe(32)),
-           psycopg2.errors.InsufficientPrivilege)
+    assert try_login(cur, uid) is None, "맞는 비밀번호도 잠긴 동안은 거부"
     # 잠긴 동안 더 틀려도 잠금이 늘지 않는다
     assert failures(cur, uid, 3) == locked
-    assert events(cur, uid, {"LOGIN_FAIL", "LOCKED"}) == ["LOGIN_FAIL"] * 5 + ["LOCKED"] + ["LOGIN_FAIL"] * 3
+    assert events(cur, uid, {"LOGIN_FAIL", "LOCKED"}) == ["LOGIN_FAIL"] * 5 + ["LOCKED"] + ["LOGIN_FAIL"] * 4
 
 
 def test_v050_lock_expires_after_15min_and_success_resets_count(su):
@@ -345,8 +316,7 @@ def test_v050_address_failures_recorded_not_locked(su):
 def test_v050_inactive_user_cannot_get_session(su):
     cur = su.cursor()
     uid = new_user(cur, "MANAGER", active=False)
-    raises(cur, "svc_auth", "SELECT fn_auth_login_succeeded(%s, %s, NULL, NULL)", (uid, secrets.token_urlsafe(32)),
-           psycopg2.errors.InsufficientPrivilege)
+    assert try_login(cur, uid) is None
 
 
 # ---------------------------------------------------------------------------
@@ -405,12 +375,7 @@ def test_v050_mfa_failures_count_toward_lock(su):
     uid = new_user(cur, "ANALYST")
     enroll_mfa(cur, login(cur, uid))
     tok = login(cur, uid)
-    locked = None
-    with as_role(cur, "svc_auth"):
-        for _ in range(5):
-            cur.execute("SELECT fn_auth_mfa_failed(%s, NULL)", (tok,))
-            locked = cur.fetchone()[0]
-    assert locked is not None
+    assert mfa_fail(cur, tok, 5) is not None
     with as_role(cur, "svc_auth"):
         cur.execute("SELECT fn_auth_touch(%s)", (tok,))
         assert cur.fetchone()[0] is False, "잠기면 2단계 대기 세션도 끊김"
@@ -428,11 +393,8 @@ def test_v050_recovery_codes_hashed_and_single_use(su):
 
     def use(code):
         tok = login(cur, uid)
-        new = secrets.token_urlsafe(32)
-        with as_role(cur, "svc_auth"):
-            cur.execute("SELECT fn_auth_recovery_complete(%s, %s, %s, NULL)", (tok, code, new))
-            ok = cur.fetchone()[0] is not None
-        return ok, tok, new
+        new = recover(cur, tok, code)
+        return new is not None, tok, new
 
     ok, old, new = use(codes[0])
     assert ok and whoami(cur, new) == (uid, "ADMIN") and whoami(cur, old) is None
@@ -447,20 +409,23 @@ def test_v050_enroll_requires_recovery_codes_and_cannot_overwrite(su):
     cur = su.cursor()
     uid = new_user(cur, "ANALYST")
     tok = login(cur, uid)
-    with as_role(cur, "svc_auth"):
-        cur.execute("SELECT fn_auth_mfa_begin(%s, %s, NULL)", (tok, CIPHER))
-    raises(cur, "svc_auth", "SELECT fn_auth_mfa_complete(%s, 1, %s, %s, NULL)", (tok, secrets.token_urlsafe(32), ["a"] * 3),
+    mfa_begin(cur, tok)
+    raises(cur, "svc_auth", "SELECT fn_auth_mfa_complete(%s, %s, %s, %s)",
+           (tok, str(uuid.uuid4()), secrets.token_urlsafe(32), ["a"] * 3),
            psycopg2.errors.InvalidParameterValue)
     new, _ = enroll_mfa(cur, tok)
-    raises(cur, "svc_auth", "SELECT fn_auth_mfa_begin(%s, %s, NULL)", (new, CIPHER), psycopg2.errors.UniqueViolation)
+    raises(cur, "svc_auth", "SELECT fn_auth_mfa_begin(%s, %s, %s, NULL)", (new, CIPHER, SECRET_SHA),
+           psycopg2.errors.UniqueViolation)
 
 
 def test_v050_pending_mfa_session_cannot_change_password(su):
     cur = su.cursor()
     uid = new_user(cur, "ANALYST")
     tok = login(cur, uid)
-    raises(cur, "svc_auth", "SELECT fn_auth_change_password(%s, %s, %s, NULL)", (tok, PHC2, secrets.token_urlsafe(32)),
-           psycopg2.errors.InsufficientPrivilege)
+    # V065: 맞는 비밀번호라도 시도조차 받지 않는다(받으면 실패 횟수를 지우는 길이 된다)
+    raises(cur, "svc_auth", "SELECT fn_auth_password_begin(%s, %s, NULL)", (tok, PROOF), psycopg2.errors.InsufficientPrivilege)
+    for fn in ("fn_auth_reauth_finish(%s, %s)", "fn_auth_change_password(%s, %s, '" + PHC2 + "', '" + "n" * 43 + "')"):
+        raises(cur, "svc_auth", "SELECT " + fn, (tok, str(uuid.uuid4())), psycopg2.errors.InsufficientPrivilege)
 
 
 # ---------------------------------------------------------------------------
@@ -475,9 +440,8 @@ def test_v050_must_change_password_blocks_business_until_changed(su):
     with as_role(cur, "svc_auth"):
         cur.execute("SELECT must_change_password FROM fn_auth_session_state(%s)", (tok,))
         assert cur.fetchone()[0] is True
-    new = secrets.token_urlsafe(32)
-    with as_role(cur, "svc_auth"):
-        cur.execute("SELECT fn_auth_change_password(%s, %s, %s, NULL)", (tok, PHC2, new))
+    assert change_password(cur, tok, WRONG) is None
+    new = change_password(cur, tok)
     assert whoami(cur, new) == (uid, "MANAGER")
     assert whoami(cur, tok) is None and whoami(cur, other) is None, "비밀번호를 바꾸면 다른 세션은 전부 끊김"
     cur.execute("SELECT password_hash = %s, must_change_password FROM app_users WHERE user_id = %s", (PHC2, uid))
@@ -523,7 +487,9 @@ def test_v050_auth_tables_only_through_functions(su, role, stmt):
 
 
 @pytest.mark.parametrize("fn", [
-    "fn_auth_login_succeeded(1, 'x', NULL, NULL)", "fn_auth_lookup('x')", "fn_auth_mfa_state('x')",
+    "fn_auth_password_params('x')", "fn_auth_login_begin('x', NULL, NULL, NULL)", "fn_auth_login_finish(NULL, 'x', NULL)",
+    "fn_auth_password_begin('x', NULL, NULL)", "fn_auth_reauth_finish('x', NULL)", "fn_auth_mfa_state('x')",
+    "fn_auth_mfa_code_begin('x', NULL, 'x', NULL)", "fn_auth_recovery_begin('x', 'x', NULL)",
     "fn_auth_touch('x')", "fn_purge_auth_events()", "fn_auth_issue_session(1, 'x', now(), NULL, NULL, NULL)",
     "fn_auth_register_failure(1, 'LOGIN_FAIL', NULL, NULL)",
 ])
@@ -712,14 +678,13 @@ def test_v051_deactivate_reset_password_reset_mfa_unlock(su):
     with as_role(cur, "svc_auth"):
         cur.execute("SELECT fn_auth_touch(%s)", (utok,))
         assert cur.fetchone()[0] is False
-    utok = login(cur, uid)
+    utok = login(cur, uid, proof=PROOF2)
     with as_role(cur, "svc_api", tok):
         cur.execute("SELECT fn_admin_set_active(%s, false)", (uid,))
     with as_role(cur, "svc_auth"):
         cur.execute("SELECT fn_auth_touch(%s)", (utok,))
         assert cur.fetchone()[0] is False
-    raises(cur, "svc_auth", "SELECT fn_auth_login_succeeded(%s, %s, NULL, NULL)", (uid, secrets.token_urlsafe(32)),
-           psycopg2.errors.InsufficientPrivilege)
+    assert try_login(cur, uid, PROOF2) is None
     assert events(cur, uid, {"UNLOCK", "MFA_RESET", "PASSWORD_RESET", "USER_DEACTIVATE"}) == \
         ["UNLOCK", "MFA_RESET", "PASSWORD_RESET", "USER_DEACTIVATE"]
 
@@ -731,12 +696,12 @@ def test_v051_deactivate_reset_password_reset_mfa_unlock(su):
 #      실패가 일어난 세션은 끊는다. 잠긴 동안 2단계 완료·복구 코드·비밀번호 변경 거부.
 # ---------------------------------------------------------------------------
 def mfa_fail(cur, tok, n=1):
-    out = None
-    with as_role(cur, "svc_auth"):
-        for _ in range(n):
-            cur.execute("SELECT fn_auth_mfa_failed(%s, NULL)", (tok,))
-            out = cur.fetchone()[0]
-    return out
+    """틀린 코드 n번(맞는 비밀키). 잠겼으면 풀리는 시각."""
+    cur.execute("SELECT user_id FROM app_sessions WHERE token_hash = %s", (hashlib.sha256(tok.encode()).digest(),))
+    uid = cur.fetchone()[0]
+    for _ in range(n):
+        assert mfa_code(cur, tok, code="x" + totp()[1:]) is None
+    return locked_until(cur, uid)
 
 
 def locked(cur, uid):
@@ -746,14 +711,9 @@ def locked(cur, uid):
 
 
 def can_login(cur, uid):
-    """새 로그인이 되는가. 되든 안 되든 세이브포인트로 되돌린다(SET LOCAL ROLE 도 함께 되돌아감)."""
+    """맞는 비밀번호로 새 로그인이 되는가. 되든 안 되든 되돌린다."""
     cur.execute("SAVEPOINT cl")
-    cur.execute("SET LOCAL ROLE svc_auth")
-    try:
-        cur.execute("SELECT fn_auth_login_succeeded(%s, %s, NULL, 'pytest')", (uid, secrets.token_urlsafe(32)))
-        ok = True
-    except psycopg2.errors.InsufficientPrivilege:
-        ok = False
+    ok = try_login(cur, uid) is not None
     cur.execute("ROLLBACK TO SAVEPOINT cl")
     return ok
 
@@ -782,14 +742,10 @@ def test_v052_mixed_failures_lock_within_15min(su):
     tok = login(cur, uid)
     assert mfa_fail(cur, tok) is None                        # 코드
     assert mfa_complete(cur, tok, 7000) is None              # 재사용 코드
-    with as_role(cur, "svc_auth"):
-        cur.execute("SELECT fn_auth_recovery_complete(%s, 'wrong-code', %s, NULL)", (tok, secrets.token_urlsafe(32)))
-        assert cur.fetchone()[0] is None                     # 복구 코드
+    assert recover(cur, tok, "wrong-code") is None           # 복구 코드
     cur.execute("SELECT failed_count FROM app_login_state WHERE user_id = %s", (uid,))
     assert cur.fetchone()[0] == 4
-    with as_role(cur, "svc_auth"):
-        cur.execute("SELECT fn_auth_reauth_failed(%s, NULL)", (full,))   # 세션 안 비밀번호 확인
-        assert cur.fetchone()[0] is not None
+    assert reauth_finish(cur, full, WRONG) is False          # 세션 안 비밀번호 확인
     assert locked(cur, uid)
     assert events(cur, uid, {"LOGIN_FAIL", "MFA_FAIL", "PASSWORD_CHECK_FAIL", "LOCKED"}) == \
         ["LOGIN_FAIL", "MFA_FAIL", "MFA_FAIL", "MFA_FAIL", "PASSWORD_CHECK_FAIL", "LOCKED"]
@@ -851,9 +807,7 @@ def test_v052_locked_refuses_mfa_and_recovery_completion(su):
                 "ON CONFLICT (user_id) DO UPDATE SET locked_until = EXCLUDED.locked_until", (uid,))
     for tok in (pending, full):
         assert mfa_complete(cur, tok, 301) is None
-        with as_role(cur, "svc_auth"):
-            cur.execute("SELECT fn_auth_recovery_complete(%s, %s, %s, NULL)", (tok, codes[0], secrets.token_urlsafe(32)))
-            assert cur.fetchone()[0] is None
+        assert recover(cur, tok, codes[0]) is None
     cur.execute("SELECT last_used_step FROM app_user_mfa WHERE user_id = %s", (uid,))
     assert cur.fetchone()[0] == 300, "잠긴 동안 맞는 코드도 받지 않음"
     cur.execute("SELECT count(*) FROM app_user_recovery_codes WHERE user_id = %s AND used_at IS NOT NULL", (uid,))
@@ -871,35 +825,26 @@ def test_v052_reauth_failures_in_session_lock_and_kill_that_session(su):
     cur = su.cursor()
     uid = new_user(cur, "MANAGER")
     stolen, mine = login(cur, uid), login(cur, uid)
-    with as_role(cur, "svc_auth"):
-        for i in range(4):
-            cur.execute("SELECT fn_auth_reauth_failed(%s, NULL)", (stolen,))
-            assert cur.fetchone()[0] is None
+    for _ in range(4):
+        assert reauth_finish(cur, stolen, WRONG) is False
     assert whoami(cur, stolen) == (uid, "MANAGER")
-    with as_role(cur, "svc_auth"):
-        cur.execute("SELECT fn_auth_reauth_failed(%s, NULL)", (stolen,))
-        assert cur.fetchone()[0] is not None
+    assert not locked(cur, uid)
+    assert change_password(cur, stolen, WRONG) is None       # 변경 화면의 틀린 비밀번호도 함께 센다
     assert locked(cur, uid)
     assert whoami(cur, stolen) is None, "실패가 일어난 세션은 끊김"
     assert whoami(cur, mine) == (uid, "MANAGER"), "다른 인증 세션은 유지"
-    raises(cur, "svc_auth", "SELECT fn_auth_change_password(%s, %s, %s, NULL)", (mine, PHC2, secrets.token_urlsafe(32)),
-           psycopg2.errors.InsufficientPrivilege)
+    assert change_password(cur, mine) is None, "잠긴 동안은 맞는 비밀번호로도 못 바꿈"
     cur.execute("SELECT password_hash = %s FROM app_users WHERE user_id = %s", (PHC, uid))
     assert cur.fetchone()[0]
     # 잠금이 풀리면 비밀번호 변경 가능, 성공하면 횟수 0
     cur.execute("UPDATE app_login_state SET locked_until = now() - interval '1 second' WHERE user_id = %s", (uid,))
-    with as_role(cur, "svc_auth"):
-        cur.execute("SELECT fn_auth_reauth_failed(%s, NULL)", (mine,))
-        cur.execute("SELECT fn_auth_change_password(%s, %s, %s, NULL)", (mine, PHC2, secrets.token_urlsafe(32)))
+    assert reauth_finish(cur, mine, WRONG) is False
+    assert change_password(cur, mine) is not None
     cur.execute("SELECT failed_count FROM app_login_state WHERE user_id = %s", (uid,))
     assert cur.fetchone()[0] == 0
 
 
-def test_v052_reauth_failed_needs_live_session_and_only_svc_auth(su):
+def test_v065_password_check_needs_live_session(su):
     cur = su.cursor()
-    with as_role(cur, "svc_auth"):
-        cur.execute("SELECT fn_auth_reauth_failed(%s, NULL)", ("no-such-session-token-xxxxxxxxxxxxxxxxxxxxxxx",))
-        assert cur.fetchone()[0] is None
-    for role in ("svc_api", "security_admin"):
-        cur.execute("SELECT has_function_privilege(%s, 'fn_auth_reauth_failed(text, inet)', 'EXECUTE')", (role,))
-        assert cur.fetchone()[0] is False
+    raises(cur, "svc_auth", "SELECT fn_auth_password_begin(%s, %s, NULL)", ("no-such-session-token-xxxxxxxxxxxxxxxxxxxxxxx", PROOF),
+           psycopg2.errors.InsufficientPrivilege)

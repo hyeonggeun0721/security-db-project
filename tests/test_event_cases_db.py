@@ -10,7 +10,8 @@ import uuid
 import psycopg2
 import pytest
 
-PHC = "$argon2id$v=19$m=65536,t=3,p=4$c2FsdHNhbHRzYWx0$aGFzaGhhc2hoYXNoaGFzaGhhc2g"   # 형식만 맞춘 가짜
+from authkit import PHC
+
 DEPT, OTHER_DEPT = "개발팀", "인프라팀"
 ROLES = ("ADMIN", "ANALYST", "MANAGER", "DEPT_USER")
 STATES = ("NEW", "ASSIGNED", "IN_PROGRESS", "PENDING_REVIEW", "CLOSED")
