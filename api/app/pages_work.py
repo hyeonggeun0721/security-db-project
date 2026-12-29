@@ -194,17 +194,162 @@ def vulns_page(request: Request, s: Session = Depends(views.page_user),
                deadline: Literal["", "overdue", "due_soon", "urgent"] | None = None,
                department: str | None = Query(None, max_length=50),
                asset_id: str | None = Query(None, pattern=r"^([1-9][0-9]{0,8})?$"),
+               image: str | None = Query(None, pattern=r"^([1-9][0-9]{0,8})?$"),
+               program: str | None = Query(None, max_length=100),
+               last_scan: Literal["", "seen", "gone"] | None = None,
                kind: KindQ = "", closable: Literal["", "1"] = "", page: int = Query(1, ge=1, le=10_000)):
     kind = routes_data.resolve_kind(kind or None, None)
     params = {"state": state, "severity": severity, "assignee": assignee, "deadline": deadline,
-              "department": department, "asset_id": asset_id, "kind": kind, "closable": closable}
+              "department": department, "asset_id": asset_id, "image": image, "program": program, "last_scan": last_scan,
+              "kind": kind, "closable": closable}
+    aid = image or asset_id
     out = routes_vulns.vuln_cases(request, s, state=state or None, assignee=_assignee_q(assignee), pending_review=False,
                                   deadline=deadline or None, severity=severity or None, source=None,
-                                  asset_id=int(asset_id) if asset_id else None, department=department or None, kind=kind,
-                                  closable=closable == "1", page=page, page_size=PAGE_SIZE)
+                                  asset_id=int(aid) if aid else None, department=department or None, kind=kind,
+                                  closable=closable == "1", program=program or None, last_scan=last_scan or None,
+                                  page=page, page_size=PAGE_SIZE)
     pages = max(1, -(-out["total"] // PAGE_SIZE))
     return render(request, "vulns.html", {"nav": "vulns", "out": out, "f": params, "pages": pages, "kinds": KIND_LABEL,
-                                          "departments": _departments(request, s), "qs": views.qs})
+                                          "departments": _departments(request, s), "qs": views.qs,
+                                          "images": routes_data.latest_image_scans(request, s),
+                                          "programs": routes_vulns.programs(request, s),
+                                          **_bulk_view(request, s, out["items"])})
+
+
+# ---------------------------------------------------------------------------
+# 묶음 처리(3-2C) — 취약점만. 건마다 지금 있는 DB 함수(fn_vcase_*)를 그대로, 각각 따로 부른다(규칙을 건너뛰는 새 길 없음).
+# 한 건이 실패해도 나머지는 처리하고 결과 화면에 실패한 건과 이유를 보인다. 오탐·위험 수용·중복은 건마다 이유가 달라 묶지 않는다.
+# ---------------------------------------------------------------------------
+BULK_MAX = 50
+BulkAction = Literal["ASSIGN", "START", "RESPOND", "REQUEST_REVIEW", "CLOSE"]
+BULK_BY_ROLE = {"ADMIN": ("ASSIGN", "START", "RESPOND", "REQUEST_REVIEW", "CLOSE"),
+                "ANALYST": ("ASSIGN", "START", "RESPOND", "REQUEST_REVIEW", "CLOSE"),
+                "DEPT_USER": ("START", "RESPOND", "REQUEST_REVIEW")}
+_BULK_NS = uuid.UUID("6f1c2a52-3c2d-4b8e-9a51-2c0e6d3b7f10")     # 묶음 요청 번호 → 건마다 조치 요청 번호(같은 묶음을 다시 보내도 한 번만)
+
+
+def _bulk_view(request: Request, s: Session, items: list[dict]) -> dict:
+    """목록 화면의 묶음 처리 칸: 이 역할이 할 수 있는 동작, 배정 후보(목록에 나온 부서마다 한 건씩 물어 합침), 묶음 요청 번호."""
+    actions = BULK_BY_ROLE.get(s.role, ())
+    cands: dict[int, dict] = {}
+    if "ASSIGN" in actions and items:
+        seen = set()
+        with request.app.state.db.api_tx(s.token) as cur:
+            for i in items:
+                if i["department"] in seen or i["state"] == "CLOSED":
+                    continue
+                seen.add(i["department"])
+                cur.execute("SELECT user_id, display_name, role FROM fn_vcase_assignable_users(%s, %s)", (i["asset_id"], i["vuln_id"]))
+                for u in cur.fetchall():
+                    cands.setdefault(u["user_id"], u)
+    return {"bulk_actions": actions, "bulk_assignable": sorted(cands.values(), key=lambda u: (u["role"], u["display_name"])),
+            "batch_id": str(uuid.uuid4()), "bulk_max": BULK_MAX}
+
+
+def _picks(pick: list[str]) -> list[tuple[int, int, int]]:
+    out, seen = [], set()
+    for p in pick:
+        parts = p.split(":")
+        if len(parts) != 3 or not all(x.isdigit() and 0 < len(x) <= 10 for x in parts):
+            raise _Bad("고른 값이 올바르지 않습니다. 목록을 새로 고친 뒤 다시 고르세요.")
+        a, v, ver = (int(x) for x in parts)
+        if (a, v) not in seen:
+            seen.add((a, v))
+            out.append((a, v, ver))
+    if not out:
+        raise _Bad("처리할 건을 하나 이상 고르세요.")
+    if len(out) > BULK_MAX:
+        raise _Bad(f"한 번에 {BULK_MAX}건까지 처리할 수 있습니다({len(out)}건 고름).")
+    return out
+
+
+def _bulk_rows(request: Request, s: Session, keys: list[tuple[int, int, int]]) -> dict[tuple[int, int], dict]:
+    """고른 건의 지금 상태(볼 수 있는 것만 — 볼 수 없는 건은 빠진다)."""
+    if not keys:
+        return {}
+    cond = " OR ".join("(c.asset_id = %s AND c.vuln_id = %s)" for _ in keys)
+    args = [x for a, v, _ in keys for x in (a, v)]
+    with request.app.state.db.api_tx(s.token) as cur:
+        cur.execute(f"{_VU_SEL} WHERE {cond}", args)
+        return {(r["asset_id"], r["vuln_id"]): r for r in cur.fetchall()}
+
+
+def _close_exclusion(r: dict | None) -> str | None:
+    """묶음 종료에서 빼는 이유. None 이면 종료 대상(조치 완료로 확인 요청됐고 마지막 점검에서 안 나온 건)."""
+    if r is None:
+        return "없거나 볼 수 없는 건입니다."
+    if r["state"] != "PENDING_REVIEW":
+        return "확인 대기가 아닙니다."
+    if r["review_kind"] != "COMPLETION":
+        return "오탐·위험 수용 제안은 건마다 하나씩 종료합니다."
+    if r["last_scan"] is None:
+        return "점검 결과가 아닌 건(예시 등)은 하나씩 종료합니다."
+    if r["last_scan"] == "seen":
+        return "마지막 점검에 아직 나옵니다. 다시 점검해 사라진 것을 확인한 뒤 종료하세요."
+    return None
+
+
+def _bulk_label(r: dict | None, a: int, v: int) -> str:
+    return f"{r['cve_id'] or r['finding_ref'] or ('#' + str(v))} · {r['asset_name']}" if r else f"자산 #{a} · 취약점 #{v}"
+
+
+@router.post("/vulns/bulk", dependencies=[Depends(deps.csrf_form)])
+def vulns_bulk(request: Request, s: Session = Depends(views.page_user),
+               action: BulkAction = Form(...), pick: list[str] = Form([], max_length=BULK_MAX * 4),
+               assignee_user_id: str = Form("", max_length=20), note: str = Form("", max_length=4000),
+               action_taken: str = Form("", max_length=4000), batch_id: str = Form("", max_length=40),
+               confirmed: str = Form("", max_length=1), back: str = Form("", max_length=1000)):
+    back = back if back.startswith("/vulns") and "//" not in back else "/vulns"
+    try:
+        if action not in BULK_BY_ROLE.get(s.role, ()):
+            raise ApiError(403, "forbidden", "이 역할은 이 묶음 처리를 할 수 없습니다.")
+        keys = _picks(pick)
+        assignee = _int(assignee_user_id, "담당자", True) if action == "ASSIGN" else None
+        text = _txt(action_taken)
+        if action == "RESPOND" and not text:
+            raise _Bad("한 일을 적으세요(고른 건 모두에 같은 내용이 등록됩니다).")
+        batch = _uuid(batch_id) if action == "RESPOND" else None
+    except (_Bad, ApiError) as e:
+        status, msg = (400, str(e)) if isinstance(e, _Bad) else (e.status_code, e.detail["message"])
+        return render(request, "bulk_result.html", {"nav": "vulns", "action": action, "error": msg, "ok_items": [], "failed": [],
+                                                    "excluded": [], "back": back}, status=status)
+    rows = _bulk_rows(request, s, keys)
+    excluded, todo = [], keys
+    if action == "CLOSE":
+        todo = []
+        for a, v, ver in keys:
+            why = _close_exclusion(rows.get((a, v)))
+            (excluded.append((_bulk_label(rows.get((a, v)), a, v), why)) if why else todo.append((a, v, ver)))
+        if confirmed != "1":
+            return render(request, "bulk_confirm.html", {"nav": "vulns", "action": action, "todo": todo, "rows": rows,
+                                                         "excluded": excluded, "note": note, "back": back,
+                                                         "item_label": _bulk_label})
+    ok, failed = [], []
+    t0 = time.monotonic()
+    for a, v, ver in todo:
+        k = (a, v)
+        if action == "ASSIGN":
+            sql, args = "SELECT fn_vcase_assign(%s, %s, %s, %s, %s) AS r", (a, v, assignee, ver, _txt(note))
+        elif action == "START":
+            sql, args = "SELECT fn_vcase_start(%s, %s, %s) AS r", (a, v, ver)
+        elif action == "RESPOND":
+            sql, args = ("SELECT fn_vcase_respond(%s, %s, %s, %s, %s) AS r",
+                         (a, v, text, uuid.uuid5(_BULK_NS, f"{batch}:{a}:{v}"), ver))
+        elif action == "REQUEST_REVIEW":
+            sql, args = "SELECT fn_vcase_request_review(%s, %s, %s, %s) AS r", (a, v, ver, _txt(note))
+        else:
+            sql, args = "SELECT fn_vcase_close(%s, %s, %s, %s, %s) AS r", (a, v, ver, _txt(note), None)
+        try:
+            r = routes_cases.call(request, s, sql, args, not_found="없거나 볼 수 없는 건입니다.")["r"]
+            ok.append((_bulk_label(rows.get(k), a, v), "이미 등록돼 있어 다시 넣지 않음" if r.get("replayed") else ""))
+        except ApiError as e:
+            msg = e.detail["message"]
+            if e.detail.get("error") == "version_conflict":
+                msg = "목록을 본 뒤 상태가 바뀌었습니다(다른 사람이 먼저 처리했거나 두 번 보냄). 새로 고친 뒤 다시 하세요."
+            failed.append((_bulk_label(rows.get(k), a, v), msg))
+    elapsed = time.monotonic() - t0
+    return render(request, "bulk_result.html", {"nav": "vulns", "action": action, "ok_items": ok, "failed": failed,
+                                                "excluded": excluded, "back": back, "elapsed": elapsed})
 
 
 @router.get("/unfixed")
@@ -428,6 +573,8 @@ def vuln_act(asset_id: int, vuln_id: int, request: Request, s: Session = Depends
         sql, args = _vuln_sql(asset_id, vuln_id, action, f, proposed_reason)
         if action in CONFIRM and confirmed != "1":
             v = _vuln_view(request, s, asset_id, vuln_id)
+            sc = v["d"]["scan"]       # 3-2C: 점검에서 온 건이 마지막 점검에 아직 나오면 경고(막지는 않음)
+            v["still_in_scan"] = bool(sc["last_scan_run_id"]) and not sc["not_in_later_scan_since"]
             return render(request, "confirm.html", {"nav": "vulns", "kind": "vuln", "action": action, "f": f, **v,
                                                     "back": f"/vulns/{asset_id}/{vuln_id}",
                                                     "post": f"/vulns/{asset_id}/{vuln_id}/act"})

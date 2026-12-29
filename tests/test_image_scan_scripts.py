@@ -87,6 +87,24 @@ def test_order_of_findings_does_not_matter():
     assert iis.parse_report(REF, a, *v) == iis.parse_report(REF, b, *v)
 
 
+def test_lang_findings_carry_program_location_os_do_not():
+    """3-2C(V064): 언어 패키지는 Target(프로그램 위치)을 보낸다. OS 패키지의 Target(태그·OS 버전 글자)은 보내지 않는다.
+    경로를 뺀 순서는 경로가 없던 때(V063)와 같다 — 그때 넣은 결과에 경로만 채울 수 있게."""
+    d = report(vulns=[vuln()], lang=[vuln("CVE-2099-0005", "stdlib", PkgID="stdlib@v1.27.4")])
+    d["Results"][1]["Target"], d["Results"][1]["Type"] = "usr/local/bin/supercronic", "gobinary"
+    d["Results"].append({"Target": "usr/local/bin/gosu", "Class": "lang-pkgs", "Type": "gobinary", "Packages": [{"Name": "stdlib"}],
+                         "Vulnerabilities": [vuln("CVE-2099-0005", "stdlib")]})
+    out = parse(d)
+    got = [(x["id"], x["pkg_type"], x.get("target")) for x in out["findings"]]
+    assert ("CVE-2099-0001", "debian", None) in got
+    assert sorted(t for i, p, t in got if p == "gobinary") == ["usr/local/bin/gosu", "usr/local/bin/supercronic"]
+    stripped = [{k: v for k, v in x.items() if k != "target"} for x in out["findings"]]
+    assert stripped == sorted(stripped, key=lambda r: json.dumps(r, sort_keys=True, ensure_ascii=False))
+    d["Results"][2]["Target"] = ""
+    with pytest.raises(iis.Rejected, match="Target"):
+        parse(d)
+
+
 def broken(**kw):
     d = report()
     for path, val in kw.items():

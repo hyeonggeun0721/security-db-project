@@ -42,7 +42,7 @@
   {% for i in out['items'] %}
   <tr>
     <td>{{ i.vuln_ref }}</td><td>{{ sev(i.severity) }}</td><td>{{ i.asset_name }}</td>
-    <td class="desc">{% for p in i.packages[:5] %}{{ p.name }} {{ p.installed }}{% if not loop.last %}, {% endif %}{% endfor %}{% if i.packages|length > 5 %} 외 {{ i.packages|length - 5 }}개{% endif %}</td>
+    <td class="desc">{% for p in i.packages[:5] %}{{ p.name }}{% if p.program %} ({{ p.program if p.program != '?' else '위치 미확인' }}){% endif %} {{ p.installed }}{% if not loop.last %}, {% endif %}{% endfor %}{% if i.packages|length > 5 %} 외 {{ i.packages|length - 5 }}개{% endif %}</td>
     <td>{{ i.fix_status or '—' }}</td><td>{{ i.first_seen_at|kst }}</td><td class="desc">{{ i.title or '—' }}</td>
   </tr>
   {% endfor %}

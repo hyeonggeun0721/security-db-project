@@ -124,8 +124,9 @@ def unfixed_findings(request: Request, s: Session = Depends(deps.require_user),
     group = (f"(SELECT f.asset_id, f.vuln_ref, min({sev_rank('f.severity')}) AS sev_no, max(f.cvss_score) AS cvss_score, "
              "max(f.title) AS title, min(f.published_date) AS published_date, min(f.first_seen_at) AS first_seen_at, "
              "string_agg(DISTINCT f.fix_status, ', ') AS fix_status, "
-             "json_agg(json_build_object('type', f.pkg_type, 'name', f.pkg_name, 'installed', f.installed_version) "
-             "ORDER BY f.pkg_type, f.pkg_name) AS packages "
+             "json_agg(json_build_object('type', f.pkg_type, 'name', f.pkg_name, 'installed', f.installed_version, "
+             "'target', f.pkg_target, 'program', CASE WHEN f.target_pending THEN '?' ELSE nullif(regexp_replace(f.pkg_target, '^.*/', ''), '') END) "
+             "ORDER BY f.pkg_type, f.pkg_name, f.pkg_target) AS packages "
              f"FROM image_findings f WHERE {' AND '.join(where)} GROUP BY f.asset_id, f.vuln_ref) g JOIN assets a ON a.asset_id = g.asset_id")
     return _list(request, s, "SELECT g.asset_id, a.asset_name, a.department, g.vuln_ref, "
                  "CASE g.sev_no WHEN 0 THEN 'CRITICAL' ELSE 'HIGH' END AS severity, g.cvss_score, g.title, g.published_date, "

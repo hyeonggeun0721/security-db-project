@@ -168,9 +168,17 @@ _LIST_FROM = ("vuln_cases c JOIN assets a ON a.asset_id = c.asset_id "
 _VKIND = "CASE WHEN av.scan_run_id IS NULL THEN 'EXAMPLE' ELSE 'COLLECTED' END"
 _VKIND_SQL = _VKIND + " AS source_kind"
 _AV_JOIN = "LEFT JOIN asset_vulnerabilities av ON av.asset_id = c.asset_id AND av.vuln_id = c.vuln_id"
+# 3-2C: 프로그램 이름(언어 패키지가 든 파일 이름, 예: gosu). 경로를 아직 모르는 옛 줄은 '?'. OS 패키지만 있으면 NULL
+PROGRAM_SQL = "CASE WHEN f.target_pending THEN '?' ELSE nullif(regexp_replace(f.pkg_target, '^.*/', ''), '') END"
+_PROGRAMS = ("(SELECT string_agg(DISTINCT " + PROGRAM_SQL + ", ', ') FROM image_findings f "
+             "WHERE f.asset_id = c.asset_id AND f.vuln_id = c.vuln_id) AS programs")
+# 3-2C: 그 자산의 마지막 점검에 나왔는가(seen) · 안 나왔는가(gone) · 점검 결과가 아님(NULL, 예시 등). 같은 도구의 더 나중 점검이 있으면 gone
+LAST_SCAN = ("CASE WHEN av.scan_run_id IS NULL THEN NULL "
+             "WHEN fn_vcase_missing_since(c.asset_id, av.scan_run_id) IS NULL THEN 'seen' ELSE 'gone' END")
 _LIST_SELECT = ("SELECT c.asset_id, a.asset_name, a.department, c.vuln_id, v.cve_id, v.finding_ref, v.source, v.severity, "
                 "c.state, c.assignee_user_id, c.due_date, fn_vuln_due_end(c.due_date) AS due_at, c.due_tier, c.due_epss_bump, "
-                "c.accepted_until, c.legacy, c.version, c.last_seen_at, " + _VKIND_SQL + ", " + _DUE_SQL + " FROM " + _LIST_FROM)
+                "c.accepted_until, c.legacy, c.version, c.last_seen_at, c.review_kind, " + _PROGRAMS + ", " + LAST_SCAN + " AS last_scan, "
+                + _VKIND_SQL + ", " + _DUE_SQL + " FROM " + _LIST_FROM)
 
 
 def kind_cond(kind: str) -> list[str]:
@@ -199,8 +207,17 @@ def vuln_cases(request: Request, s: Session = Depends(deps.require_user),
                kind: routes_data.Kind | None = Query(None, description="데이터 종류: real(실제 점검, 기본) · example(예시) · synthetic(없음) · all(전부)"),
                asset_id: int | None = Query(None, ge=1),
                department: str | None = Query(None, max_length=50),
+               program: str | None = Query(None, max_length=100, description="이미지 안 프로그램 이름(예: gosu) — 그 프로그램의 패키지가 걸린 건만"),
+               last_scan: Literal["seen", "gone"] | None = Query(None, description="seen(마지막 점검에 나옴) · gone(안 나옴)"),
                page: int = Query(1, ge=1, le=10_000), page_size: int = Query(50, ge=1, le=MAX_PAGE_SIZE)):
     where, args = [], []
+    if program:
+        where.append(f"EXISTS (SELECT 1 FROM image_findings f WHERE f.asset_id = c.asset_id AND f.vuln_id = c.vuln_id "
+                     f"AND {PROGRAM_SQL} = %s)")
+        args.append(program)
+    if last_scan is not None:
+        where.append(f"({LAST_SCAN}) = %s")
+        args.append(last_scan)
     if pending_review:
         if state not in (None, "PENDING_REVIEW"):
             where.append("false")
@@ -278,10 +295,12 @@ def vuln_case(asset_id: int, vuln_id: int, request: Request, s: Session = Depend
         cur.execute("SELECT fn_vcase_missing_since(%s, %s) AS m", (asset_id, row["scan_run_id"]))
         missing = cur.fetchone()["m"]
         # 3-2: 이미지 점검이 찾은 것이면 어느 패키지를 어느 버전으로 올리면 되는지
-        cur.execute("SELECT f.pkg_type, f.pkg_name, f.installed_version, f.fixed_version, f.fix_status, f.severity, f.last_seen_at, "
+        cur.execute("SELECT f.pkg_type, f.pkg_name, f.pkg_target, f.target_pending, " + PROGRAM_SQL + " AS program, "
+                    "f.installed_version, f.fixed_version, f.fix_status, f.severity, f.last_seen_at, "
                     "f.last_scan_run_id = (SELECT i.scan_run_id FROM image_scans i WHERE i.asset_id = f.asset_id "
                     "ORDER BY i.scanned_at DESC LIMIT 1) AS in_last_scan "
-                    "FROM image_findings f WHERE f.asset_id = %s AND f.vuln_id = %s ORDER BY f.pkg_type, f.pkg_name", (asset_id, vuln_id))
+                    "FROM image_findings f WHERE f.asset_id = %s AND f.vuln_id = %s ORDER BY f.pkg_type, f.pkg_name, f.pkg_target",
+                    (asset_id, vuln_id))
         row["packages"] = cur.fetchall()
         ids = [c["assignee_user_id"], c["proposed_by"], c["closed_by"]]
         ids += [h[k] for h in hist for k in ("actor_user_id", "from_assignee", "to_assignee")]
@@ -309,6 +328,13 @@ def vuln_case(asset_id: int, vuln_id: int, request: Request, s: Session = Depend
                          "app_user": person(n, r["app_user_id"])} for r in resp]
     row["allowed_actions"] = actions
     return row
+
+
+def programs(request: Request, s: Session) -> list[str]:
+    """거르기용: 볼 수 있는 이미지 발견에 나오는 프로그램 이름들(경로를 아직 모르는 '?' 제외)."""
+    with request.app.state.db.api_tx(s.token) as cur:
+        cur.execute("SELECT DISTINCT " + PROGRAM_SQL + " AS p FROM image_findings f WHERE f.pkg_target <> '' ORDER BY 1")
+        return [r["p"] for r in cur.fetchall() if r["p"]]
 
 
 def dt_kst(t: dt.datetime) -> dt.date:

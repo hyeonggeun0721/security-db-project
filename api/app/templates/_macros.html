@@ -48,18 +48,21 @@
   </tbody>
 </table></div>
 {% endmacro %}
-{% macro vu_table(items, caption) %}
+{#- select=true: 묶음 처리용 고르기 칸(값 = 자산:취약점:버전 — 고른 때의 버전으로 건마다 확인). scan=true: 마지막 점검 칸 -#}
+{% macro vu_table(items, caption, select=false, scan=false) %}
 <div class="scroll"><table>
   <caption class="sr">{{ caption }}</caption>
-  <thead><tr><th scope="col">취약점</th><th scope="col">심각도</th><th scope="col">상태</th><th scope="col">기한</th><th scope="col">자산·부서</th><th scope="col">담당</th></tr></thead>
+  <thead><tr>{% if select %}<th scope="col"><span class="sr">고르기</span></th>{% endif %}<th scope="col">취약점</th><th scope="col">심각도</th><th scope="col">상태</th><th scope="col">기한</th><th scope="col">자산·부서</th>{% if scan %}<th scope="col">마지막 점검</th>{% endif %}<th scope="col">담당</th></tr></thead>
   <tbody>
   {% for i in items %}
   <tr>
+    {% if select %}<td><input type="checkbox" name="pick" value="{{ i.asset_id }}:{{ i.vuln_id }}:{{ i.version }}" id="pick-{{ i.asset_id }}-{{ i.vuln_id }}" aria-label="{{ i.cve_id or i.finding_ref or ('#' ~ i.vuln_id) }} · {{ i.asset_name }} 고르기"></td>{% endif %}
     <td><a href="/vulns/{{ i.asset_id }}/{{ i.vuln_id }}">{{ i.cve_id or i.finding_ref or ('#' ~ i.vuln_id) }}</a>{{ kind_tag(i.source_kind) }}</td>
     <td>{{ sev(i.severity) }}</td>
     <td>{{ state(i.state) }}</td>
     <td>{{ vu_due(i) }}</td>
-    <td>{{ i.asset_name }}<br><span class="muted">{{ i.department }}</span></td>
+    <td>{{ i.asset_name }}{% if i.programs %} · <strong>{{ i.programs|replace('?', '위치 미확인') }}</strong>{% endif %}<br><span class="muted">{{ i.department }}</span></td>
+    {% if scan %}<td>{% if i.last_scan == 'seen' %}나옴{% elif i.last_scan == 'gone' %}<strong>안 나옴</strong>{% else %}<span class="muted">—</span>{% endif %}</td>{% endif %}
     <td>{{ i.assignee_name or (i.assignee.display_name if i.assignee else none) or '—' }}</td>
   </tr>
   {% endfor %}

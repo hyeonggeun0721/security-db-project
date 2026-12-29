@@ -264,6 +264,46 @@ def test_vuln_risk_acceptance_in_browser(server, browser, adb, cast, tmp_path):
         c.close()
 
 
+def test_vuln_bulk_assign_in_browser(server, browser, adb, cast, tmp_path):
+    """3-2C: 목록에서 고르기 → 묶음 배정 → 결과 화면(자바스크립트 없이)."""
+    base = server
+    keys = []
+    with adb.cursor() as cur:
+        cur.execute("SELECT asset_id FROM assets WHERE department = %s ORDER BY asset_id LIMIT 1", (DEPT,))
+        aid = cur.fetchone()[0]
+        cur.execute("INSERT INTO scan_runs (tool, target_asset_id, target_hostname, scanned_at) "
+                    "VALUES ('pytest-web-bulk', %s, 'h', now() - interval '1 day') RETURNING scan_run_id", (aid,))
+        run = cur.fetchone()[0]
+        for i in range(2):
+            cur.execute("INSERT INTO vulnerabilities (description, cvss_score, severity, source) "
+                        "VALUES (%s, 7.5, 'HIGH', 'MANUAL') RETURNING vuln_id", (f"묶음 웹 시험 {i}(시험 데이터)",))
+            vid = cur.fetchone()[0]
+            cur.execute("INSERT INTO asset_vulnerabilities (asset_id, vuln_id, status, observed_detail, scan_run_id) "
+                        "VALUES (%s, %s, 'OPEN', 'x', %s)", (aid, vid, run))
+            keys.append((aid, vid))
+    ctx = browser.new_context(ignore_https_errors=True)
+    p = ctx.new_page()
+    w = Watch(p, base)
+    login(p, base, adb, cast["analyst"])
+    p.goto(f"{base}/vulns?state=NEW&severity=HIGH&asset_id={aid}")
+    a11y_basics(p)
+    for a, v in keys:
+        p.locator(f"#pick-{a}-{v}").check()
+    p.get_by_label("할 일").select_option("ASSIGN")
+    p.get_by_label("담당자(배정할 때)").select_option(label="시험 개발팀 담당 (부서 담당자)")
+    shot(p, tmp_path, "vuln_bulk_select")
+    p.get_by_role("button", name="고른 건 처리").click()
+    p.wait_for_load_state()
+    assert "2건 처리했습니다" in p.content()
+    shot(p, tmp_path, "vuln_bulk_result")
+    with adb.cursor() as cur:
+        for k in keys:
+            cur.execute("SELECT state, assignee_user_id FROM vuln_cases WHERE asset_id = %s AND vuln_id = %s", k)
+            assert cur.fetchone() == ("ASSIGNED", cast["dept"].uid)
+    assert not w.problems and not w.bad, (w.problems, w.bad)
+    ctx.close()
+
+
 def test_create_user_first_login_and_mfa(server, browser, adb, cast, tmp_path):
     base = server
     admin = cast["admin"]

@@ -21,6 +21,15 @@
   <label>부서 <select name="department"><option value="">전부</option>
     {% for d in departments %}<option value="{{ d }}"{% if f.department == d %} selected{% endif %}>{{ d }}</option>{% endfor %}
   </select></label>
+  {% if images %}<label>이미지 <select name="image"><option value="">전부</option>
+    {% for m in images %}<option value="{{ m.asset_id }}"{% if f.image == m.asset_id|string %} selected{% endif %}>{{ m.image_name }}</option>{% endfor %}
+  </select></label>{% endif %}
+  {% if programs %}<label>프로그램 <select name="program"><option value="">전부</option>
+    {% for p in programs %}<option value="{{ p }}"{% if f.program == p %} selected{% endif %}>{{ p }}</option>{% endfor %}
+  </select></label>{% endif %}
+  <label>마지막 점검 <select name="last_scan"><option value="">전부</option>
+    {% for k, t in [('seen','나옴'),('gone','안 나옴')] %}<option value="{{ k }}"{% if f.last_scan == k %} selected{% endif %}>{{ t }}</option>{% endfor %}
+  </select></label>
   <label>자산 번호 <input name="asset_id" value="{{ f.asset_id or '' }}" inputmode="numeric" pattern="[0-9]*" maxlength="9" size="6"></label>
   <label>데이터 종류 <select name="kind">
     {% for k, t in kinds.items() %}<option value="{{ k }}"{% if f.kind == k %} selected{% endif %}>{{ t }}</option>{% endfor %}
@@ -34,5 +43,31 @@
 {{ hidden_note(f.kind, out.by_kind, kurl, '취약점') }}
 {% if out.total == 0 and f.kind == 'real' and out.by_kind and not out.by_kind.real and out.by_kind.example %}<p class="empty">조건에 맞는 실제 점검 취약점이 없습니다. 예시는 거르기의 ‘데이터 종류’에서 볼 수 있습니다.</p>
 {% elif out.total == 0 %}<p class="empty">조건에 맞는 취약점이 없습니다.</p>
-{% else %}{{ vu_table(out['items'], '취약점 목록') }}{{ pager('/vulns', f, out.page, pages, out.total, qs) }}{% endif %}
+{% elif bulk_actions %}
+<form method="post" action="/vulns/bulk" aria-label="고른 취약점 묶음 처리">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <input type="hidden" name="batch_id" value="{{ batch_id }}">
+  <input type="hidden" name="back" value="/vulns{{ qs(f) }}">
+  {{ vu_table(out['items'], '취약점 목록 — 고르기 칸으로 묶음 처리', select=true, scan=true) }}
+  {{ pager('/vulns', f, out.page, pages, out.total, qs) }}
+  <fieldset class="card wide">
+    <legend>고른 건 묶음 처리(한 번에 {{ bulk_max }}건까지)</legend>
+    <p class="hint">건마다 따로 처리하고 기록도 건마다 남습니다. 한 건이 안 되어도 나머지는 처리하고, 결과 화면에 안 된 건과 이유를 보여 줍니다. 오탐·위험 수용은 건마다 하나씩 처리합니다.</p>
+    <label for="b-act">할 일</label>
+    <select id="b-act" name="action" required>
+      <option value="">고르세요</option>
+      {% for a in bulk_actions %}<option value="{{ a }}">{{ {'ASSIGN': '배정', 'START': '조치 시작', 'RESPOND': '조치 등록(같은 내용)', 'REQUEST_REVIEW': '완료 요청', 'CLOSE': '종료(조치 완료 확인 · 마지막 점검에서 안 나온 건만)'}[a] }}</option>{% endfor %}
+    </select>
+    {% if 'ASSIGN' in bulk_actions %}<label for="b-as">담당자(배정할 때)</label>
+    <select id="b-as" name="assignee_user_id"><option value="">고르세요</option>
+      {% for u in bulk_assignable %}<option value="{{ u.user_id }}">{{ u.display_name }} ({{ label(ROLE, u.role) }})</option>{% endfor %}
+    </select>{% endif %}
+    <label for="b-text">한 일(조치 등록할 때, 고른 건 모두에 같은 내용 · 2000자까지)</label>
+    <textarea id="b-text" name="action_taken" rows="3" maxlength="2000"></textarea>
+    <label for="b-note">남길 말(배정·완료 요청·종료할 때, 선택)</label>
+    <textarea id="b-note" name="note" rows="2" maxlength="2000"></textarea>
+    <button type="submit">고른 건 처리</button>
+  </fieldset>
+</form>
+{% else %}{{ vu_table(out['items'], '취약점 목록', scan=true) }}{{ pager('/vulns', f, out.page, pages, out.total, qs) }}{% endif %}
 {% endblock %}

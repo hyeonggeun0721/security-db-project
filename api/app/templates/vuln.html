@@ -26,9 +26,9 @@
 {% if d.packages %}<h2>영향받는 패키지</h2>
 <div class="scroll"><table>
   <caption class="sr">영향받는 패키지와 고친 버전</caption>
-  <thead><tr><th scope="col">패키지</th><th scope="col">설치된 버전</th><th scope="col">고친 버전</th><th scope="col">마지막 점검</th></tr></thead>
+  <thead><tr><th scope="col">패키지</th><th scope="col">프로그램·위치</th><th scope="col">설치된 버전</th><th scope="col">고친 버전</th><th scope="col">마지막 점검</th></tr></thead>
   <tbody>{% for p in d.packages %}
-  <tr><td>{{ p.pkg_name }} <span class="muted">{{ p.pkg_type }}</span></td><td>{{ p.installed_version }}</td><td>{{ p.fixed_version or '아직 없음' }}</td><td>{{ '나옴' if p.in_last_scan else '안 나옴' }}</td></tr>{% endfor %}
+  <tr><td>{{ p.pkg_name }} <span class="muted">{{ p.pkg_type }}</span></td><td>{% if p.target_pending %}<span class="muted">위치 미확인(다음 점검에서 채움)</span>{% elif p.pkg_target %}<strong>{{ p.program }}</strong><br><span class="muted">{{ p.pkg_target }}</span>{% else %}<span class="muted">OS 패키지</span>{% endif %}</td><td>{{ p.installed_version }}</td><td>{{ p.fixed_version or '아직 없음' }}</td><td>{{ '나옴' if p.in_last_scan else '안 나옴' }}</td></tr>{% endfor %}
   </tbody>
 </table></div>{% endif %}
 

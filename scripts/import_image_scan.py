@@ -143,10 +143,17 @@ def parse_report(ref, data, version, db_updated):
                 "title": _text(v.get("Title"), 300) or _text(v.get("Description"), 300),
                 "published": published[:10] if published and re.match(r"\d{4}-\d\d-\d\d", published) else None,
             }
+            if cls == "lang-pkgs":        # 3-2C(V064): 어느 프로그램·위치의 것인지. OS 패키지의 Target 은 태그·OS 버전 글자라 보내지 않는다
+                row["target"] = _text(res.get("Target"), 200)
+                if not row["target"]:
+                    raise Rejected(f"{ref}: 언어 패키지의 위치(Target)가 없음")
             findings.append(row)
     if counts["os-pkgs"] == 0:
         raise Rejected(f"{ref}: 결과가 비었음(OS 패키지를 하나도 못 찾음)")
-    findings.sort(key=lambda r: json.dumps(r, sort_keys=True, ensure_ascii=False))   # 같은 결과 = 같은 내용
+    # 같은 결과 = 같은 내용. 경로(target)를 뺀 순서는 V063 때와 같게 둔다 — 그때 넣은 결과를 경로와 함께 다시 넣으면
+    # DB 가 경로만 뺀 해시로 같은 점검인지 알아보고 경로만 채운다(V064)
+    findings.sort(key=lambda r: (json.dumps({k: v for k, v in r.items() if k != "target"}, sort_keys=True, ensure_ascii=False),
+                                 r.get("target") or ""))
     return {
         "image": ref.rsplit(":", 1)[0], "ref": ref, "digest": meta.get("ImageID"), "trivy_version": version,
         "db_updated_at": db_updated, "scanned_at": data.get("CreatedAt"), "os_name": f"{family} {name}",
@@ -227,6 +234,8 @@ def main(argv=None):
     for r in out["images"]:
         if r["result"] == "unchanged":
             print(f"{r['image']}: 이미 넣은 결과 — 바뀐 것 없음")
+        elif r["result"] == "targets_filled":
+            print(f"{r['image']}: 이미 넣은 결과 — 프로그램 위치만 채움(옛 줄 {r['filled']}개)")
         else:
             print(f"{r['image']}: 넣음(회차 {r['scan_run_id']}) — 열린 처리 건 {r['open_cases']}, "
                   f"그중 이번 점검에 안 나온 것 {r['open_not_in_scan']}, 수정본 없음 {r['unfixed']}")
