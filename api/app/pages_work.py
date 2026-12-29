@@ -197,7 +197,8 @@ def vulns_page(request: Request, s: Session = Depends(views.page_user),
                image: str | None = Query(None, pattern=r"^([1-9][0-9]{0,8})?$"),
                program: str | None = Query(None, max_length=100),
                last_scan: Literal["", "seen", "gone"] | None = None,
-               kind: KindQ = "", closable: Literal["", "1"] = "", page: int = Query(1, ge=1, le=10_000)):
+               kind: KindQ = "", closable: Literal["", "1"] = "", page: int = Query(1, ge=1, le=10_000),
+               select: Literal["", "all"] | None = None):
     kind = routes_data.resolve_kind(kind or None, None)
     params = {"state": state, "severity": severity, "assignee": assignee, "deadline": deadline,
               "department": department, "asset_id": asset_id, "image": image, "program": program, "last_scan": last_scan,
@@ -213,6 +214,9 @@ def vulns_page(request: Request, s: Session = Depends(views.page_user),
                                           "departments": _departments(request, s), "qs": views.qs,
                                           "images": routes_data.latest_image_scans(request, s),
                                           "programs": routes_vulns.programs(request, s),
+                                          # 3-2C: '이 화면 모두 고르기' — 보기만 바뀐다(체크된 채로 보여 줄 뿐, 처리는 버튼으로만). 종료된 건은 고르지 않는다
+                                          "select_all": select == "all",
+                                          "picked": sum(1 for i in out["items"] if i["state"] != "CLOSED") if select == "all" else 0,
                                           **_bulk_view(request, s, out["items"])})
 
 

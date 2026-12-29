@@ -83,4 +83,5 @@ def page_admin(request: Request) -> Session:
 def qs(params: dict, **override) -> str:
     """현재 필터를 그대로 두고 일부만 바꾼 주소 뒤쪽(?…). 빈 값은 뺀다."""
     merged = {**params, **override}
-    return "?" + urlencode({k: v for k, v in merged.items() if v not in (None, "", False)})
+    # state 는 기본값이 OPEN 이라 '전부'(빈 값)를 빼면 다음 쪽·고르기 링크에서 OPEN 으로 바뀐다 — 빈 값도 남긴다(3-2C)
+    return "?" + urlencode({k: v for k, v in merged.items() if v not in (None, "", False) or (k == "state" and v == "")})

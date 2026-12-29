@@ -48,7 +48,10 @@
   <input type="hidden" name="csrf" value="{{ csrf }}">
   <input type="hidden" name="batch_id" value="{{ batch_id }}">
   <input type="hidden" name="back" value="/vulns{{ qs(f) }}">
-  {{ vu_table(out['items'], '취약점 목록 — 고르기 칸으로 묶음 처리', select=true, scan=true) }}
+  <p class="hint row-buttons" id="pick-bar"><a href="/vulns{{ qs(f, page=out.page, select='all') }}">이 화면 모두 고르기</a>
+    <a href="/vulns{{ qs(f, page=out.page) }}">모두 풀기</a>
+    <span role="status">{% if select_all %}이 화면에서 <strong>{{ picked }}건</strong> 골랐습니다(종료된 건 제외). 처리하려면 아래에서 할 일을 고르고 버튼을 누르세요.{% else %}고른 건은 버튼을 눌러야 처리됩니다.{% endif %}</span></p>
+  {{ vu_table(out['items'], '취약점 목록 — 고르기 칸으로 묶음 처리', select=true, scan=true, checked=select_all) }}
   {{ pager('/vulns', f, out.page, pages, out.total, qs) }}
   <fieldset class="card wide">
     <legend>고른 건 묶음 처리(한 번에 {{ bulk_max }}건까지)</legend>

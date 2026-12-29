@@ -9,7 +9,7 @@
 
 ## 현재 상태
 
-_최종 갱신: 2026-12-29 KST — **3-2C-1 완료(화면 준비, V064 운영 적용 13:43)**: 프로그램 이름 구분·거르기·묶음 처리. **다음은 사용자가 화면에서 38건 배정·조치 시작 → C-2(이미지 고치기)**. 3-2 완료(A 클라우드 + B 맥): 첫 실제 데이터 = 이 노트북의 이미지 3개 Trivy 결과(12-29 00:19). 운영 값은 12-29 13:45 기준_
+_최종 갱신: 2026-12-29 14:20 KST — **3-2C-1 완료(화면 준비, V064 운영 적용 13:43) + 보완(이 화면 모두 고르기·모두 풀기, api 14:16 배포)**: 프로그램 이름 구분·거르기·묶음 처리. **다음은 사용자가 화면에서 38건 배정·조치 시작 → C-2(이미지 고치기)**. 3-2 완료(A 클라우드 + B 맥): 첫 실제 데이터 = 이 노트북의 이미지 3개 Trivy 결과(12-29 00:19). 운영 값은 12-29 13:45 기준_
 
 ### 1. 위치 · 환경
 - 경로 **`~/security_db_project/`**. GitHub **공개(PUBLIC)** 저장소 `origin` → `github.com/hyeonggeun0721/security-db-project`. 비밀번호·키·인증서·덤프는 절대 커밋 금지(`.gitignore`: `.env*`, `secrets/`, `deploy/certs/`, `db_backups/`, `logs/`, `*.dump`, `reports/private/` 등). 매 라운드 commit + push.
@@ -19,7 +19,7 @@ _최종 갱신: 2026-12-29 KST — **3-2C-1 완료(화면 준비, V064 운영 �
   | `db` (`security-db-postgres`) | 자체 `security-db/postgres:15.20-pgvector0.8.0-pgbackrest2.60.2` | **PostgreSQL 15.20** + **pgvector 0.8.0**, `127.0.0.1:5434`, WAL 보관 |
   | `scheduler` | `security-db/worker:2-2` (python 3.11, supercronic) | 잡 15개(3-1 에서 synth 뺌) + 밀린 잡 확인, 비root(uid 10001). 12-29 13:44 3-2C-1 배포로 재시작 |
   | `backup` | DB 이미지와 같음 | pgBackRest, 네트워크 없음, pgdata 읽기 전용 |
-  | `api` (`security-db-api`) | `security-db/api:2-2` (python 3.11-slim, 해시 검증 lock, setuptools·wheel 없음) | FastAPI 웹 화면 + JSON, **`https://localhost:8443`**, `python -m app.serve`(받기 시한 10초·처리 중 요청 64개·해시 경로 16개), uid 10001·읽기 전용 FS·cap_drop ALL. 12-29 13:44 3-2C-1 배포로 재시작. **앱 사용자 2명**(사용자가 만든 계정 — 손대지 않음) |
+  | `api` (`security-db-api`) | `security-db/api:2-2` (python 3.11-slim, 해시 검증 lock, setuptools·wheel 없음) | FastAPI 웹 화면 + JSON, **`https://localhost:8443`**, `python -m app.serve`(받기 시한 10초·처리 중 요청 64개·해시 경로 16개), uid 10001·읽기 전용 FS·cap_drop ALL. 12-29 14:16 3-2C-1 보완 배포로 재시작. **앱 사용자 2명**(사용자가 만든 계정 — 손대지 않음) |
   | `dashboard` | `security-db/worker:2-2` | Streamlit, **평소 꺼 둠**(profile `dashboard`, 2-6B). 켜면 `127.0.0.1:8501`, 8시간 뒤 스스로 멈춤 |
 - 대시보드 켜기 `docker compose --profile dashboard up -d dashboard` · 끄기 `docker compose --profile dashboard stop dashboard`.
 - 맥 launchd: **바깥 감시 `com.security-db.dockerwatch`**(5분, 알림만) + **이미지 점검 `com.security-db.imagescan`**(3-2B, 매일 12:40 깨어나 마지막 성공이 7일 지났을 때만 Trivy 검사·가져오기). 첫 자동 검사는 2027-01-05 12:40. 옛 launchd 7종은 `~/Library/LaunchAgents/disabled_security_db/`(지우지 않음).
@@ -77,7 +77,7 @@ _최종 갱신: 2026-12-29 KST — **3-2C-1 완료(화면 준비, V064 운영 �
 - **테스트 격리**: pytest 는 `scripts/run_tests.sh` → 일회용 `db-test` 에서만(conftest 가 `cluster_name` 확인).
 
 ### 5. 테스트 · CI
-- pytest **763개**(`run_tests.sh`, 12-29 13:4x 맥 전체 통과). 3-2C-1 추가: `test_image_target_db.py`·`test_api_vuln_bulk.py`, 브라우저 묶음 배정 1개, 가져오기 경로 1개 — 실제 브라우저(Playwright Chromium) 시험 포함. 3-2A 추가: `test_example_vulns_db.py`·`test_image_scan_db.py`·`test_image_scan_scripts.py`·`test_api_image_scan.py`. 시험의 '수집' 이벤트는 시험 DB 에만 있는 출처 `pytest_collected`(conftest)로 넣는다.
+- pytest **764개**(`run_tests.sh`, 12-29 14:1x 맥 전체 통과). 3-2C-1 추가: `test_image_target_db.py`·`test_api_vuln_bulk.py`, 브라우저 묶음 배정 1개, 가져오기 경로 1개 — 실제 브라우저(Playwright Chromium) 시험 포함. 3-2A 추가: `test_example_vulns_db.py`·`test_image_scan_db.py`·`test_image_scan_scripts.py`·`test_api_image_scan.py`. 시험의 '수집' 이벤트는 시험 DB 에만 있는 출처 `pytest_collected`(conftest)로 넣는다.
 - CI(`migrate-check.yml`, 매 push): DB·워커·API 이미지 빌드 → pip-audit(API 실패 처리, 워커 경고) → 빈 DB 에 V001~최신 → `미적용 0 · drift 0` → API 컨테이너 스모크 → pytest. 최근 성공 run 52451281614(`b5d5f8e`, 3-2C-1) — 763 passed, V001~V064 재현 64·0·0, API 스모크 통과.
 - CI·pytest 가 대신하지 않는 검증: `RUN_ORDER.md` 「CI 에서 빠지는 검증」.
 - 시험 스크립트 두 개: 맥 `scripts/run_tests.sh`(db-test 컨테이너, 전체) · 클라우드 `scripts/cloud_test.sh`(Docker 없이 PG 16, 브라우저·Docker 시험 제외, 맥에서는 종료 코드 2). 작업 규칙은 루트 `CLAUDE.md`.
@@ -93,7 +93,7 @@ _최종 갱신: 2026-12-29 KST — **3-2C-1 완료(화면 준비, V064 운영 �
   - **2-6** A 화면 정렬·현황·링크·직원 고르기, B 대시보드 평소 끄기·로그인 이상 알림, C 보안 점검과 수정 8건, D README·시연 순서·보안 점검 문서.
 - **3단계 실제 데이터 수집(2026-12-28~)**: 계획 `reports/prompts/3-0_3단계_계획.md`.
   - **3-1** 데이터 출처(V061): 수집·예시·합성 구분, 넣는 계정은 자기 출처로만, 기한은 수집만, 화면·JSON 데이터 종류 거르기(기본 실제만), 합성 생성 중지, 헬스체크 fresh_match 재정의.
-  - **3-2C-1** 화면 준비(V064): 프로그램 위치(Trivy Target, 언어 패키지만)·옛 줄 옮겨 적기·같은 점검에 경로만 채우기, 목록 프로그램 이름·마지막 점검 칸·거르기(이미지·프로그램·마지막 점검), 묶음 처리(배정·조치 시작·조치 등록·완료 요청·종료, 50건까지, 건마다 기존 DB 함수), 한 건 종료 시 '아직 점검에 나옴' 경고.
+  - **3-2C-1** 화면 준비(V064): 프로그램 위치(Trivy Target, 언어 패키지만)·옛 줄 옮겨 적기·같은 점검에 경로만 채우기, 목록 프로그램 이름·마지막 점검 칸·거르기(이미지·프로그램·마지막 점검), 묶음 처리(배정·조치 시작·조치 등록·완료 요청·종료, 50건까지, 건마다 기존 DB 함수, 이 화면 모두 고르기·모두 풀기 링크), 한 건 종료 시 '아직 점검에 나옴' 경고.
   - **3-2** 이미지 취약점(V062·V063): 예시 취약점 번호 `EXAMPLE-01`~`12`, Trivy(digest 고정·cosign 확인·소켓 없음) → 전부 아니면 전무 가져오기, 고친 버전 있는 것만 처리 건, '수정본 없음' 화면, 매주 자동 실행(launchd), 헬스체크 image_scan.
 
 ### 7. 알려진 한계
@@ -155,6 +155,28 @@ _최종 갱신: 2026-12-29 KST — **3-2C-1 완료(화면 준비, V064 운영 �
 ---
 
 ## 히스토리
+
+### 2026-12-29 14:20 KST — 3단계(3-2C-1 보완): 이 화면 모두 고르기 · 모두 풀기(api 만 배포)
+
+사용자 요청. DB 변경 없음. 운영에 로그인하지 않았고 처리 건을 건드리지 않았다. C-2 는 시작하지 않았다.
+
+**한 것**
+- `/vulns` 묶음 처리 위에 링크 두 개: **이 화면 모두 고르기**(`select=all`) · **모두 풀기**. 지금 거른 조건과 쪽을 그대로 둔 GET 링크라
+  자바스크립트가 없고, 서버가 **그 쪽에 보이는 건만** 체크된 채로 보여 준다. 종료된 건은 체크하지 않고, "이 화면에서 N건 골랐습니다(종료된 건 제외)"를 보여 준다.
+  링크는 보기만 바꾸고, 처리는 지금처럼 할 일을 고르고 버튼을 눌러야 한다. 다음·이전 쪽 링크에는 고르기가 따라가지 않는다. 매니저(묶음 처리 없음)에게는 링크도 없다.
+- **함께 고친 것(답 없음 → 추천안, 되돌리기 쉬움)**: 목록 상태 거르기에서 '전부'(빈 값)를 고르면 다음 쪽 링크에서 기본값 '종료 아닌 것'(OPEN)으로 바뀌던 문제
+  (이벤트·취약점 목록 둘 다, 전부터 있던 것). 새 링크가 거른 조건을 유지하려면 필요해 `views.qs` 가 `state` 의 빈 값을 주소에 남기게 했다.
+- 시험 1개(`test_select_all_link_checks_only_this_page_and_processes_nothing`): 53건(그중 종료 1) — 1쪽 50건 모두 체크·건수 50, 다음 쪽은 거른 조건 유지·체크 없음,
+  다음 쪽 모두 고르기는 2건(종료된 건은 체크 안 됨), 모두 풀기 링크는 같은 조건·쪽·체크 없음, 링크를 연 전후 처리 건·이력 지문 같음, 매니저에게는 링크 없음.
+
+**확인한 것**
+- 맥 전체 시험 **764 passed**(브라우저 포함, db-test).
+- 운영: `api` 이미지만 다시 빌드·재시작(14:16). 배포된 컨테이너의 템플릿에 새 링크가 있음을 확인. 재시작 전후 운영 DB 읽기 전용 지문 같음(마이그레이션 64·0·0 그대로).
+  헬스체크 8개 OK, 바깥 감시 4개 OK.
+
+**확인하지 못한 것**: 운영 화면을 직접 열어 보지 않았다(로그인하지 않음). 브라우저 시험에는 새 링크를 누르는 단계를 넣지 않았다(서버 렌더링 시험으로 확인).
+
+**지시서와 다르게 한 것**: 없음. 위 '전부' 거르기 유지 수정은 요청 범위의 링크가 조건을 유지하려면 필요한 것이라 함께 했다.
 
 ### 2026-12-29 KST — 3단계(3-2C-1): 화면 준비 — 프로그램 위치(V064)·거르기·묶음 처리(맥, 운영 적용)
 

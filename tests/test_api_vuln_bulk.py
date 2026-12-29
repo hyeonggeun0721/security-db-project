@@ -16,6 +16,7 @@ from test_api_vulns import act, detail, people  # noqa: F401
 from test_api_web_pages import HTML, form_token, page
 from test_image_scan_db import WORKER, f, img, imp, key, ts
 from test_image_target_db import g
+from test_vuln_cases_db import vset_state
 
 GOSU, CRON = "usr/local/bin/gosu", "usr/local/bin/supercronic"
 
@@ -279,3 +280,59 @@ def test_bulk_fifty_timing_and_others_wait(env, adb, people):
     assert done_count(out["text"]) == 50
     print(f"\n[묶음 처리] 50건 배정 {out['bulk']:.2f}초, 그동안 다른 한 건 처리 {len(waits)}번 최대 {max(waits or [0]):.2f}초")
     assert out["bulk"] < 30 and max(waits or [0]) < 5
+
+
+# ---------------------------------------------------------------------------
+# 이 화면 모두 고르기 · 모두 풀기 (링크, 자바스크립트 없음)
+# ---------------------------------------------------------------------------
+def test_select_all_link_checks_only_this_page_and_processes_nothing(env, adb, people):
+    us, cs = people
+    with adb.cursor() as cur:
+        cur.execute("INSERT INTO assets (asset_name, asset_type, department, source_code) VALUES (%s, 'SERVER', %s, 'example_seed') "
+                    "RETURNING asset_id", ("고르기 시험 " + secrets.token_hex(3), DEPT))
+        aid = cur.fetchone()[0]
+        cur.execute("INSERT INTO scan_runs (tool, target_asset_id, target_hostname, scanned_at) VALUES ('pytest-pick', %s, 'h', now()) "
+                    "RETURNING scan_run_id", (aid,))
+        run = cur.fetchone()[0]
+        ks = []
+        for i in range(53):
+            cur.execute("INSERT INTO vulnerabilities (description, cvss_score, severity, source) VALUES (%s, 5.0, 'LOW', 'MANUAL') "
+                        "RETURNING vuln_id", (f"고르기 시험 {i}",))
+            vid = cur.fetchone()[0]
+            cur.execute("INSERT INTO asset_vulnerabilities (asset_id, vuln_id, status, observed_detail, scan_run_id) "
+                        "VALUES (%s, %s, 'OPEN', 'x', %s)", (aid, vid, run))
+            ks.append((aid, vid))
+        # 하나는 종료된 건
+        vset_state(cur, ks[0], "CLOSED", closer=us["admin"].uid)
+    before = sql1(adb, "SELECT md5(string_agg(asset_id||':'||vuln_id||':'||state||':'||version, ',' ORDER BY vuln_id)), "
+                       "(SELECT count(*) FROM vuln_case_history WHERE asset_id = %s) FROM vuln_cases WHERE asset_id = %s", (aid, aid))
+    an1 = cs["an1"]
+    base = f"/vulns?state=&asset_id={aid}"
+    html = page(an1, base)
+    assert "이 화면 모두 고르기" in html and " checked " not in html and "모두 53건" in html
+    link = re.search(r'<a href="([^"]+)">이 화면 모두 고르기</a>', html).group(1).replace("&amp;", "&")
+    assert "state=&" in link and f"asset_id={aid}" in link and "page=1" in link and "select=all" in link
+    html = page(an1, link)
+    boxes = r'name="pick" value="[^"]+" id="pick-[^"]+"( checked)?'
+    shown = re.findall(boxes, html)
+    # 이 쪽에 보이는 50건만(다음 쪽 3건은 아님) — 고른 건수도 그대로 보인다
+    assert len(shown) == 50 and all(shown) and "이 화면에서 <strong>50건</strong> 골랐습니다" in html
+    # 다음 쪽: 거른 조건 유지, 체크는 없음
+    nxt = re.search(r'<a href="([^"]+)" rel="next">', html).group(1).replace("&amp;", "&")
+    assert "state=&" in nxt and "select" not in nxt
+    assert " checked " not in page(an1, nxt)
+    # 다음 쪽에서 모두 고르기: 종료된 건(맨 뒤에 정렬됨)은 고르지 않는다
+    html2 = page(an1, nxt + "&select=all")
+    closed_box = re.search(rf'id="pick-{aid}-{ks[0][1]}"( checked)?', html2)
+    assert len(re.findall(boxes, html2)) == 3 and closed_box and closed_box.group(1) is None
+    assert sum(1 for c in re.findall(boxes, html2) if c) == 2 and "이 화면에서 <strong>2건</strong> 골랐습니다" in html2
+    # 모두 풀기: 같은 조건·같은 쪽, 체크 없음
+    clear = re.search(r'<a href="([^"]+)">모두 풀기</a>', html).group(1).replace("&amp;", "&")
+    assert "select" not in clear and "page=1" in clear and f"asset_id={aid}" in clear
+    assert " checked " not in page(an1, clear)
+    # 링크를 여는 것만으로는 아무것도 처리되지 않는다
+    after = sql1(adb, "SELECT md5(string_agg(asset_id||':'||vuln_id||':'||state||':'||version, ',' ORDER BY vuln_id)), "
+                      "(SELECT count(*) FROM vuln_case_history WHERE asset_id = %s) FROM vuln_cases WHERE asset_id = %s", (aid, aid))
+    assert after == before
+    # 매니저(묶음 처리 없음)에게는 고르기 링크도 없다
+    assert "이 화면 모두 고르기" not in page(cs["mgr"], base + "&select=all")
