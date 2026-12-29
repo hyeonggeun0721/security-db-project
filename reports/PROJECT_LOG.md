@@ -78,7 +78,7 @@ _최종 갱신: 2026-12-29 KST — **3-2C-1 완료(화면 준비, V064 운영 �
 
 ### 5. 테스트 · CI
 - pytest **763개**(`run_tests.sh`, 12-29 13:4x 맥 전체 통과). 3-2C-1 추가: `test_image_target_db.py`·`test_api_vuln_bulk.py`, 브라우저 묶음 배정 1개, 가져오기 경로 1개 — 실제 브라우저(Playwright Chromium) 시험 포함. 3-2A 추가: `test_example_vulns_db.py`·`test_image_scan_db.py`·`test_image_scan_scripts.py`·`test_api_image_scan.py`. 시험의 '수집' 이벤트는 시험 DB 에만 있는 출처 `pytest_collected`(conftest)로 넣는다.
-- CI(`migrate-check.yml`, 매 push): DB·워커·API 이미지 빌드 → pip-audit(API 실패 처리, 워커 경고) → 빈 DB 에 V001~최신 → `미적용 0 · drift 0` → API 컨테이너 스모크 → pytest. 최근 성공 run 52326145382(`557efe0`, 3-2B) — 744 passed, V001~V063 재현 63·0·0, API 스모크 통과.
+- CI(`migrate-check.yml`, 매 push): DB·워커·API 이미지 빌드 → pip-audit(API 실패 처리, 워커 경고) → 빈 DB 에 V001~최신 → `미적용 0 · drift 0` → API 컨테이너 스모크 → pytest. 최근 성공 run 52451281614(`b5d5f8e`, 3-2C-1) — 763 passed, V001~V064 재현 64·0·0, API 스모크 통과.
 - CI·pytest 가 대신하지 않는 검증: `RUN_ORDER.md` 「CI 에서 빠지는 검증」.
 - 시험 스크립트 두 개: 맥 `scripts/run_tests.sh`(db-test 컨테이너, 전체) · 클라우드 `scripts/cloud_test.sh`(Docker 없이 PG 16, 브라우저·Docker 시험 제외, 맥에서는 종료 코드 2). 작업 규칙은 루트 `CLAUDE.md`.
 
@@ -195,6 +195,8 @@ _최종 갱신: 2026-12-29 KST — **3-2C-1 완료(화면 준비, V064 운영 �
 - 묶음 처리는 화면 전용(JSON 없음). 부서 담당자는 배정·종료 묶음 불가(한 건 처리 권한과 같게). 배정 후보는 목록에 나온 부서마다 한 건씩 물어 합친 것.
 - 조치 등록 두 번 보내기 막기: 화면마다 묶음 번호 → 건마다 요청 번호(UUID v5).
 - 묶음 종료에서 '점검 결과가 아닌 건'(예시 등)도 뺌(마지막 점검 판정이 없으므로).
+
+**CI**: run 52451281614(`b5d5f8e`) 성공 — 763 passed, 빈 DB V001~V064 재현 64·0·0, API 스모크 통과.
 
 **지시서와 다르게 한 것**: 없음.
 
