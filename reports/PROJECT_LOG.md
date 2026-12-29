@@ -9,7 +9,7 @@
 
 ## 현재 상태
 
-_최종 갱신: 2026-12-30 00:22 KST — **3-3A 코드·시험 준비됨(클라우드), 운영에는 적용 전**: V065(DB 가 비밀번호·2단계 직접 확인)·V066(관리자 로그인 알림). **다음은 PR 확인·합치기(사용자) → 3-3B(맥에서 운영 적용, `RUN_ORDER.md` 「로그인 구조 (3-3)」)**. 아래 운영 값은 12-29 23:10 기준 그대로(운영은 V064)_
+_최종 갱신: 2026-12-30 01:40 KST — **3-3 완료(운영 적용 12-30 01:16)**: V065(DB 가 비밀번호·2단계 직접 확인, R-1 고침)·V066(관리자 로그인 알림). **다음은 3-4(사용자 지시 전에는 시작하지 않음)**. 아래 운영 값은 12-30 01:25 기준_
 
 ### 1. 위치 · 환경
 - 경로 **`~/security_db_project/`**. GitHub **공개(PUBLIC)** 저장소 `origin` → `github.com/hyeonggeun0721/security-db-project`. 비밀번호·키·인증서·덤프는 절대 커밋 금지(`.gitignore`: `.env*`, `secrets/`, `deploy/certs/`, `db_backups/`, `logs/`, `*.dump`, `reports/private/` 등). 매 라운드 commit + push.
@@ -17,11 +17,11 @@ _최종 갱신: 2026-12-30 00:22 KST — **3-3A 코드·시험 준비됨(클라�
   | 서비스 | 이미지 | 하는 일 |
   |---|---|---|
   | `db` (`security-db-postgres`) | 자체 `security-db/postgres:15.20-pgvector0.8.0-pgbackrest2.60.2-3-2c`(gosu 대신 setpriv 스크립트, supercronic 직접 빌드) | **PostgreSQL 15.20** + **pgvector 0.8.0**, `127.0.0.1:5434`, WAL 보관 |
-  | `scheduler` | `security-db/worker:3-2c` (python 3.11, supercronic 직접 빌드, setuptools·wheel 없음) | 잡 15개(3-1 에서 synth 뺌) + 밀린 잡 확인, 비root(uid 10001). 12-29 15:44 3-2C-2 로 재시작 |
+  | `scheduler` | `security-db/worker:3-2c` (python 3.11, supercronic 직접 빌드, setuptools·wheel 없음) | 잡 15개(3-1 에서 synth 뺌) + 밀린 잡 확인, 비root(uid 10001). 12-30 01:16 3-3 이미지로 다시 만듦(같은 태그, 새 빌드) |
   | `backup` | DB 이미지와 같음 | pgBackRest, 네트워크 없음, pgdata 읽기 전용 |
-  | `api` (`security-db-api`) | `security-db/api:2-2` (python 3.11-slim, 해시 검증 lock, setuptools·wheel 없음) | FastAPI 웹 화면 + JSON, **`https://localhost:8443`**, `python -m app.serve`(받기 시한 10초·처리 중 요청 64개·해시 경로 16개), uid 10001·읽기 전용 FS·cap_drop ALL. 12-29 14:16 3-2C-1 보완 배포로 재시작. **앱 사용자 2명**(사용자가 만든 계정 — 손대지 않음) |
+  | `api` (`security-db-api`) | `security-db/api:2-2` (python 3.11-slim, 해시 검증 lock, setuptools·wheel 없음) | FastAPI 웹 화면 + JSON, **`https://localhost:8443`**, `python -m app.serve`(받기 시한 10초·처리 중 요청 64개·해시 경로 16개), uid 10001·읽기 전용 FS·cap_drop ALL. DB 가 비밀번호·2단계를 직접 확인(V065). 12-30 01:16 3-3 이미지로 다시 만듦(같은 태그, 새 빌드). **앱 사용자 4명(활성 3·비활성 1, 모두 사용자가 만든 계정 — 손대지 않음)** |
   | `dashboard` | `security-db/worker:3-2c` | Streamlit, **평소 꺼 둠**(profile `dashboard`, 2-6B). 켜면 `127.0.0.1:8501`, 8시간 뒤 스스로 멈춤 |
-- 되돌리기용 옛 이미지 태그(지우지 않음): `security-db/postgres:…pgbackrest2.60.2-pre3-2c` · `security-db/worker:2-2-pre3-2c` — 방법은 `RUN_ORDER.md` 「이미지 고치기 (3-2C-2)」.
+- 되돌리기용 옛 이미지 태그(지우지 않음): `security-db/postgres:…pgbackrest2.60.2-pre3-2c` · `security-db/worker:2-2-pre3-2c`(「이미지 고치기 (3-2C-2)」), **`security-db/api:2-2-pre3-3` · `security-db/worker:3-2c-pre3-3`**(3-3 직전, 「로그인 구조 (3-3)」 되돌리기 — V065 는 거꾸로 못 돌리므로 적용 직전 덤프 `security_db_20261230_011536.dump` 와 함께).
 - 대시보드 켜기 `docker compose --profile dashboard up -d dashboard` · 끄기 `docker compose --profile dashboard stop dashboard`.
 - 맥 launchd: **바깥 감시 `com.security-db.dockerwatch`**(5분, 알림만) + **이미지 점검 `com.security-db.imagescan`**(3-2B, 매일 12:40 깨어나 마지막 성공이 7일 지났을 때만 Trivy 검사·가져오기). 첫 자동 검사는 2027-01-05 12:40. 옛 launchd 7종은 `~/Library/LaunchAgents/disabled_security_db/`(지우지 않음).
 - **Homebrew PostgreSQL 15.20(5432)**: 같은 서버에 다른 DB 가 있어 계속 돈다. 이 프로젝트의 `security_db` 는 `default_transaction_read_only=on` 으로 잠금(되돌리기용).
@@ -32,20 +32,20 @@ _최종 갱신: 2026-12-30 00:22 KST — **3-3A 코드·시험 준비됨(클라�
 - 맥 디스크 여유 약 65 GB(12-29 00:30, `df`).
 
 ### 2. 스키마
-- `migrate.py status`(컨테이너 5434) → **적용됨 64 · 미적용 0 · drift 0**. 최신 **`V064__image_finding_target.sql`**(3-2C-1, 12-29 13:43). `sql/schema_dump.sql` 은 컨테이너 기준(12-29 13:44).
-- 2단계 마이그레이션: V045~V047 사용자·세션·RLS·감사(2-1) · V048~V052 로그인·2단계·잠금·사용자 관리(2-2A) · V053 API 조회(2-2B) · V054 이벤트 처리(2-3) · V055 취약점 처리·기한(2-4) · V056 회차 기준·잠금 순서, V057 관리 재확인(2-5) · **V058 직원 고르기(2-6A) · V059 로그인 이상 알림(2-6B) · V060 정리 함수 보존 하한(2-6C)**. 3단계: **V061 데이터 출처(3-1) · V062 예시 취약점 번호 · V063 이미지 점검(3-2) · V064 프로그램 위치(3-2C-1)**.
-- **저장소에만 있고 운영에는 아직 없는 것**: V065 `auth_verify_in_db` · V066 `admin_login_alert`(3-3A).
+- `migrate.py status`(컨테이너 5434) → **적용됨 66 · 미적용 0 · drift 0**. 최신 **`V066__admin_login_alert.sql`**(3-3, 12-30 01:16). `sql/schema_dump.sql` 은 컨테이너 기준(12-30 01:18).
+- 2단계 마이그레이션: V045~V047 사용자·세션·RLS·감사(2-1) · V048~V052 로그인·2단계·잠금·사용자 관리(2-2A) · V053 API 조회(2-2B) · V054 이벤트 처리(2-3) · V055 취약점 처리·기한(2-4) · V056 회차 기준·잠금 순서, V057 관리 재확인(2-5) · **V058 직원 고르기(2-6A) · V059 로그인 이상 알림(2-6B) · V060 정리 함수 보존 하한(2-6C)**. 3단계: **V061 데이터 출처(3-1) · V062 예시 취약점 번호 · V063 이미지 점검(3-2) · V064 프로그램 위치(3-2C-1) · V065 DB 가 비밀번호·2단계 직접 확인 · V066 관리자 로그인 알림(3-3)**.
+- 저장소와 운영의 마이그레이션이 같다(V001~V066).
 - **forward-only**: 적용된 `V###` 는 불변(sha256 drift), 변경은 새 `V###` 로만. 새 테이블·시퀀스는 필요한 role 에만 명시적으로 GRANT(`RUN_ORDER.md` 「마이그레이션 작성 방법」).
 - 업무 표: 이벤트·처리 건(`event_cases`·이력)·조치, 자산·취약점·처리 건(`vuln_cases`·이력·응답), 기한 정책, 위협 보고서·매칭, NVD·EPSS, 앱 사용자·세션·2단계·인증 기록, 감사 로그(+보관), `job_runs`·`alert_log`. 구조 설명은 `RUN_ORDER.md` 각 단계 절.
 - **데이터 출처(V061 `data_sources`)**: 수집(실제) `kisa_u_scan`·`trivy_image_scan`(V063) · 예시 `example_seed` · 합성 `synthetic_generator`. 이벤트·자산은 `source_code` 칸(비울 수 없음·바꿀 수 없음·넣는 계정은 자기 출처로만), 자산×취약점은 `scan_run_id` 유무로 구분.
 - **이미지 점검(V063)**: `image_scan_targets`(받는 이미지 3개) · `image_scans`(점검 1회) · `image_findings`(이미지 × 번호 × 패키지 × 프로그램 위치(언어 패키지만, V064), 높음·긴급만). 가져오기는 `svc_image_scan` 이 `fn_image_scan_import` 로만. 처리 건은 고친 버전이 있는 것만.
-- 데이터(12-29 00:25): **실제 수집 이벤트 0건, 손으로 쓴 예시 42건, 합성 3,881건**(합성 생성은 3-1 부터 멈춤) · 이벤트 처리 건 3,923(신규 2,733 · 조치 중 590 · 종료 600) · **첫 실제 데이터 = 이 노트북의 이미지 3개(api·postgres·worker) Trivy 결과**(12-28 15:08 UTC 점검): 발견 329줄(V064 로 프로그램 위치를 채워 325 → 329, 12-29), 처리 건 38(긴급 1·높음 37, 기한 2027-01-05·01-28), 수정본 없음 109 · 자산 18(예시 14, KISA 점검 대상 1 — 노트북의 시험용 Ubuntu 컨테이너를 2026-09-07 한 번 점검, 이미지 3) · 자산×취약점 79(예시 27, KISA 14, 이미지 38) · 취약점 처리 건 신규 71·종료 8 · 취약점 61(예시 12건은 `EXAMPLE-01`~`12`, V062 · Trivy 33) · 위협 보고서 8 · 매칭 11,835 · 조치 1,183 · 감사 로그 9,194(해시체인 이상 0) · DB 79 MB.
+- 데이터(12-29 00:25): **실제 수집 이벤트 0건, 손으로 쓴 예시 42건, 합성 3,881건**(합성 생성은 3-1 부터 멈춤) · 이벤트 처리 건 3,923(신규 2,733 · 조치 중 590 · 종료 600) · **첫 실제 데이터 = 이 노트북의 이미지 3개(api·postgres·worker) Trivy 결과**(12-28 15:08 UTC 점검): 발견 329줄(V064 로 프로그램 위치를 채워 325 → 329, 12-29), 처리 건 38(긴급 1·높음 37, 기한 2027-01-05·01-28), 수정본 없음 109 · 자산 18(예시 14, KISA 점검 대상 1 — 노트북의 시험용 Ubuntu 컨테이너를 2026-09-07 한 번 점검, 이미지 3) · 자산×취약점 79(예시 27, KISA 14, 이미지 38) · 취약점 처리 건 신규 71·종료 8 · 취약점 61(예시 12건은 `EXAMPLE-01`~`12`, V062 · Trivy 33) · 위협 보고서 8 · 매칭 11,835 · 조치 1,183 · 감사 로그 9,398(12-30 01:25, 해시체인 이상 0) · DB 81 MB.
 
 ### 3. 자동 실행 잡 (`scheduler` 컨테이너, TZ=Asia/Seoul, 결과는 `job_runs`)
 | 잡 | 주기 | DB role |
 |---|---|---|
 | alertpoll | 2분 | svc_alertpoll (Discord, 수집이 아닌 — 예시·합성 — CRITICAL 제외, 3-1 부터 출처로 판단) |
-| loginwatch | 5분 | svc_loginwatch (로그인 이상 알림, 2-6B) |
+| loginwatch | 5분 | svc_loginwatch (로그인 이상 알림 2-6B + **관리자 로그인마다 1번** V066 — 최대 5분쯤 늦음) |
 | threatlink | 10분 | svc_threatlink |
 | ~~synth~~ | **3-1 부터 멈춤**(손으로 실행·다시 켜기: `RUN_ORDER.md` 「데이터 출처 (3-1)」) | svc_event_ingest |
 | healthcheck | 30분 | svc_healthcheck |
@@ -60,26 +60,27 @@ _최종 갱신: 2026-12-30 00:22 KST — **3-3A 코드·시험 준비됨(클라�
 | (두 컨테이너) catchup — 밀린 일일·주간 잡 1번씩 | 10분 | 판정 svc_jobmon, 실행은 각 잡 role |
 - 같은 잡은 동시에 하나만(`run_job.sh` 잡별 잠금). **새 잡을 넣으면 재시작 직후 손으로 한 번 돌린 뒤 healthcheck**(2-4 교훈).
 - 12-28 23:46 수동 backup·pgbackrest_diff, 23:48 재시작 → healthcheck. 12-29 00:20 nvd_sync(Trivy CVE 포함 35건 SYNCED)·epss 손으로 실행 — 모두 exit 0.
+- 12-30 01:16 3-3 적용 직후 loginwatch 손으로 1번(관리자 로그인 알림 2건 — 적용 전 40분 안의 로그인), healthcheck 8개 OK, 01:21 backup·pgbackrest_full 손으로.
 - 맥(launchd) 이미지 점검: `scripts/scan_images.sh --if-due`, 마지막 성공 `logs/image_scan/last_success`(12-29 00:19:27, 손으로 넣은 가져오기 시각). 실패하면 Discord 1번(취약점 내용 없음).
 
 ### 4. 안전장치
 - **인증·전송**: 컨테이너 `pg_hba` 는 `local`·`hostssl` 만 scram-sha-256, `ssl=on`, 클라이언트 `verify-full`(개발용 CA). superuser 는 `postgres` 하나.
 - **최소권한**: 로그인 가능한 서비스 role **18개**(3-2 `svc_image_scan` — 비밀번호는 맥 `secrets/pgpass` 에만)(잡마다 다름, `svc_api`·`svc_auth` 포함). 비밀번호는 compose `secrets:` 파일로만(이미지·`docker inspect` 에 없음 — 2-6C 확인). API role 은 superuser·BYPASSRLS·표 소유자 아님.
-- **앱 사용자**: 토큰은 sha256 만 저장, DB 가 세션 → 사용자 → RLS 를 정한다. 미사용 30분·최대 8시간, 2단계(ADMIN·ANALYST 필수), 계정별 5회 실패 → 15분 잠금, 인증 기록 1년. 관리 동작은 현재 비밀번호 재확인(5분·1회), 자기 자신에게 위험한 동작 거부, 마지막 관리자 보호.
+- **앱 사용자**: **DB 가 비밀번호(sha256(argon2id 결과값)만 저장)와 2단계 코드(RFC 6238 을 DB 가 계산)를 직접 확인**(V065). 시도와 결과는 다른 트랜잭션, 결과를 받지 않은 시도도 한도에 듦. `svc_auth` 는 `app_users` 를 읽지 못함, pgcrypto 는 전용 스키마 `secdb_crypto`. DB 로그에 바인드 인자 없음(`log_parameter_max_length`·`_on_error` = 0, 운영 확인). 토큰은 sha256 만 저장, DB 가 세션 → 사용자 → RLS 를 정한다. 미사용 30분·최대 8시간, 2단계(ADMIN·ANALYST 필수), 계정별 5회 실패 → 15분 잠금, 인증 기록 1년. 관리 동작은 현재 비밀번호 재확인(5분·1회), 자기 자신에게 위험한 동작 거부, 마지막 관리자 보호.
 - **API 서버**: argon2id, 쿠키 `__Host-sid`(Secure·HttpOnly·SameSite=Strict), CSRF(HMAC + Origin), 허용 Host 하나, 본문 64 KiB, CSP(JS 없음)·no-store. 2-6C: 로그의 제어 문자 이스케이프, NUL·범위 밖 값 400·404(500 없음), 느린 연결 시한, 처리 중 요청 상한.
 - **처리 규칙**: 이벤트·취약점 상태는 DB 함수로만 바뀐다. HIGH·CRITICAL 은 조치한 사람이 아닌 사람이 종료(이번 회차 기준), 위험 수용은 ADMIN 만·90일 안 만료. 고치지 않은 취약점을 PATCHED 로 둘 수 없다. 기한은 줄어들기만.
-- **로그인 이상 알림(2-6B)**: 15분 안 실패 20회 초과·관리자 잠김 → Discord 1번. 아이디 원문·비밀번호·토큰·주소 없음, 늦게 돌아도 지난 일을 새로 보내지 않음.
-- **헬스체크**(30분): backup·jobs·wal_archive·extension·fresh_match·fresh_epss·audit_chain·**image_scan** **8개**(3-2: 이미지마다 마지막 점검 10일 이내, 기록이 없으면 SKIP) — **12-29 00:25 8개 OK**. 알림은 하루 1회 + 복구 1회.
-- **바깥 감시** dockerwatch(5분): docker·containers·scheduler·disk — 12-29 00:25 4개 OK. 대시보드는 켜져 있을 때만 본다.
+- **로그인 이상 알림(2-6B)**: 15분 안 실패 20회 초과·관리자 잠김 → Discord 1번. **관리자 로그인 알림(V066)**: 2단계까지 마칠 때마다 1번(복구 코드·새 등록은 다르게), 시각과 사용자 번호만. 아이디 원문·비밀번호·토큰·주소 없음, 늦게 돌아도 지난 일을 새로 보내지 않음.
+- **헬스체크**(30분): backup·jobs·wal_archive·extension·fresh_match·fresh_epss·audit_chain·**image_scan** **8개**(3-2: 이미지마다 마지막 점검 10일 이내, 기록이 없으면 SKIP) — **12-30 01:17 8개 OK**. 알림은 하루 1회 + 복구 1회.
+- **바깥 감시** dockerwatch(5분): docker·containers·scheduler·disk — 12-30 01:17 4개 OK. 대시보드는 켜져 있을 때만 본다.
 - **백업 2중**: pgBackRest(WAL 연속 보관 + 주간 full, aes-256-cbc) / pg_dump 사본 `db_backups/container/`(폴더 700·파일 600 — 2-6C 에서 옛 덤프 12개 권한 바로잡음). 전환 원본 `db_backups/cutover_20261225/` 영구 보관.
-- **PITR 드릴**: 주간 정기(일 01:20). **12-29 00:25 최신 시점 OK, RTO 1.7초, RPO≈30초.**
+- **PITR 드릴**: 주간 정기(일 01:20). **12-30 01:21 최신 시점 OK(3-3 적용 뒤 전체 백업 `20261230-012105F`), RTO 2.0초, RPO≈34초.**
 - **해시체인**: `fn_verify_audit_chain()` 0행 — 매일 auditverify + 30분 헬스체크.
-- **보안 점검(2-6C)**: 일회용 환경에서 직접 공격 시험 20가지(최종 문제 0·막힘 19·참고 1), ZAP 로그인 전·후(실패 0), Trivy·bandit·gitleaks(이력 비밀값 0). 결과 `reports/security_review_2-6C.md`, 공개 요약 `docs/SECURITY_REVIEW.md`. 재현 절차는 `scripts/pentest_env.sh`·`pentest_probe.py`(운영 주소 거부).
+- **보안 점검(2-6C)**: 일회용 환경에서 직접 공격 시험 20가지(최종 문제 0·막힘 19·참고 1, **3-3 새 API 이미지로 12-30 다시 실행 — 같은 결과**), ZAP 로그인 전·후(실패 0), Trivy·bandit·gitleaks(이력 비밀값 0). 결과 `reports/security_review_2-6C.md`, 공개 요약 `docs/SECURITY_REVIEW.md`. 재현 절차는 `scripts/pentest_env.sh`·`pentest_probe.py`(운영 주소 거부).
 - **키 교체**: 2단계 암호화 키(`scripts/rekey_mfa.py`)·CSRF/HMAC 키·서비스 비밀번호 절차를 db-test 에서 6단계 모두 해 봄(`RUN_ORDER.md` 「보안 점검 고친 것 (2-6C)」).
 - **테스트 격리**: pytest 는 `scripts/run_tests.sh` → 일회용 `db-test` 에서만(conftest 가 `cluster_name` 확인).
 
 ### 5. 테스트 · CI
-- pytest **769개**(`run_tests.sh`, 12-29 15:4x 맥 전체 통과). 3-2C-2 추가: `test_image_build.py`(5개). 3-2C-1 추가: `test_image_target_db.py`·`test_api_vuln_bulk.py`, 브라우저 묶음 배정 1개, 가져오기 경로 1개 — 실제 브라우저(Playwright Chromium) 시험 포함. 3-2A 추가: `test_example_vulns_db.py`·`test_image_scan_db.py`·`test_image_scan_scripts.py`·`test_api_image_scan.py`. 시험의 '수집' 이벤트는 시험 DB 에만 있는 출처 `pytest_collected`(conftest)로 넣는다.
+- pytest **804개**(`run_tests.sh`, 12-30 01:00 맥 전체 통과). 3-3A 추가: `test_auth_verify_db.py`(svc_auth 공격 목표 1~5)·`test_auth_upgrade.py`(V064 → V065 옮기기), 비밀값 흔적 찾기, V066 알림. 3-2C-2 추가: `test_image_build.py`(5개). 3-2C-1 추가: `test_image_target_db.py`·`test_api_vuln_bulk.py`, 브라우저 묶음 배정 1개, 가져오기 경로 1개 — 실제 브라우저(Playwright Chromium) 시험 포함. 3-2A 추가: `test_example_vulns_db.py`·`test_image_scan_db.py`·`test_image_scan_scripts.py`·`test_api_image_scan.py`. 시험의 '수집' 이벤트는 시험 DB 에만 있는 출처 `pytest_collected`(conftest)로 넣는다.
 - CI(`migrate-check.yml`, 매 push): DB·워커·API 이미지 빌드 → pip-audit(API 실패 처리, 워커 경고) → 빈 DB 에 V001~최신 → `미적용 0 · drift 0` → API 컨테이너 스모크 → pytest. 최근 성공 run 52538956983(`356e1fe`, 3-2C 마무리) — 769 passed, V001~V064 재현 64·0·0, API 스모크 통과.
 - CI·pytest 가 대신하지 않는 검증: `RUN_ORDER.md` 「CI 에서 빠지는 검증」.
 - 시험 스크립트 두 개: 맥 `scripts/run_tests.sh`(db-test 컨테이너, 전체) · 클라우드 `scripts/cloud_test.sh`(Docker 없이 PG 16, 브라우저·Docker 시험 제외, 맥에서는 종료 코드 2). 작업 규칙은 루트 `CLAUDE.md`.
@@ -97,6 +98,7 @@ _최종 갱신: 2026-12-30 00:22 KST — **3-3A 코드·시험 준비됨(클라�
   - **3-1** 데이터 출처(V061): 수집·예시·합성 구분, 넣는 계정은 자기 출처로만, 기한은 수집만, 화면·JSON 데이터 종류 거르기(기본 실제만), 합성 생성 중지, 헬스체크 fresh_match 재정의.
   - **3-2C-1** 화면 준비(V064): 프로그램 위치(Trivy Target, 언어 패키지만)·옛 줄 옮겨 적기·같은 점검에 경로만 채우기, 목록 프로그램 이름·마지막 점검 칸·거르기(이미지·프로그램·마지막 점검), 묶음 처리(배정·조치 시작·조치 등록·완료 요청·종료, 50건까지, 건마다 기존 DB 함수, 이 화면 모두 고르기·모두 풀기 링크), 한 건 종료 시 '아직 점검에 나옴' 경고.
   - **3-2C-2** 이미지 고치기: gosu → setpriv 스크립트(실행 정보 같음), supercronic 소스 커밋 고정·Go 1.27.5 직접 빌드(두 이미지 같은 단계), worker setuptools·wheel 제거, 일회용 예행연습 `scripts/image_rehearsal.sh`, 운영 적용·다시 검사에서 38건 모두 안 나옴.
+  - **3-3** 로그인 구조(V065·V066, 12-30 운영 적용): DB 가 비밀번호·2단계 직접 확인(R-1 고침), 비밀번호·2단계·복구 코드 그대로 옮김, 관리자 로그인 알림.
   - **3-2** 이미지 취약점(V062·V063): 예시 취약점 번호 `EXAMPLE-01`~`12`, Trivy(digest 고정·cosign 확인·소켓 없음) → 전부 아니면 전무 가져오기, 고친 버전 있는 것만 처리 건, '수정본 없음' 화면, 매주 자동 실행(launchd), 헬스체크 image_scan.
 
 ### 7. 알려진 한계
@@ -114,14 +116,15 @@ _최종 갱신: 2026-12-30 00:22 KST — **3-3A 코드·시험 준비됨(클라�
 - ~~취약점 1~12 가 지어낸 내용에 실제 CVE 번호를 씀~~ → `EXAMPLE-01`~`12`, 옛 번호·NVD·EPSS 는 보관 표로(V062, 처리 기록 그대로).
 - ~~실제 데이터 없음(이벤트·취약점 모두)~~ → 첫 실제 데이터: 이미지 3개 Trivy 결과(3-2). 이벤트는 아직 0건.
 - ~~처리 화면에서 Go stdlib 가 gosu·supercronic 중 어느 것의 것인지 구분 안 됨~~ → 프로그램 위치 칸·화면 표시·거르기(V064, 3-2C-1).
+- ~~`svc_auth` 비밀번호가 새면 어떤 계정으로든 세션을 만들 수 있음(R-1)~~ → DB 가 비밀번호·2단계를 직접 확인(V065, 3-3, 12-30 운영 적용).
 - ~~느린 연결 64개로 전체 503, 로그인 대량 시도가 다른 사용자까지 막음, 정리용 role 로 인증 기록 전체 삭제 가능, 로그 주입, NUL 500, 세션이 끊기면 500, 옛 덤프 다른 사용자 읽기 가능~~ → 2-6C 수정(C-1~C-8).
 
 **남은 것**
-- **`svc_auth` 비밀번호가 새면 어떤 계정으로든 세션을 만들 수 있음**(2-6C R-1, 높음·조건부) — 로그인 함수가 비밀번호 확인 결과를 API 에서 받는 구조라서다. 비밀번호는 api 컨테이너의 secret 파일에만 있다. 근본 해결(확인을 DB 안으로)은 3-3A 에서 코드·시험까지 됨(V065) → **3-3B 로 운영에 적용해야 없어진다**.
+- **API 컨테이너 전체가 뚫리면 막지 못함** — 그때 로그인하는 사람의 비밀번호를 볼 수 있고 2단계 비밀키도 풀 수 있다(R-1 을 고친 뒤 남는 부분, 3-3). `svc_auth` 를 쥔 사람이 일부러 틀려 계정을 잠그는 것(서비스 방해)도 막지 못한다. 3-3 적용 전 백업·WAL 에는 옛 형식 비밀번호 해시가 남는다.
 - **스케줄러 컨테이너 하나가 모든 잡 role 비밀번호를 가짐** — 뚫리면 전부 노출(`svc_backup` 은 전체 읽기). 2-6C 에서 정리 role 은 하한으로 막았다(V060).
 - **같은 세션을 두 곳에서 동시에 쓸 수 있음** — 쿠키를 훔치면 세션도 훔친다(HttpOnly·Secure·SameSite=Strict·30분 미사용 만료로 줄임).
 - **주소별 로그인 제한 없음** — 컨테이너 안에서는 모든 요청이 게이트웨이 주소로 보인다. 계정별 잠금 + 해시 경로 상한 + 이상 알림까지만.
-- **종료 확인을 한 사람이 두 계정으로 함** — 운영 앱 사용자 2명이 모두 사용자 본인이라 "조치한 사람이 아닌 사람이 닫기" 규칙은 계정으로만 지켜진다(3-2C). 실제 여러 사람이 쓸 때까지.
+- **종료 확인을 한 사람이 두 계정으로 함** — 운영 앱 사용자 4명(활성 3·비활성 1)이 모두 사용자 본인이라 "조치한 사람이 아닌 사람이 닫기" 규칙은 계정으로만 지켜진다(3-2C). 실제 여러 사람이 쓸 때까지.
 - **이미지의 고치지 않은 취약점** — 고친 버전 있는 높음·긴급은 0(3-2C-2 이미지 고치기 뒤 다시 검사, 처리 건 38 은 12-29 23:07 사용자가 모두 종료). 수정본 없음 109(api 33·postgres 42·worker 34, 모두 Debian 12 패키지)는 고칠 판이 나올 때까지 남음. 워커 lock `pillow` 1건(고친 판 없음, CI 경고).
 - **postgres 바탕 이미지의 아래 층에 원래 gosu 파일이 남음** — 실행되는 파일 시스템에는 없다(3-2C-2). 바탕 이미지를 gosu 없이 직접 만들기 전까지.
 - **supercronic 을 직접 빌드함** — 공식 새 판이 고쳐진 Go 로 나오면 공식 파일 + sha256 대조로 돌아간다(`RUN_ORDER.md`).
@@ -148,7 +151,7 @@ _최종 갱신: 2026-12-30 00:22 KST — **3-3A 코드·시험 준비됨(클라�
 - ~~합성 이벤트를 `[SIM]` 글자로만 구분함~~ → 출처 칸 + 합성 생성 중지(3-1, 3-0 결정).
 - ~~취약점 화면의 기본 거르기, 취약점 1~12 정리~~ → 기본 실제만, `EXAMPLE-01`~`12`(3-2).
 - **`fds-integration` 브랜치의 V038·V039 번호 충돌** — 그 브랜치의 `V038__fds_fraud_events.sql`·`V039__fds_alert_digest.sql` 이 main 의 V038(헬스체크)·V039(서비스 role)와 번호가 겹친다(마지막 커밋 2026-11-06). 합치려면 새 번호로 다시 써야 하고, 합칠지부터 정한다.
-- `svc_auth` 구조(위 R-1), 스케줄러 비밀번호 나누기, 실제 수집 경로의 인증.
+- ~~`svc_auth` 구조(R-1)~~ → 3-3. 스케줄러 비밀번호 나누기, 실제 수집 경로의 인증.
 - **사람용 DB 계정(`security_analyst`·`security_admin`·`security_manager`)을 NOLOGIN 으로 바꿀지** — 지금 운영에서 로그인하는 곳은 없고, 남은 곳은 대시보드 직접 실행 기본값·옛 문서 예시·비밀번호 교체 스크립트(2-7 조사).
 
 ### 8. 다음 단계 로드맵
@@ -156,12 +159,44 @@ _최종 갱신: 2026-12-30 00:22 KST — **3-3A 코드·시험 준비됨(클라�
 |---|---|
 | 1. 운영 기반 | ✅ 완료(2026-12-25) |
 | 2. API·사용자 | ✅ 완료(2026-12-28) — 2-1 · 2-2A · 2-2B · 2-3 · 2-4 · 2-5 · 2-6. 계획 `reports/prompts/2-0_2단계_계획.md` |
-| 3. 실제 데이터 수집 | 진행 중 — ✅ 3-1 데이터 출처 · ✅ 3-2 이미지 취약점(첫 실제 데이터) · ✅ 3-2C-1 화면 준비 · ✅ 3-2C-2 이미지 고치기 · ✅ 38건 종료(사례 `docs/CASE_IMAGE_VULNS.md`) → 3-3 로그인 구조. 그다음 3-3 이후 Linux VM 로그 → edr-agent. 계획 `reports/prompts/3-0_3단계_계획.md` |
+| 3. 실제 데이터 수집 | 진행 중 — ✅ 3-1 데이터 출처 · ✅ 3-2 이미지 취약점(첫 실제 데이터) · ✅ 3-2C-1 화면 준비 · ✅ 3-2C-2 이미지 고치기 · ✅ 38건 종료(사례 `docs/CASE_IMAGE_VULNS.md`) · ✅ 3-3 로그인 구조(12-30). 다음 3-4, 그 뒤 Linux VM 로그 → edr-agent. 계획 `reports/prompts/3-0_3단계_계획.md` |
 | 4. 규모·품질 | 대용량 부하 테스트, 파티셔닝 재설계, RLS 성능, 테스트 확대, **확인 대기 건마다 `fn_case_can`을 부르는 구조를 한 번에 판정하도록 바꾸고 CI 기준도 1초로 되돌리기** |
 
 ---
 
 ## 히스토리
+
+### 2026-12-30 01:40 KST — 3단계(3-3B): 로그인 구조 운영 적용 — V065·V066, R-1 고침
+
+지시서 `reports/prompts/3-3_로그인구조.md` 의 3-3B, 순서는 `sql/RUN_ORDER.md` 「로그인 구조 (3-3)」. 3-4 는 시작하지 않았다. **Claude Code 는 운영에 로그인하지 않았고 운영 계정·세션·2단계 설정을 건드리지 않았다**(V065 의 해시 형식 변환과 확인값 채우기는 순서에 있던 일).
+
+**한 것과 확인한 것 (시간순)**
+- `git pull` → PR #2 병합 `c72d2f9`, main CI run 52558352867 성공.
+- 맥 전체 시험 **804 passed**(2분 43초).
+- 백업: pg_dump `security_db_20261230_010457.dump` · pgBackRest 차등 exit 0.
+- 예행연습(db-test, 그 덤프 복원 — 운영 스냅샷과 같음): V065·V066 0.5초, 검증절 기대대로(옛 형식 0, `svc_auth`·`svc_api` 권한 f f f f, RFC 6238 시험값 6개, 체인 0, 알림 권한 t t f f), `fill_mfa_verifier.py` 미리 보기 1 → 채움 1 → 다시 돌리면 이미 있음 1. 전후 비교: 해시 형식 4명·`updated_at` 4행·감사 +4 외에 같음. db-test 지움.
+- 새 api·worker 이미지 빌드(같은 태그). 옛 이미지는 `api:2-2-pre3-3`·`worker:3-2c-pre3-3`. 새 api 에 새 로그인 함수, worker 의 `login_watch.py`·`fill_mfa_verifier.py` 가 저장소와 같음을 확인.
+- **`pentest_probe.py` 첫 실행**(일회용 환경, db-test + 내부 네트워크 + 새 API 이미지, 26초): **문제 0 · 막힘 19 · 참고 1**. 참고 1건은 2-6C 와 같은 세션 동시 사용(R-2). 있는 아이디 29ms·없는 아이디 30ms, 대량 시도 200번 중 다른 사용자 조회 200(중앙값 4ms). 환경·네트워크·DB 정리.
+- 사용자 확인(12-30): 시크릿 창에서 관리자 로그인·2단계 됨, 복구 코드 갖고 있음 → 적용 승인.
+- 01:15 적용 직전 pg_dump `security_db_20261230_011536.dump`(32,024,376 B) → db-test 에 복원해 운영 스냅샷과 같음 확인 → 지움.
+- **01:16:10 db 컨테이너 다시 만들기**(7초): 컨테이너가 옛 `postgresql.conf` 를 보고 있었다(`log_parameter_max_length = -1`). 파일 하나 바인드 마운트라 `git pull` 이 파일을 바꾸면 옛 내용이 남는다(사용자가 미리 짚음). 다시 만든 뒤 `log_parameter_max_length = 0`·`_on_error = 0`, WAL 보관 on.
+- **01:16:26 V065·V066**(0.08초·0.05초) → 66·0·0, 검증절 예행연습과 같음 → 확인값 채우기 1건 → **01:16:34 api·scheduler 새 이미지 healthy. 새 로그인이 안 되던 시간 8초.** 다시 돌리면 이미 있음 1건.
+- `VACUUM FULL app_users`, `VACUUM pg_statistic`. 전후 비교는 예행연습과 같다(해시 형식·`updated_at`·감사 +4, 사용자·살아 있는 세션 2·2단계·복구 코드·잠금·처리 건 같음).
+- loginwatch 손으로 1번 → 관리자 로그인 알림 2건(적용 전 00:59·01:13 로그인 — 첫 실행이 40분을 되돌아보는 설계대로). healthcheck 8개 OK, dockerwatch 4개 OK, api 로그 오류 0, 적용 뒤 DB 로그의 인자 값 0건. `sql/schema_dump.sql` 다시 뜸.
+- **사용자 확인**: 관리자(2단계 포함)·부서 담당자 로그인 됨, Discord 관리자 로그인 알림 도착(적용 전 2건 + 적용 뒤 1건).
+- 적용 뒤 백업: pg_dump `security_db_20261230_012102.dump`(32,061,016 B) → db-test 복원(66·0·0)이 운영 스냅샷과 같음, 복원본에서 2단계 계산(RFC 시험값) 동작. pgBackRest **전체** `20261230-012105F` → 최신 시점 드릴 OK(RTO 2.0초, RPO≈34초, 마이그레이션 66, 체인 0, HNSW 정상).
+- 문서: `docs/SECURITY_REVIEW.md` R-1 을 "고친 것"으로 옮기고 남은 위험 3개(API 컨테이너 전체 침해, svc_auth 로 계정 잠그기, 적용 전 백업의 옛 해시)를 적음. `reports/security_review_2-6C.md` R-1 에 고친 곳 표시. README(문제 표·구조 그림·권한 경계·V066·시험 804·한계). `RUN_ORDER.md` 「로그인 구조 (3-3)」에 적용 결과와 db 컨테이너 다시 만들기.
+- PROJECT_LOG 「현재 상태」의 앱 사용자 수를 **2명 → 4명(활성 3·비활성 1, 모두 사용자가 만든 계정)** 으로 바로잡음(사용자 지적, 운영에서 읽어 확인).
+
+**확인하지 못한 것**
+- 복구 코드로 로그인하는 경로와 2단계를 새로 등록하는 경로는 운영에서 해 보지 않았다(자동 시험으로만).
+- 적용 전 백업·WAL 의 옛 형식 해시는 그대로다(지우지 않음, 남은 위험으로 적음).
+
+**결정(되돌리기 쉬워 추천안대로)**
+- 이미지 태그는 그대로 두고 새로 빌드, 옛 것은 `-pre3-3` 태그(RUN_ORDER 와 같음 — compose·CI·시험의 태그를 바꾸지 않으려고).
+- 적용 뒤 pgBackRest 는 차등이 아니라 전체 백업(적용 뒤 상태를 새 기준으로).
+
+**지시서와 다르게 한 것**: 없음. RUN_ORDER 4번 "다시 읽기" 대신 db 컨테이너를 다시 만들었다(사용자 지시, 이유는 위). 확인 쿼리에서 열 이름을 잘못 써 운영 DB 로그에 ERROR 1줄(읽기 전용, 영향 없음).
 
 ### 2026-12-30 00:22 KST — 3단계(3-3A): 로그인 구조 — DB 가 비밀번호·2단계를 직접 확인(V065), 관리자 로그인 알림(V066). 클라우드, 운영 적용 전
 

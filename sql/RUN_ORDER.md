@@ -736,7 +736,7 @@ bash scripts/scan_images.sh                  # 검사 + 가져오기
 
 ## 로그인 구조 (3-3) — V065·V066
 
-> 3-3A(코드·시험)까지 됨. **운영에는 아직 적용하지 않았다** — 적용은 3-3B(맥).
+> 3-3A(코드·시험) → **3-3B 운영 적용 2026-12-30 01:16**(맨 아래 「운영 적용 결과」).
 
 ### 무엇이 바뀌나
 - 전에는 API 가 비밀번호·2단계 코드를 확인하고 DB 함수는 그 말을 믿었다. V065 부터 **DB 가 근거를 받아 직접 확인**한다. "맞았다/틀렸다"를 알리기만 하던 함수는 없앴다.
@@ -779,7 +779,7 @@ bash scripts/scan_images.sh                  # 검사 + 가져오기
 1. `bash scripts/run_tests.sh` 전체 → 백업(pg_dump + pgBackRest) → 운영 덤프로 예행연습(V065·V066·확인값 채우기까지).
 2. 사용자에게 묻고 답을 기다린다: 지금 관리자로 로그인되는가, 복구 코드를 갖고 있는가.
 3. 새 api·worker 이미지를 **미리** 빌드하고, 지금 이미지는 `…-pre3-3` 태그로 남긴다.
-4. DB 설정 반영: 바뀐 `postgresql.conf` 를 다시 읽히고 `SHOW log_parameter_max_length` 가 `0` 인지 본다.
+4. DB 설정 반영: `SHOW log_parameter_max_length`·`log_parameter_max_length_on_error` 가 둘 다 `0` 인지 본다. **`postgresql.conf` 는 파일 하나만 바인드 마운트라 `git pull` 로 파일이 바뀌면 컨테이너는 옛 파일을 그대로 본다**(다시 읽어도 옛 값). 그때는 `docker compose up -d --force-recreate --no-deps --wait db`(약 7초 끊김)로 다시 만든다. 둘 다 0 이 아니면 5 로 넘어가지 않는다.
 5. `migrate.py up`(V065·V066) → 바로 `python3 scripts/fill_mfa_verifier.py`(미리 보기) → `--apply` → api·scheduler 를 새 이미지로 재시작.
    V065 와 api 재시작 사이에는 새 로그인이 안 된다(옛 API 가 없어진 함수를 부름). 로그인해 있던 세션은 유지된다.
 6. 옛 결과값이 있던 자리 치우기: `VACUUM FULL app_users;` `VACUUM pg_statistic;`
@@ -790,6 +790,14 @@ bash scripts/scan_images.sh                  # 검사 + 가져오기
 - 적용이 도중에 실패하면 한 트랜잭션이라 전부 저절로 되돌아간다. 옛 API 를 그대로 쓰면 된다.
 - 적용 뒤 문제가 있으면 먼저 고칠 수 있는 것부터: 2단계만 안 되면 `fill_mfa_verifier.py` 다시, 계정 하나면 `scripts/api_admin.py recover`.
 - 그래도 안 되면 api·scheduler 를 멈추고 적용 직전 덤프로 복원 + `-pre3-3` 이미지. **적용 뒤에 처리한 내용은 사라진다**(사용자 승인 필요).
+
+### 운영 적용 결과 (3-3B, 2026-12-30)
+- 적용 직전 pg_dump `security_db_20261230_011536.dump` 를 db-test 에 복원해 운영 스냅샷과 같음을 확인한 뒤 진행.
+- 01:16:10 db 컨테이너 다시 만들기(7초) → 두 설정 0 → 01:16:26 V065·V066(66·0·0, 검증절 기대대로) → 확인값 채우기 1건 → 01:16:34 api·scheduler 새 이미지 healthy. **새 로그인이 안 되던 시간 8초.**
+- 이미지 태그는 그대로(`api:2-2`, `worker:3-2c`)이고 옛 이미지는 `security-db/api:2-2-pre3-3`, `security-db/worker:3-2c-pre3-3` 로 남김.
+- 적용 뒤: 해시 형식 4명 모두 새 형식, `updated_at` 4행·감사 +4 외에 사용자·세션·2단계·복구 코드·잠금·처리 건 같음(예행연습과 같은 결과). 헬스체크 8개·바깥 감시 4개 OK, DB 로그의 인자 값 0건.
+- 사용자가 직접 관리자(2단계 포함)·부서 담당자 로그인 확인, Discord 관리자 로그인 알림 도착 확인(적용 전 40분 안의 2건 + 적용 뒤 1건).
+- 적용 뒤 백업: pg_dump `security_db_20261230_012102.dump` → db-test 복원이 운영 스냅샷과 같음. pgBackRest 전체 `20261230-012105F` → 최신 시점 드릴 OK(RTO 2.0초, RPO≈34초, 마이그레이션 66개).
 
 ### 막지 못하는 것
 - **API 컨테이너 전체가 뚫린 경우**: 그때 로그인하는 사람의 비밀번호를 볼 수 있고, 2단계 비밀키도 풀 수 있다.
