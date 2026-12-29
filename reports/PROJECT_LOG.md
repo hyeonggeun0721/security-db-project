@@ -79,7 +79,7 @@ _최종 갱신: 2026-12-29 16:00 KST — **3-2C-2 완료(이미지 고치기, �
 
 ### 5. 테스트 · CI
 - pytest **769개**(`run_tests.sh`, 12-29 15:4x 맥 전체 통과). 3-2C-2 추가: `test_image_build.py`(5개). 3-2C-1 추가: `test_image_target_db.py`·`test_api_vuln_bulk.py`, 브라우저 묶음 배정 1개, 가져오기 경로 1개 — 실제 브라우저(Playwright Chromium) 시험 포함. 3-2A 추가: `test_example_vulns_db.py`·`test_image_scan_db.py`·`test_image_scan_scripts.py`·`test_api_image_scan.py`. 시험의 '수집' 이벤트는 시험 DB 에만 있는 출처 `pytest_collected`(conftest)로 넣는다.
-- CI(`migrate-check.yml`, 매 push): DB·워커·API 이미지 빌드 → pip-audit(API 실패 처리, 워커 경고) → 빈 DB 에 V001~최신 → `미적용 0 · drift 0` → API 컨테이너 스모크 → pytest. 최근 성공 run 52455360443(`b2a938a`, 3-2C-1 보완) — 764 passed, V001~V064 재현 64·0·0, API 스모크 통과.
+- CI(`migrate-check.yml`, 매 push): DB·워커·API 이미지 빌드 → pip-audit(API 실패 처리, 워커 경고) → 빈 DB 에 V001~최신 → `미적용 0 · drift 0` → API 컨테이너 스모크 → pytest. 최근 성공 run 52467344380(`0c9fd12`, 3-2C-2) — 769 passed, V001~V064 재현 64·0·0, API 스모크 통과.
 - CI·pytest 가 대신하지 않는 검증: `RUN_ORDER.md` 「CI 에서 빠지는 검증」.
 - 시험 스크립트 두 개: 맥 `scripts/run_tests.sh`(db-test 컨테이너, 전체) · 클라우드 `scripts/cloud_test.sh`(Docker 없이 PG 16, 브라우저·Docker 시험 제외, 맥에서는 종료 코드 2). 작업 규칙은 루트 `CLAUDE.md`.
 
@@ -211,6 +211,8 @@ _최종 갱신: 2026-12-29 16:00 KST — **3-2C-2 완료(이미지 고치기, �
 - gosu(postgres, 30건): "postgres 이미지에서 gosu(Go 1.24.6)를 지우고 Debian setpriv 를 부르는 스크립트로 바꿈(3-2C-2, 이미지 …-3-2c). 옛·새 이미지의 PID 1 사용자·그룹·capability 가 같음을 확인했고, 12-29 15:45 다시 검사에서 이 항목이 나오지 않음."
 - supercronic(postgres 1·worker 5): "supercronic v0.2.52 를 같은 소스 커밋으로 Go 1.27.5 에서 직접 빌드해 두 이미지에 넣음(3-2C-2). go1.27.5 빌드·crontab 검사·예약 잡 실행을 확인했고, 12-29 15:45 다시 검사에서 이 항목이 나오지 않음."
 - python(worker 2건): "worker 이미지에서 setuptools·wheel 을 지움(jaraco.context·wheel 은 setuptools 안에 딸린 것, 런타임에 쓰지 않음, 3-2C-2). 잡 import·실제 임베딩·대시보드 기동을 확인했고, 12-29 15:45 다시 검사에서 이 항목이 나오지 않음."
+
+**CI**: run 52467344380(`0c9fd12`) 성공 — 769 passed(새 이미지로 빌드, gosu 스크립트 시험 포함), 빈 DB V001~V064 재현 64·0·0, API 스모크 통과.
 
 **지시서와 다르게 한 것**: 없음. README 의 "아직 고치지 않았습니다"는 지시대로 두었다(사용자가 종료한 뒤 고침).
 
