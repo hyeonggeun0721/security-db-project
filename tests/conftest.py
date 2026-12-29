@@ -41,6 +41,7 @@ import pytest
 SCRATCH_DB = "security_db_pytest"
 API_SCRATCH_DB = "security_db_pytest_api"   # API 시험(2-2B) 전용 — 앱이 자기 연결로 커밋하므로 다른 시험과 나눈다
 LOCK_SCRATCH_DB = "security_db_pytest_lock"  # 동시 실행·교착 시험(2-5A) 전용 — 여러 연결이 실제로 커밋한다
+UPGRADE_SCRATCH_DB = "security_db_pytest_upgrade"  # V064 까지만 적용한 DB 를 V065 로 옮기는 시험(3-3A) 전용
 LIVE_DB_FORBIDDEN = "security_db"     # 라이브 — 절대 접속 금지
 MAINT_DB = "template1"               # CREATE/DROP DATABASE 발행 전용 (항상 존재)
 TEST_CLUSTER_NAME = "security_db_test"   # compose db-test 의 -c cluster_name — 이 클러스터에서만 실행
@@ -52,9 +53,9 @@ def _connect(dbname):
     """허용된 dbname 만 접속한다. 그 외(특히 라이브 security_db)는 즉시 차단."""
     if dbname == LIVE_DB_FORBIDDEN:
         raise RuntimeError("안전장치: 라이브 DB(security_db) 접속은 이 스위트에서 금지됨")
-    if dbname not in (SCRATCH_DB, API_SCRATCH_DB, LOCK_SCRATCH_DB, MAINT_DB):
+    if dbname not in (SCRATCH_DB, API_SCRATCH_DB, LOCK_SCRATCH_DB, UPGRADE_SCRATCH_DB, MAINT_DB):
         raise RuntimeError(
-            f"안전장치: 허용 dbname 은 {SCRATCH_DB!r}·{API_SCRATCH_DB!r}·{LOCK_SCRATCH_DB!r} 또는 유지보수용 {MAINT_DB!r} 뿐 (요청: {dbname!r})"
+            f"안전장치: 허용 dbname 은 {SCRATCH_DB!r}·{API_SCRATCH_DB!r}·{LOCK_SCRATCH_DB!r}·{UPGRADE_SCRATCH_DB!r} 또는 유지보수용 {MAINT_DB!r} 뿐 (요청: {dbname!r})"
         )
     return psycopg2.connect(dbname=dbname)
 
@@ -122,8 +123,16 @@ def _add_test_source(dbname):
         c.close()
 
 
-def _provision(dbname):
-    """빈 스크래치 DB 를 만들고 전체 마이그레이션(본문만)을 적용한다."""
+def _migrate_up(dbname, sql_dir=None):
+    return subprocess.run(
+        [sys.executable, str(PROJECT_ROOT / "scripts" / "migrate.py"), "up", "--database", dbname, "--skip-verify",
+         "--sql-dir", str(sql_dir or PROJECT_ROOT / "sql")],
+        capture_output=True, text=True, env=_subprocess_env(dbname), cwd=str(PROJECT_ROOT),
+    )
+
+
+def _provision(dbname, sql_dir=None):
+    """빈 스크래치 DB 를 만들고 전체 마이그레이션(본문만)을 적용한다. sql_dir 을 주면 그 폴더의 파일만."""
     _drop_scratch(dbname)
     maint = _connect(MAINT_DB)
     maint.autocommit = True
@@ -139,10 +148,7 @@ def _provision(dbname):
             cur.execute("CREATE EXTENSION IF NOT EXISTS vector")
     finally:
         s.close()
-    r = subprocess.run(
-        [sys.executable, str(PROJECT_ROOT / "scripts" / "migrate.py"), "up", "--database", dbname, "--skip-verify"],
-        capture_output=True, text=True, env=_subprocess_env(dbname), cwd=str(PROJECT_ROOT),
-    )
+    r = _migrate_up(dbname, sql_dir)
     if r.returncode != 0:
         _drop_scratch(dbname)
         raise RuntimeError(

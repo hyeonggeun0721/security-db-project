@@ -727,6 +727,80 @@ def test_html_login_mfa_pages(env, adb):
 
 
 # ---------------------------------------------------------------------------
+# 3-3A: 결과값·비밀키가 어디에도 남지 않는다 — DB 서버 로그·pg_stat_activity·감사 로그·인증 기록·API 로그
+# ---------------------------------------------------------------------------
+def _server_log(adb) -> str:
+    """시험 클러스터의 서버 로그. 클라우드는 데이터 폴더의 server.log, 맥·CI 는 db-test 컨테이너의 docker logs."""
+    import subprocess
+    try:
+        return sql1(adb, "SELECT convert_from(pg_read_binary_file('server.log'), 'UTF8')")[0]
+    except psycopg2.errors.UndefinedFile:
+        r = subprocess.run(["docker", "logs", "security-db-postgres-test"], capture_output=True, text=True, timeout=60)
+        assert r.returncode == 0, "db-test 로그를 읽을 수 없음"
+        return r.stdout + r.stderr
+
+
+def test_login_secrets_leave_no_trace(env, adb, caplog):
+    import psycopg
+    app, _ = env
+    u = mkuser(adb, app, "ADMIN")
+    new_pw = "Trace-" + secrets.token_urlsafe(12)
+    wrong_pw = "Wrong-" + secrets.token_urlsafe(12)
+    salt = base64.b64decode(sql1(adb, "SELECT password_hash FROM app_users WHERE user_id = %s", (u.uid,))[0].split("$")[4] + "==")
+    proof, wrong = passwords.derive(u.password, salt), passwords.derive(wrong_pw, salt)
+    seen, stop = set(), threading.Event()
+
+    def sample():
+        c = _connect(API_SCRATCH_DB)
+        c.autocommit = True
+        with c.cursor() as cur:
+            while not stop.is_set():
+                cur.execute("SELECT query FROM pg_stat_activity WHERE usename = 'svc_auth'")
+                seen.update(q for (q,) in cur.fetchall())
+                time.sleep(0.002)
+        c.close()
+    th = threading.Thread(target=sample)
+    th.start()
+    try:
+        with caplog.at_level("DEBUG"):
+            assert post(client(app), "/api/v1/auth/login", {"login": u.login, "password": wrong_pw}).status_code == 401
+            c = login_full(app, adb, u)
+            assert post(c, "/api/v1/auth/reauth", {"password": u.password}).status_code == 200
+            assert post(c, "/api/v1/me/password", {"current_password": u.password, "new_password": new_pw}).status_code == 200
+            # 일부러 오류를 낸다: 결과값·비밀키를 인자로 준 문장이 DB 에서 실패
+            for q, args in (("SELECT fn_auth_login_begin(%s, %s, NULL, NULL)", (u.login, proof)),
+                            ("SELECT fn_auth_mfa_code_begin(%s, %s, '000000', NULL)", (sid(c), u.secret))):
+                with pytest.raises(psycopg.errors.InvalidTransactionState):
+                    with app.state.db.auth_tx() as cur:
+                        cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+                        cur.execute(q, args)
+            # 느린 문장 로그가 켜져 있어도(모든 문장) 인자는 적히지 않는다 — log_parameter_max_length = 0
+            with psycopg.connect("dbname=" + API_SCRATCH_DB) as pc:
+                pc.execute("SET log_min_duration_statement = 0")
+                pc.execute("SELECT fn_auth_login_begin(%s, %s, NULL, NULL)", ("trace-marker-user", proof))
+                pc.execute("SELECT fn_auth_mfa_state(%s)", (sid(c),))
+    finally:
+        stop.set()
+        th.join()
+    log = _server_log(adb)
+    markers = ("READ COMMITTED", "fn_auth_login_begin($1, $2", "fn_auth_mfa_state($1")
+    assert [m for m in markers if m not in log] == [], "로그를 제대로 읽고 있는지"
+    assert any("fn_auth_login_" in q for q in seen), "pg_stat_activity 를 제대로 보고 있는지"
+    db_text = "".join(str(sql1(adb, f"SELECT coalesce(string_agg(t::text, ' '), '') FROM {tb} t")[0])
+                      for tb in ("audit_log", "auth_events", "app_auth_attempts", "app_users", "app_user_mfa", "app_sessions", "alert_log"))
+    places = {"서버 로그": log, "pg_stat_activity": "\n".join(seen), "DB 표": db_text, "API 로그": caplog.text}
+    raws = {"결과값": proof, "틀린 결과값": wrong, "새 결과값": None, "비밀키": u.secret}
+    salt2 = base64.b64decode(sql1(adb, "SELECT password_hash FROM app_users WHERE user_id = %s", (u.uid,))[0].split("$")[4] + "==")
+    raws["새 결과값"] = passwords.derive(new_pw, salt2)
+    needles = {k + f: s for k, b in raws.items() for f, s in (
+        ("(hex)", b.hex()), ("(base64)", base64.b64encode(b).decode().rstrip("=")), ("(repr)", repr(b)[2:-1]),
+        ("(base32)", base64.b32encode(b).decode().rstrip("=")))}
+    needles |= {"비밀번호": u.password, "틀린 비밀번호": wrong_pw, "새 비밀번호": new_pw, "세션 토큰": sid(c)}
+    found = [(p, k) for p, text in places.items() for k, s in needles.items() if s.lower() in text.lower()]
+    assert found == [], "비밀값이 남은 곳(값은 적지 않음)"
+
+
+# ---------------------------------------------------------------------------
 # 첫 관리자·복구 스크립트(scripts/api_admin.py) — 테스트 클러스터의 API 스크래치 DB 로
 # ---------------------------------------------------------------------------
 def _admin_script(args, stdin=""):
