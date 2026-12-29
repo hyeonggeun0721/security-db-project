@@ -79,7 +79,7 @@ _최종 갱신: 2026-12-29 23:15 KST — **3-2C 완료**: 이미지 고치기(�
 
 ### 5. 테스트 · CI
 - pytest **769개**(`run_tests.sh`, 12-29 15:4x 맥 전체 통과). 3-2C-2 추가: `test_image_build.py`(5개). 3-2C-1 추가: `test_image_target_db.py`·`test_api_vuln_bulk.py`, 브라우저 묶음 배정 1개, 가져오기 경로 1개 — 실제 브라우저(Playwright Chromium) 시험 포함. 3-2A 추가: `test_example_vulns_db.py`·`test_image_scan_db.py`·`test_image_scan_scripts.py`·`test_api_image_scan.py`. 시험의 '수집' 이벤트는 시험 DB 에만 있는 출처 `pytest_collected`(conftest)로 넣는다.
-- CI(`migrate-check.yml`, 매 push): DB·워커·API 이미지 빌드 → pip-audit(API 실패 처리, 워커 경고) → 빈 DB 에 V001~최신 → `미적용 0 · drift 0` → API 컨테이너 스모크 → pytest. 최근 성공 run 52467344380(`0c9fd12`, 3-2C-2) — 769 passed, V001~V064 재현 64·0·0, API 스모크 통과.
+- CI(`migrate-check.yml`, 매 push): DB·워커·API 이미지 빌드 → pip-audit(API 실패 처리, 워커 경고) → 빈 DB 에 V001~최신 → `미적용 0 · drift 0` → API 컨테이너 스모크 → pytest. 최근 성공 run 52538956983(`356e1fe`, 3-2C 마무리) — 769 passed, V001~V064 재현 64·0·0, API 스모크 통과.
 - CI·pytest 가 대신하지 않는 검증: `RUN_ORDER.md` 「CI 에서 빠지는 검증」.
 - 시험 스크립트 두 개: 맥 `scripts/run_tests.sh`(db-test 컨테이너, 전체) · 클라우드 `scripts/cloud_test.sh`(Docker 없이 PG 16, 브라우저·Docker 시험 제외, 맥에서는 종료 코드 2). 작업 규칙은 루트 `CLAUDE.md`.
 
@@ -186,6 +186,8 @@ _최종 갱신: 2026-12-29 23:15 KST — **3-2C 완료**: 이미지 고치기(�
 - RUN_ORDER: Trivy 가 아래 층 gosu 를 계속 본 원인 설명에 "추정"을 붙임(지우는 층을 넣자 사라진 것만 확인). 같은 설명이 `deploy/postgres/Dockerfile` 주석에도 있으나 코드는 바꾸지 말라는 지시라 두었다.
 
 **확인하지 못한 것**: 운영 화면을 직접 열어 보지 않았다(로그인하지 않음). 숫자는 모두 DB 와 결과 파일·기록에서 셌다.
+
+**CI**: run 52538956983(`356e1fe`) 성공 — 769 passed, 빈 DB V001~V064 재현, API 스모크 통과.
 
 **지시서와 다르게 한 것**: 없음.
 
