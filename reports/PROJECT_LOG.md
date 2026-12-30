@@ -9,7 +9,7 @@
 
 ## 현재 상태
 
-_최종 갱신: 2026-12-31 00:39 KST — **3-4A 코드·시험 완료**(V067, 수집기, 규칙 4개, 화면·알림. 작업 브랜치의 PR, **운영에는 아직 적용하지 않음**). **다음은 3-4B(맥, 사용자가 자리에 있을 때. 사용자 지시 전에는 시작하지 않음)**. 아래 운영 값은 12-30 01:25 기준_
+_최종 갱신: 2026-12-31 01:29 KST — **3-4B 준비 끝, 운영 적용 직전에 멈춤**(PR #3 을 main 에 합침 `bf356fd`, 백업·예행연습·새 이미지 빌드 완료). **운영은 아직 V066 과 옛 이미지 그대로. 다음은 사용자 답을 받은 뒤 V067 적용**(순서 `sql/RUN_ORDER.md` 「리눅스 로그인 로그 (3-4)」). 이미지 태그 `api:2-2`·`worker:3-2c` 는 이미 새 이미지를 가리키므로 **적용 전에 `docker compose up` 을 하지 않는다**. 아래 운영 값은 12-30 01:25 기준_
 
 ### 1. 위치 · 환경
 - 경로 **`~/security_db_project/`**. GitHub **공개(PUBLIC)** 저장소 `origin` → `github.com/hyeonggeun0721/security-db-project`. 비밀번호·키·인증서·덤프는 절대 커밋 금지(`.gitignore`: `.env*`, `secrets/`, `deploy/certs/`, `db_backups/`, `logs/`, `*.dump`, `reports/private/` 등). 매 라운드 commit + push.
@@ -21,7 +21,7 @@ _최종 갱신: 2026-12-31 00:39 KST — **3-4A 코드·시험 완료**(V067, �
   | `backup` | DB 이미지와 같음 | pgBackRest, 네트워크 없음, pgdata 읽기 전용 |
   | `api` (`security-db-api`) | `security-db/api:2-2` (python 3.11-slim, 해시 검증 lock, setuptools·wheel 없음) | FastAPI 웹 화면 + JSON, **`https://localhost:8443`**, `python -m app.serve`(받기 시한 10초·처리 중 요청 64개·해시 경로 16개), uid 10001·읽기 전용 FS·cap_drop ALL. DB 가 비밀번호·2단계를 직접 확인(V065). 12-30 01:16 3-3 이미지로 다시 만듦(같은 태그, 새 빌드). **앱 사용자 4명(활성 3·비활성 1, 모두 사용자가 만든 계정 — 손대지 않음)** |
   | `dashboard` | `security-db/worker:3-2c` | Streamlit, **평소 꺼 둠**(profile `dashboard`, 2-6B). 켜면 `127.0.0.1:8501`, 8시간 뒤 스스로 멈춤 |
-- 되돌리기용 옛 이미지 태그(지우지 않음): `security-db/postgres:…pgbackrest2.60.2-pre3-2c` · `security-db/worker:2-2-pre3-2c`(「이미지 고치기 (3-2C-2)」), **`security-db/api:2-2-pre3-3` · `security-db/worker:3-2c-pre3-3`**(3-3 직전, 「로그인 구조 (3-3)」 되돌리기 — V065 는 거꾸로 못 돌리므로 적용 직전 덤프 `security_db_20261230_011536.dump` 와 함께).
+- 되돌리기용 옛 이미지 태그(지우지 않음): `security-db/postgres:…pgbackrest2.60.2-pre3-2c` · `security-db/worker:2-2-pre3-2c`(「이미지 고치기 (3-2C-2)」), **`security-db/api:2-2-pre3-4` · `security-db/worker:3-2c-pre3-4`**(3-4 직전 = 지금 운영에서 도는 것) · **`security-db/api:2-2-pre3-3` · `security-db/worker:3-2c-pre3-3`**(3-3 직전, 「로그인 구조 (3-3)」 되돌리기 — V065 는 거꾸로 못 돌리므로 적용 직전 덤프 `security_db_20261230_011536.dump` 와 함께).
 - 대시보드 켜기 `docker compose --profile dashboard up -d dashboard` · 끄기 `docker compose --profile dashboard stop dashboard`.
 - 맥 launchd: **바깥 감시 `com.security-db.dockerwatch`**(5분, 알림만) + **이미지 점검 `com.security-db.imagescan`**(3-2B, 매일 12:40 깨어나 마지막 성공이 7일 지났을 때만 Trivy 검사·가져오기). 첫 자동 검사는 2027-01-05 12:40. 옛 launchd 7종은 `~/Library/LaunchAgents/disabled_security_db/`(지우지 않음).
 - **Homebrew PostgreSQL 15.20(5432)**: 같은 서버에 다른 DB 가 있어 계속 돈다. 이 프로젝트의 `security_db` 는 `default_transaction_read_only=on` 으로 잠금(되돌리기용).
@@ -184,6 +184,26 @@ _최종 갱신: 2026-12-31 00:39 KST — **3-4A 코드·시험 완료**(V067, �
 ---
 
 ## 히스토리
+
+### 2026-12-31 01:29 KST — 3단계(3-4B) 준비: 밀린 잡 고침 · main 병합 · 백업 · 예행연습 · 새 이미지 (운영 적용 전)
+
+사용자 지시로 운영 적용 직전까지만. **운영 DB 구조·계정·처리 건은 바꾸지 않았고**(백업 잡 2개를 돌려 실행 기록만 남음) **VM 에는 접속하지 않았다.**
+
+**고친 것** (사용자가 PR #3 에서 찾음)
+- `purge_linux_log` 가 crontab·healthcheck 에는 있고 `catchup.sh` 의 `TARGETS` 에는 없었다 → 넣음. 맥이 03:25 에 잠들어 있으면 채워지지 않아 며칠 뒤 거짓 고장 알림이 왔을 것.
+- 일일·주간 잡이 crontab 두 개·healthcheck·catchup 에 모두 있는지 비교하는 시험을 더함. 일부러 빼면 실패하는 것도 확인.
+- 적용 순서에 "재시작 직후 `purge_linux_log` 를 헬스체크보다 먼저 손으로 한 번"을 넣음.
+- 3-4준비 스크립트 3개의 VM 내부 주소는 그대로 둠(사용자 결정).
+
+**확인한 것**
+- 전체 시험: 맥 918 passed, PR CI run 52790000438 성공(918 passed, V001~V067 67·0·0, API 스모크). 병합 뒤 main CI run 52791883460(`bf356fd`)도 성공.
+- 백업: pg_dump `security_db_20261231_011838.dump`, pgBackRest 전체 `20261231-011842F`.
+- 예행연습(db-test 에 위 덤프 복원, 운영 스냅샷과 같음): V067 0.05초, 기존 자료(이벤트·처리 건·사용자·세션·감사 등) 앞뒤 같음.
+- **옛 이미지(`-pre3-4`)와 새 이미지 모두 V067 위에서 동작**: API 스모크, 워커의 알림·헬스체크.
+- 준비 때 받아 둔 실제 VM 원본 485줄을 첫 수집으로 넣음: 98줄 저장, **이벤트 0건**, 감사 체인 이상 0.
+- `purge_linux_log` 실행 기록이 없으면 헬스체크 `jobs` 가 실패하고, 한 번 돌린 기록이 있으면 통과. 밀린 잡 판정에도 `due` 로 잡힘.
+
+**확인하지 못한 것**: 운영 적용, 실제 VM 수집, launchd, 실제 Discord 알림 — 사용자 답을 받은 뒤.
 
 ### 2026-12-31 00:39 KST — 3단계(3-4A): 리눅스 로그인 로그 — 저장, 수집기, 규칙 4개, 화면·알림 (코드·시험만)
 
