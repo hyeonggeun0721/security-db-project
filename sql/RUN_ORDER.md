@@ -804,6 +804,53 @@ bash scripts/scan_images.sh                  # 검사 + 가져오기
 - `svc_auth` 를 쥔 사람이 일부러 틀려 계정을 잠그는 것(서비스 방해). 로그인해 있던 세션은 유지된다.
 - 적용 전 백업·WAL 에는 옛 결과값이 남는다. 신경 쓰이면 적용 뒤 비밀번호를 바꾼다.
 
+## 리눅스 로그인 로그 (3-4) — V067, `scripts/collect_linux_log.py`
+
+> 2026-12-31 에 코드·시험까지만 만들었다(3-4A). **운영 적용·실제 VM 수집·launchd 등록은 3-4B(맥, 사용자가 자리에 있을 때)** 에서 한다.
+
+- **흐름**: 맥 launchd 5분 → `fn_linux_log_begin`(저장된 자리) → SSH 강제 명령 `logread`(읽기만) → `linux_log_parse.py` 가 쓰는 줄·쓰는 칸만 고름 → `fn_linux_log_import`(줄 + 자리 + 이벤트, 한 트랜잭션). 못 읽으면 `fn_linux_log_report` 로 이유만 남기고 자리는 그대로.
+- **계정 `svc_linux_log`**: 함수 3개 실행만. 표는 하나도 못 읽고 못 바꾼다. 출처 `linux_auth_log` 는 이 함수로만 넣을 수 있다(V061 규칙).
+
+  | 표 | 한 줄 | 비고 |
+  |---|---|---|
+  | `linux_log_sources` | 받는 서버 | `edr-victim`(인프라팀, 실습). 자산은 첫 가져오기 때 만들어짐 |
+  | `linux_log_state` | 서버마다 지금 상태 | 자리(커서), 마지막 성공, 시계 차이, NEVER·OK·OFF·ERROR |
+  | `linux_log_collections` · `linux_log_gaps` | 수집 1회 · 빠진 구간 | 받을 때마다 시계 차이와 줄 수(저장·안 씀·수집기 접속·가짜·버림) |
+  | `linux_auth_lines` | 정리한 로그 줄 | 원래 시각, 받은 시각, 추정 범위. 원문 없음 |
+  | `linux_auth_events` · `linux_auth_event_lines` | 이벤트의 근거 | 규칙, 처음·마지막, 횟수, 줄 |
+  | `linux_log_seqs` · `linux_auth_streaks` | 내부 | 어디까지 받았나 · 규칙이 어디까지 셌나 |
+- **규칙 기준값은 `fn_linux_rule`·`fn_linux_admin_group` 두 함수에만** 있다.
+
+  | 규칙 | 세는 줄 | 묶는 단위 | 결과 |
+  |---|---|---|---|
+  | 1 | `Failed password` 10분 5회 | 주소 | 무차별대입시도, 중간 |
+  | 2 | 1의 주소가 마지막 실패 뒤 30분 안 `Accepted` | 주소 | 침입시도, 긴급 (Discord) |
+  | 3 | `unix_chkpwd` 실패 10분 3회 | 실행한 사람의 그룹 번호(`_GID`) | 권한상승시도, 중간 |
+  | 4 | 계정 생성 / 관리자 그룹 추가 | 계정 / 계정 + 그룹 | 정책위반, 중간 / 권한상승시도, sudo·lxd·docker 높음·adm 중간 |
+
+  이어지는 실패는 한 이벤트로 묶고 30분 조용하면 끝난다. 처리 건이 종료된 뒤 같은 실패가 또 오면 새 이벤트.
+- **진짜 줄**: sshd·`unix_chkpwd`·계정 변경은 `_UID=0` 이어야 한다. `_EXE` 가 다른 프로그램이면 버리고, 비었으면 받되 "확인 안 됨". sudo·su 자신의 줄은 규칙에서 세지 않고 참고로만 잇는다.
+- **겹쳐 세지 않기**: SSH 실패의 `unix_chkpwd` 줄은 `_GID=0` 이라 버린다. sudo·su 실패는 `unix_chkpwd` 줄만 센다.
+- **시각**: 벽시계 차이가 아니라 monotonic 으로 가장 이른 때·늦은 때를 구한다(식은 V067 머리말). 범위가 1분보다 넓은 줄은 확실하지 않은 줄, 이벤트를 만든 줄이 그렇거나 규칙의 간격이 기준을 걸치면 이벤트에 "시각 불확실". 한 번에 5,000줄 넘게 밀렸을 때는 이 표시가 더 붙을 수 있다.
+- **첫 수집**: 쌓여 있던 줄은 `baseline=true` 로 저장만. 규칙은 이 줄을 보지 않는다. 첫 수집이 0줄이면 거부(저널을 못 읽은 것일 수 있음).
+- **보존**: 90일(하한, `fn_purge_linux_log`, 잡 `purge_linux_log` 03:25). 근거 줄은 처리 건이 열려 있거나 종료한 지 90일이 안 됐으면 남는다. 줄을 지워도 이벤트의 시각·횟수는 남는다.
+- **헬스체크 `linux_log`**: 켜져 있는데 15분 넘게 못 읽음, 또는 수집기가 30분 넘게 안 돎 → 실패. VM 이 꺼져 있거나 아직 시작 전이면 SKIP(알리지 않음).
+- **화면**: 이벤트 목록·상세·할 일·JSON 에 `실습`·`시각 불확실`(JSON 은 `lab`·`time_uncertain`), 상세에 근거 로그, `/stats` 아래에 수집 상태. JSON `/api/v1/linux-logs`.
+
+### 운영 적용 순서 (3-4B)
+1. main CI 확인 → `bash scripts/run_tests.sh` → 백업(pg_dump + pgBackRest) → 운영 덤프로 예행연습(V067).
+2. 되돌리기용으로 지금 api·worker 이미지에 `-pre3-4` 태그를 붙인 뒤 새로 빌드.
+3. `migrate.py up`(V067) → `bootstrap_role_passwords.py` 로 `svc_linux_log` 비밀번호만 만들기 → api·scheduler 재시작. 새 잡 `purge_linux_log` 를 손으로 한 번 돌리고 헬스체크.
+4. VM 을 켜고 `python3 scripts/collect_linux_log.py --dry-run`(건수만) → 건수가 이상 없으면 한 번 실제로 → 두 번째 실행에서 이벤트 0건·저장 0줄 근처인지.
+5. 규칙마다 사용자가 직접 해 보기(지시서 3-4B) → VM 을 끄고 OFF·SKIP 확인.
+6. `cp scripts/com.security-db.linuxlog.plist ~/Library/LaunchAgents/ && launchctl load ~/Library/LaunchAgents/com.security-db.linuxlog.plist`
+7. `sql/schema_dump.sql` 을 운영 컨테이너 기준으로 갱신(3-4A 에서는 갱신하지 않음).
+
+### 되돌리기
+- 수집만 멈추기: `launchctl unload ~/Library/LaunchAgents/com.security-db.linuxlog.plist`. 30분 뒤 헬스체크가 "돌지 않음"으로 알리므로, 오래 멈출 때는 scheduler 도 옛 이미지로 되돌린다.
+- 화면·잡: api·scheduler 를 `-pre3-4` 이미지로. V067 은 표와 칸을 **더하기만** 해서 옛 이미지가 그대로 돈다(옛 이미지로 실제 확인은 3-4B 예행연습에서).
+- 표와 들어온 이벤트는 지우지 않는다(감사 로그에 남은 기록과 어긋남). VM 쪽은 `deploy/linux_vm/uninstall_logread.sh`.
+
 ## 순서·의존성 표
 
 | V### | 파일 | 구분 | 선행 의존 |
@@ -848,6 +895,7 @@ bash scripts/scan_images.sh                  # 검사 + 가져오기
 | V037 | `rotate_exposed_role_passwords` | **보안**: V016 에 평문 커밋된 role 비밀번호 폐기 기록. 본문은 6개 role 에 `COMMENT ON ROLE`(멱등)로 "V016 값은 노출·폐기, `bootstrap_role_passwords.py` 로 로테이션됨" 기록. **⚠️ 선행 조건: `python3 scripts/bootstrap_role_passwords.py` 를 먼저 실행**해 6개 role 비밀번호를 랜덤값으로 교체해 둔 상태여야 함. `@migrate:verify`(옛 비밀번호 로그인 실패 테스트 — 현재 trust 인증이라 SKIP, scram 전환 후 재검증) | 16 |
 | V065 | `auth_verify_in_db` | **보안**: DB 가 비밀번호(sha256(argon2id 결과값))·2단계 코드를 직접 확인, 시도 → 결과 두 단계, pgcrypto(`secdb_crypto`). 적용 뒤 `scripts/fill_mfa_verifier.py --apply` 와 새 API 이미지 필요 | 46~52, 57. 「로그인 구조 (3-3)」 |
 | V066 | `admin_login_alert` | 관리자 로그인 알림(`ADMIN_LOGIN`), 버려진 확인 시도 정리 | 59, 65 |
+| V067 | `linux_auth_log` | 실습 VM 로그인 로그: 출처 `linux_auth_log`, 계정 `svc_linux_log`(함수 3개만), 줄·수집 상태·규칙 4개, `assets.is_lab`, 90일 보존 | 54~56, 60, 61, 63. 「리눅스 로그인 로그 (3-4)」 |
 
 각 그룹(V018~20, V021~26)은 대체로 상호 독립이며 표 순서가 자연스럽다.
 V021(search_path)은 V022(EXECUTE 회수)보다 먼저 — 함수 정의를 만지므로.
@@ -1299,6 +1347,7 @@ RLS 테이블은 BYPASSRLS 대신 role 별 정책(`p_events_svc_*`, `p_assets_sv
 | `svc_deadline` (V055) | 기한 잡 `deadline_job.py` | — | — | fn_deadline_refresh, fn_deadline_digest_claim, fn_deadline_digest_mark (SECURITY DEFINER) | 2 · 60s |
 | `svc_loginwatch` (V059) | 로그인 이상 알림 `login_watch.py` | — | — | fn_login_alert_claim, fn_login_alert_mark (SECURITY DEFINER, V066: 관리자 로그인 알림 포함) | 2 · 30s |
 | `svc_image_scan` (V063) | 이미지 점검 가져오기 `import_image_scan.py`(맥, `scan_images.sh`) | — | — | fn_image_scan_import (SECURITY DEFINER) | 2 · 120s |
+| `svc_linux_log` (V067) | 실습 VM 로그인 로그 가져오기 `collect_linux_log.py`(맥 launchd) | — | — | fn_linux_log_begin, fn_linux_log_import, fn_linux_log_report (SECURITY DEFINER) | 2 · 60s |
 
 - 모든 서비스 role 은 다른 테이블 쓰기·DELETE·DDL·감사로그 수정·role 생성이 거부된다(`tests/test_service_roles.py`, V039 검증절 20건).
 - 비밀번호는 마이그레이션에 넣지 않는다. 설정·갱신:

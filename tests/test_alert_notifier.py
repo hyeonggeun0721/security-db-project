@@ -77,6 +77,12 @@ def test_payload_is_one_embed_within_2000_chars():
     assert an._discord_payload("✅ 복구됨", "x")["embeds"][0]["color"] == 0x3BA55D
 
 
+def test_admin_login_colours():
+    """3-4A: 평소 관리자 로그인은 파랑, 제목에 '복구' 가 있어도 복구 코드 로그인은 빨강."""
+    c = lambda t, lv: an._discord_payload(t, "x", level=lv)["embeds"][0]["color"]  # noqa: E731
+    assert c("관리자 로그인", "info") == 0x3B82F6 and c("관리자 로그인 — 복구 코드", "alert") == 0xD64045 and c("아무 알림", None) == 0xD64045
+
+
 def test_sends_once_on_success(monkeypatch, logged):
     h = _hook([204], monkeypatch)
     try:

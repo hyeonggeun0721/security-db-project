@@ -1,0 +1,49 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <!-- 3-4A: 실습 VM(edr-victim) 로그인 로그 수집. VM 은 맥에서만 닿아 맥에서 돈다(DB 컨테이너는 내부망).
+         VM 이 꺼져 있으면 아무 일도 하지 않고 끝난다. 겹쳐 돌지 않게 스크립트가 잠근다. -->
+    <key>Label</key>
+    <string>com.security-db.linuxlog</string>
+
+    <key>ProgramArguments</key>
+    <array>
+        <string>/Users/summer/security_db_project/.venv/bin/python</string>
+        <string>/Users/summer/security_db_project/scripts/collect_linux_log.py</string>
+    </array>
+
+    <!-- 5분마다 + 로그인 시 1회 -->
+    <key>StartInterval</key>
+    <integer>300</integer>
+
+    <key>RunAtLoad</key>
+    <true/>
+
+    <!-- 비밀값은 넣지 않는다 — 파일 경로만(PGPASSFILE, 웹훅 파일). 이 잡 전용 환경이라 셸에 export 하지 않는다 -->
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>PATH</key>
+        <string>/Users/summer/security_db_project/.venv/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+        <key>PGHOST</key>
+        <string>localhost</string>
+        <key>PGPORT</key>
+        <string>5434</string>
+        <key>PGDATABASE</key>
+        <string>security_db</string>
+        <key>PGSSLMODE</key>
+        <string>verify-full</string>
+        <key>PGSSLROOTCERT</key>
+        <string>/Users/summer/security_db_project/deploy/certs/ca.crt</string>
+        <key>PGPASSFILE</key>
+        <string>/Users/summer/security_db_project/secrets/pgpass</string>
+        <key>DISCORD_WEBHOOK_URL_FILE</key>
+        <string>/Users/summer/security_db_project/secrets/discord_webhook_url</string>
+    </dict>
+
+    <key>StandardOutPath</key>
+    <string>/Users/summer/Library/Logs/security-db-linuxlog.out.log</string>
+    <key>StandardErrorPath</key>
+    <string>/Users/summer/Library/Logs/security-db-linuxlog.err.log</string>
+</dict>
+</plist>

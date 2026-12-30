@@ -108,8 +108,10 @@ def next_code(adb, u: U) -> str:
     with adb.cursor() as cur:
         cur.execute("SELECT last_used_step FROM app_user_mfa WHERE user_id = %s", (u.uid,))
         last = cur.fetchone()[0]
-    t = int(time.time() // 30)
-    for s in (t - 1, t, t + 1):
+    # 앞 단계(t-1) 코드는 서버가 볼 때 30초 경계를 넘으면 두 단계 전이 되어 거부된다(12-31 CI 에서 실제로 실패) → 경계가 가까우면 쓰지 않는다
+    now = time.time()
+    t = int(now // 30)
+    for s in ((t - 1, t, t + 1) if now % 30 < 20 else (t, t + 1)):
         if last is None or s > last:
             return security.totp_at(u.secret, s)
     pytest.skip("같은 30초 안에 같은 사용자로 2단계를 너무 많이 함")
@@ -785,7 +787,8 @@ def test_login_secrets_leave_no_trace(env, adb, caplog):
     log = _server_log(adb)
     markers = ("READ COMMITTED", "fn_auth_login_begin($1, $2", "fn_auth_mfa_state($1")
     assert [m for m in markers if m not in log] == [], "로그를 제대로 읽고 있는지"
-    assert any("fn_auth_login_" in q for q in seen), "pg_stat_activity 를 제대로 보고 있는지"
+    # 2 ms 마다 엿보므로 짧은 문장 하나는 놓칠 수 있다(12-31 실제로 실패) → 로그인 계정의 함수 호출이 하나라도 보이면 된다
+    assert any("fn_auth_" in q for q in seen), "pg_stat_activity 를 제대로 보고 있는지"
     db_text = "".join(str(sql1(adb, f"SELECT coalesce(string_agg(t::text, ' '), '') FROM {tb} t")[0])
                       for tb in ("audit_log", "auth_events", "app_auth_attempts", "app_users", "app_user_mfa", "app_sessions", "alert_log"))
     places = {"서버 로그": log, "pg_stat_activity": "\n".join(seen), "DB 표": db_text, "API 로그": caplog.text}

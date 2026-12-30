@@ -86,6 +86,7 @@ JOB_PERIODS = {
     "archive_audit": dt.timedelta(days=1),
     "purge_job_runs": dt.timedelta(days=1),
     "purge_auth_events": dt.timedelta(days=1),   # 2-2B
+    "purge_linux_log": dt.timedelta(days=1),     # 3-4
     "deadline_refresh": dt.timedelta(hours=1),   # 2-4
     "deadline_digest": dt.timedelta(days=1),     # 2-4 (해당 건이 없어도 exit 0)
     "loginwatch": dt.timedelta(minutes=5),       # 2-6 로그인 이상 알림(해당 없으면 exit 0)
@@ -119,6 +120,9 @@ MATCH_PENDING_MAX = dt.timedelta(minutes=30)
 EPSS_MAX_AGE_DAYS = 2
 # 이미지 점검은 7일마다(맥 launchd, 매일 깨어나 확인) — 실패해도 3일은 다시 해 볼 시간
 IMAGE_SCAN_MAX_AGE = dt.timedelta(days=10)
+# 실습 VM 로그 수집(맥 launchd, 5분마다): 세 번 이어서 못 읽으면 고장. VM 이 꺼진 것은 고장이 아니다
+LINUX_LOG_ERROR_FOR = dt.timedelta(minutes=15)
+LINUX_LOG_SILENT = dt.timedelta(minutes=30)      # 시도 자체가 없음 — 수집기가 돌지 않음
 # 깨어난 직후 밀린 잡을 돌릴 시간 — launchd 30분. container 는 catchup.sh(10분 주기)가 밀린 일일 잡을 채우는 시간까지 60분(1-6).
 # 유예 중에도 "실패한 실행"·"기록 없음" 은 그대로 FAIL 이고, 유예가 지나면 오래된 항목도 FAIL 로 알린다.
 WAKE_GRACE = dt.timedelta(minutes=60 if MODE == "container" else 30)
@@ -488,6 +492,43 @@ def check_image_scan(conn, conn_err, now, awake_for=None):
         return _db_fail("image_scan", conn, e)
 
 
+def eval_linux_log(rows, now, awake_for=None):
+    """rows: [(서버, 상태, 이유, 그 상태가 된 때, 마지막 시도, 마지막 성공)]. 한 번도 안 돌았거나 VM 이 꺼져 있으면 SKIP(알리지 않음)."""
+    bad, off, ok = [], [], []
+    for host, status, reason, since, attempt, last_ok in rows:
+        if status == "NEVER":
+            continue
+        if attempt is None or now - attempt > LINUX_LOG_SILENT:
+            bad.append(f"{host}: 수집기가 {fmt_td(now - attempt) + ' 동안' if attempt else ''} 돌지 않음")
+        elif status == "OFF":
+            off.append(host)
+        elif status == "ERROR" and now - since > LINUX_LOG_ERROR_FOR:
+            bad.append(f"{host}: 켜져 있는데 {fmt_td(now - since)} 동안 못 읽음({reason})")
+        elif status == "ERROR":
+            off.append(f"{host}(방금 실패 {reason}, 다시 시도 중)")
+        else:
+            ok.append(f"{host} {fmt_td(now - last_ok)} 전")
+    if bad:
+        msg = "; ".join(bad)
+        if in_wake_grace(awake_for):
+            return CheckResult("linux_log", "SKIP", f"{msg} — 깨어난 지 {fmt_td(awake_for)}, 다음 수집 대기")
+        return CheckResult("linux_log", "FAIL", msg)
+    if ok:
+        return CheckResult("linux_log", "OK", "마지막 수집 " + ", ".join(ok))
+    return CheckResult("linux_log", "SKIP", f"VM 꺼짐 또는 대기: {', '.join(off)}" if off else "로그 수집 기록 없음 — 아직 시작 전")
+
+
+def check_linux_log(conn, conn_err, now, awake_for=None):
+    if conn is None:
+        return CheckResult("linux_log", "FAIL", f"DB 접속 실패: {conn_err}")
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT host, status, status_reason, status_since, last_attempt_at, last_ok_at FROM linux_log_state ORDER BY host")
+            return eval_linux_log(cur.fetchall(), now, awake_for)
+    except Exception as e:
+        return _db_fail("linux_log", conn, e)
+
+
 def check_audit_chain(conn, conn_err):
     if conn is None:
         return CheckResult("audit_chain", "FAIL", f"DB 접속 실패: {conn_err}")
@@ -594,6 +635,7 @@ def run_checks(backup_dir, database, now):
     results.extend(check_freshness(conn, conn_err, jobs, now, awake_for))
     results.append(check_audit_chain(conn, conn_err))
     results.append(check_image_scan(conn, conn_err, now, awake_for))
+    results.append(check_linux_log(conn, conn_err, now, awake_for))
     return results, conn
 
 
