@@ -40,4 +40,19 @@
 {% else %}<p class="empty">볼 수 있는 건이 없습니다.</p>{% endif %}
 </section>
 {% endfor %}
+{% if linux_logs %}
+<section aria-labelledby="h-linux">
+<h2 id="h-linux">리눅스 로그 수집</h2>
+{% for l in linux_logs %}
+<h3>{{ l.host }}{% if l.lab %} <span class="tag">실습</span>{% endif %}</h3>
+<dl class="facts">
+  <dt>상태</dt><dd>{{ label(LOG_STATUS, l.status) }}{% if l.status_since %} · {{ l.status_since|kst }}부터{% endif %}{% if l.status == 'ERROR' %} ({{ l.status_reason }}){% endif %}</dd>
+  <dt>마지막 수집</dt><dd>{{ l.last_ok_at|kst }}{% if l.behind %} · 아직 받을 줄이 더 있음{% endif %}</dd>
+  <dt>시계 차이</dt><dd>{% if l.clock_offset_sec is none %}—{% elif l.clock_off %}<span class="due soon">⚠ 서버 시계가 {{ '%.0f'|format(l.clock_offset_sec|abs) }}초 {{ '느림' if l.clock_offset_sec < 0 else '빠름' }}</span>{% else %}{{ l.clock_offset_sec }}초{% endif %}</dd>
+  <dt>최근 하루</dt><dd>꾸민 것으로 보이는 줄 {{ l.forged_24h }} · 모양이 이상해 버린 줄 {{ l.dropped_24h }}</dd>
+  <dt>빠진 구간</dt><dd>{% if not l.gaps %}없음{% else %}{% for g in l.gaps %}{{ g.from_at|kst }} ~ {{ g.to_at|kst }} (로그가 지워지거나 돌려져 못 받은 줄이 있을 수 있음){% if not loop.last %}<br>{% endif %}{% endfor %}{% endif %}</dd>
+</dl>
+{% endfor %}
+</section>
+{% endif %}
 {% endblock %}

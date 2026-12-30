@@ -1,17 +1,18 @@
 {% extends "base.html" %}
-{% from "_macros.html" import sev, state, kind_tag %}
+{% from "_macros.html" import sev, state, kind_tag, lab_tag %}
 {% from "_actions.html" import actions with context %}
 {% from "_history.html" import history %}
 {% block title %}이벤트 #{{ d.event_id }} · security_db{% endblock %}
 {% block content %}
 {% set c = d.case %}
 <p><a href="/events">← 이벤트 목록</a></p>
-<h1>이벤트 #{{ d.event_id }} {{ sev(d.severity) }} {% if c %}{{ state(c.state) }}{% endif %}{{ kind_tag(d.source_kind) }}</h1>
+<h1>이벤트 #{{ d.event_id }} {{ sev(d.severity) }} {% if c %}{{ state(c.state) }}{% endif %}{{ kind_tag(d.source_kind) }}{{ lab_tag(d) }}</h1>
+{% if d.lab %}<p class="hint"><strong>실습용 서버</strong>에서 실제로 수집한 이벤트입니다. 회사 사고가 아니지만 처리 흐름과 기한은 같습니다.</p>{% endif %}
 {% if d.source_kind == 'EXAMPLE' %}<p class="hint">손으로 적어 넣은 <strong>예시</strong> 이벤트입니다. 실제로 일어나거나 수집한 것이 아니고 처리 기한도 없습니다.</p>
 {% elif d.source_kind == 'SYNTHETIC' %}<p class="hint">생성 스크립트가 만든 <strong>합성</strong> 이벤트입니다. 실제 사건이 아니고 처리 기한도 없습니다.</p>{% endif %}
 <dl class="facts">
   <dt>종류</dt><dd>{{ d.event_type }}</dd>
-  <dt>탐지</dt><dd>{{ d.detected_at|kst }}</dd>
+  <dt>탐지</dt><dd>{{ (d.log.last_at if d.log and d.log.n_lines == 1 else d.detected_at)|kst }}</dd>
   <dt>자산</dt><dd>{{ d.asset_name }} (#{{ d.asset_id }}) · {{ d.department }}{% if asset and asset.ip_address %} · {{ asset.ip_address }}{% endif %}{% if asset %} · 중요도 {{ asset.importance_level }}{% endif %}</dd>
   <dt>담당</dt><dd>{{ c.assignee.display_name if c and c.assignee else '—' }}</dd>
   <dt>기한</dt><dd>{% set dl = c.deadline if c else none %}{% if not dl %}기한 없음{% elif dl.overdue %}<span class="due over">⚠ 초과 · {{ dl.due_at|kst }}</span>{% elif dl.due_soon %}<span class="due soon">⏰ 임박 · {{ dl.due_at|kst }}</span>{% else %}{{ dl.due_at|kst }}{% endif %}{% if dl %} (기준 {{ label(SEVERITY_PLAIN, dl.basis_severity) }}{% if dl.met is not none %} · {{ '기한 안에 종료' if dl.met else '기한 넘겨 종료' }}{% endif %}){% endif %}</dd>
@@ -21,6 +22,27 @@
 <h2>내용</h2>
 <p class="text">{{ d.description or '—' }}</p>
 
+{% set g = d.log %}{% if g %}
+<section aria-labelledby="h-log">
+<h2 id="h-log">근거 로그 <span class="count">{{ g.n_lines }}번</span></h2>
+<p>{{ g.first_at|kst('%Y-%m-%d %H:%M:%S') }}{% if g.first_at != g.last_at %} ~ {{ g.last_at|kst('%Y-%m-%d %H:%M:%S') }}{% endif %} (서버 {{ g.host }} 가 적은 시각)</p>
+{% if g.time_uncertain %}<p class="notice" role="note"><strong>ⓘ 시각 불확실</strong> — 서버가 멈췄거나 다시 켜진 때와 겹칩니다. 실제로는
+{% if g.earliest_at %}{{ g.earliest_at|kst('%Y-%m-%d %H:%M:%S') }}{% else %}?{% endif %} ~ {{ g.latest_at|kst('%Y-%m-%d %H:%M:%S') }} 사이입니다.</p>{% endif %}
+{% if g.parent_event_id %}<p>앞서 이어진 실패: <a href="/events/{{ g.parent_event_id }}">이벤트 #{{ g.parent_event_id }}</a></p>{% endif %}
+{% if g['lines'] %}<div class="scroll"><table>
+  <caption class="sr">근거가 된 로그 줄</caption>
+  <thead><tr><th scope="col">시각(서버)</th><th scope="col">내용</th><th scope="col">계정</th><th scope="col">주소·대상</th></tr></thead>
+  <tbody>
+  {% for l in g['lines'] %}<tr>
+    <td>{{ l.logged_at|kst('%m-%d %H:%M:%S') }}{% if l.time_uncertain %}<br><span class="muted">실제 {% if l.earliest_at %}{{ l.earliest_at|kst('%m-%d %H:%M') }}{% else %}?{% endif %} ~ {{ l.latest_at|kst('%m-%d %H:%M') }}</span>{% endif %}</td>
+    <td>{{ label(LOG_KIND, l.kind) }}{% if not l.counted %} <span class="muted">(참고 — 횟수에 넣지 않음)</span>{% endif %}{% if not l.exe_confirmed %} <span class="tag" title="프로그램이 금방 끝나 경로가 로그에 남지 않음">확인 안 됨</span>{% endif %}</td>
+    <td>{% if l.unknown_user %}<span class="muted">없는 아이디</span>{% else %}{{ l.account or '—' }}{% endif %}</td>
+    <td>{{ [l.addr, ('대상 ' ~ l.target) if l.target else none, ('그룹 ' ~ l.group_name) if l.group_name else none]|select|join(' · ') or '—' }}</td>
+  </tr>{% endfor %}
+  </tbody></table></div>
+{% if g.lines_kept > g['lines']|length %}<p class="hint">줄 {{ g.lines_kept }}개 가운데 마지막 {{ g['lines']|length }}개만 보입니다.</p>{% endif %}
+{% else %}<p class="hint">로그 줄은 보관 기간(90일)이 지나 지웠습니다. 위 시각과 횟수는 남아 있습니다.</p>{% endif %}
+</section>{% endif %}
 {% if blocked %}<div class="notice" role="note"><p><strong>ⓘ 지금 못 하는 것</strong></p><ul>{% for b in blocked %}<li>{{ b }}</li>{% endfor %}</ul></div>{% endif %}
 {% if c %}{{ actions('event', '/events/' ~ d.event_id ~ '/act', c, d.allowed_actions or [], keep, request_id, assignable) }}{% endif %}
 {{ history(d.history, d.responses) }}

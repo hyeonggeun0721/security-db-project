@@ -236,7 +236,7 @@ def job(scratch_db, monkeypatch):
     from conftest import SCRATCH_DB, _connect
     sent, ok = [], {"v": ["fake"]}
 
-    def fake_notify(title, message, subtitle=None, url=None):
+    def fake_notify(title, message, subtitle=None, url=None, level=None):
         sent.append((title, message, subtitle))
         return ok["v"]
 

@@ -89,6 +89,7 @@ SERVICE_ROLES = [
     "svc_deadline",      # V055 처리 기한 잡(위험 수용 만료·요약 알림)
     "svc_loginwatch",    # V059 로그인 이상 알림(함수 2개만)
     "svc_image_scan",    # V063 이미지 점검 가져오기(함수 1개만)
+    "svc_linux_log",     # V067 실습 VM 로그인 로그 가져오기(함수 3개만)
 ]
 
 DB_NAME = os.environ.get("PGDATABASE", "security_db")

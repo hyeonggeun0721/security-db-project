@@ -166,9 +166,12 @@ def asset_vulnerabilities(asset_id: int, request: Request, s: Session = Depends(
 
 _EVENT_FROM = ("security_events e JOIN assets a ON a.asset_id = e.asset_id "
                "JOIN data_sources ds ON ds.source_code = e.source_code "
-               "LEFT JOIN event_cases c ON c.event_id = e.event_id")
+               "LEFT JOIN event_cases c ON c.event_id = e.event_id "
+               "LEFT JOIN linux_auth_events le ON le.event_id = e.event_id")
 _EVENT_SELECT = ("SELECT e.event_id, e.asset_id, a.asset_name, a.department, e.vuln_id, e.event_type, e.severity, "
-                 "e.detected_at, e.status, e.description, e.source_code, ds.kind AS source_kind, c.state AS case_state, c.assignee_user_id, c.version AS case_version, "
+                 "e.detected_at, e.status, e.description, e.source_code, ds.kind AS source_kind, "
+                 # 3-4: lab = 실습용 자산(회사 사고가 아님), time_uncertain = 서버 시계가 멈췄거나 바뀌어 시각이 확실하지 않음
+                 "a.is_lab AS lab, coalesce(le.time_uncertain, false) AS time_uncertain, c.state AS case_state, c.assignee_user_id, c.version AS case_version, "
                  # 기한(2-4): 기한이 없는 건은 has_deadline=false, due_at·overdue·due_soon 은 null
                  "c.has_deadline, CASE WHEN c.has_deadline THEN c.due_at END AS due_at, "
                  "CASE WHEN c.has_deadline THEN c.state <> 'CLOSED' AND c.due_at <= now() END AS overdue, "
@@ -270,7 +273,46 @@ def event(event_id: int, request: Request, s: Session = Depends(deps.require_use
         for k in ("case_state", "assignee_user_id", "case_version", *_DEADLINE_COLS):   # 상세는 case.deadline 에
             row.pop(k)
         row.update(routes_cases.case_detail(cur, event_id))
+        row["log"] = _log_evidence(cur, event_id)
     return row
+
+
+LOG_LINES_SHOWN = 200
+
+
+def _log_evidence(cur, event_id: int) -> dict | None:
+    """로그 규칙이 만든 이벤트의 근거(3-4): 언제부터 언제까지, 몇 번, 어떤 줄. 시각은 서버가 적은 원래 값이고 추정 범위는 따로 준다."""
+    cur.execute("SELECT host, rule, parent_event_id, time_uncertain, first_at, last_at, earliest_at, latest_at, n_lines "
+                "FROM linux_auth_events WHERE event_id = %s", (event_id,))
+    log = cur.fetchone()
+    if log is None:
+        return None
+    cur.execute("SELECT count(*) AS n FROM linux_auth_event_lines WHERE event_id = %s", (event_id,))
+    log["lines_kept"] = cur.fetchone()["n"]
+    cur.execute("SELECT * FROM (SELECT l.line_id, l.logged_at, l.received_at, l.earliest_at, l.latest_at, l.time_uncertain, l.kind, l.unknown_user, "
+                "host(l.addr) AS addr, l.account, l.target, l.program, l.group_name, l.exe_confirmed, x.counted "
+                "FROM linux_auth_event_lines x JOIN linux_auth_lines l ON l.line_id = x.line_id WHERE x.event_id = %s "
+                "ORDER BY l.line_id DESC LIMIT %s) t ORDER BY line_id", (event_id, LOG_LINES_SHOWN))
+    log["lines"] = cur.fetchall()
+    return log
+
+
+CLOCK_WARN_SEC = 60
+
+
+@router.get("/linux-logs", summary="리눅스 로그 수집 상태(마지막 수집·꺼짐·실패·빠진 구간·시계 차이)")
+def linux_logs(request: Request, s: Session = Depends(deps.require_user)):
+    with request.app.state.db.api_tx(s.token) as cur:
+        cur.execute("SELECT s.host, g.asset_id, g.is_lab AS lab, s.status, s.status_reason, s.status_since, s.last_attempt_at, s.last_ok_at, "
+                    "s.started_at, s.behind, s.clock_offset_sec, abs(s.clock_offset_sec) > %s AS clock_off, "
+                    "(SELECT coalesce(sum(c.n_forged), 0) FROM linux_log_collections c WHERE c.host = s.host AND c.received_at > now() - interval '1 day') AS forged_24h, "
+                    "(SELECT coalesce(sum(c.n_dropped), 0) FROM linux_log_collections c WHERE c.host = s.host AND c.received_at > now() - interval '1 day') AS dropped_24h "
+                    "FROM linux_log_state s JOIN linux_log_sources g ON g.host = s.host ORDER BY s.host", (CLOCK_WARN_SEC,))
+        items = cur.fetchall()
+        for i in items:
+            cur.execute("SELECT detected_at, from_at, to_at, reason FROM linux_log_gaps WHERE host = %s ORDER BY gap_id DESC LIMIT 5", (i["host"],))
+            i["gaps"] = cur.fetchall()
+    return {"items": items}
 
 
 @router.get("/vulnerabilities", summary="취약점 기준 정보(+ 내가 볼 수 있는 자산 중 열린 수)")

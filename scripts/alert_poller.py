@@ -41,6 +41,7 @@ DB_NAME = os.environ.get("PGDATABASE", "security_db")
 # 잡 전용 최소권한 role(V039). 없으면 libpq 기본(PGUSER/OS 사용자) — 비밀번호는 PGPASSFILE(secrets/pgpass)
 DB_USER = os.environ.get("ALERTPOLL_DB_USER") or None
 INCLUDE_SIM = os.environ.get("ALERT_INCLUDE_SIM", "1").strip() not in ("0", "false", "no", "")
+LINUX_LOG_DAYS = 3        # 리눅스 로그 이벤트(3-4)는 들어온 때부터 이만큼. 탐지 시각은 느린 VM 시계라 "최근 2시간"에서 빠질 수 있다
 KIND_TAG = {"COLLECTED": "", "EXAMPLE": "[예시]", "SYNTHETIC": "[합성]"}   # V061 출처 종류 → 알림 표시
 
 
@@ -65,24 +66,27 @@ def check_events(cur, window_hours, dry_run):
     cur.execute(
         """
         SELECT e.event_id, e.event_type, e.severity, e.detected_at, e.status,
-               coalesce(e.description,'') AS descr, a.asset_name, s.kind
+               coalesce(e.description,'') AS descr, a.asset_name, s.kind, a.is_lab, coalesce(l.time_uncertain, false)
         FROM security_events e
         JOIN assets a ON a.asset_id = e.asset_id
         JOIN data_sources s ON s.source_code = e.source_code
+        LEFT JOIN linux_auth_events l ON l.event_id = e.event_id
         WHERE e.severity = 'CRITICAL'
-          AND e.detected_at >= now() - (%s || ' hours')::interval
+          AND (e.detected_at >= now() - (%s || ' hours')::interval
+               OR (l.rule = 'SSH_SUCCESS' AND e.ingested_at >= now() - make_interval(days => %s)))
           AND NOT EXISTS (SELECT 1 FROM alert_log al
                           WHERE al.alert_type='CRITICAL_EVENT' AND al.ref_key = e.event_id::text)
         ORDER BY e.detected_at
-        """, (window_hours,))
+        """, (window_hours, LINUX_LOG_DAYS))
     rows = cur.fetchall()
     sent = skipped = 0
-    for eid, etype, sev, det, status, descr, asset, kind in rows:
+    for eid, etype, sev, det, status, descr, asset, kind, lab, uncertain in rows:
         is_syn = kind == "SYNTHETIC"
         if kind != "COLLECTED" and not INCLUDE_SIM:
             skipped += 1
             continue
-        tag = KIND_TAG.get(kind, "[출처 확인]")
+        # [실습]·[시각 불확실](3-4): 제목과 본문 모두에 붙인다
+        tag = " ".join(t for t in (KIND_TAG.get(kind, "[출처 확인]"), "[실습]" if lab else "", "[시각 불확실]" if uncertain else "") if t)
         summary = (f"{tag + ' ' if tag else ''}CRITICAL '{etype}' @ {asset} "
                    f"(event #{eid}, {det:%Y-%m-%d %H:%M}, status={status})"
                    + (f" — {descr[:120]}" if descr else ""))
@@ -93,7 +97,8 @@ def check_events(cur, window_hours, dry_run):
         did, ch = _record_and_notify(
             cur, "CRITICAL_EVENT", str(eid), summary, "CRITICAL", is_syn,
             {"event_id": eid, "event_type": etype, "asset": asset,
-             "detected_at": det.isoformat(), "synthetic": is_syn, "kind": kind, "tag": tag}, None)
+             "detected_at": det.isoformat(), "synthetic": is_syn, "kind": kind, "tag": tag,
+             "lab": lab, "time_uncertain": uncertain}, None)
         if did:
             sent += 1
             print(f"  notified: {summary}  -> {','.join(ch) or 'NONE'}")

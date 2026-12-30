@@ -136,7 +136,10 @@ def _secret(var):
     return ""
 
 
-def _discord_payload(title, message, subtitle=None, url=None):
+COLORS = {"alert": 0xD64045, "info": 0x3B82F6, "ok": 0x3BA55D}      # 빨강 · 파랑 · 초록
+
+
+def _discord_payload(title, message, subtitle=None, url=None, level=None):
     """embed 1개. 제목·본문·꼬리말 합이 DISCORD_LIMIT 을 넘지 않게 본문을 자른다. 멘션은 끈다."""
     title = (title or "")[:256]
     footer = (subtitle or "")[:200]
@@ -144,8 +147,9 @@ def _discord_payload(title, message, subtitle=None, url=None):
     desc = message or ""
     if len(desc) > budget:
         desc = desc[:max(budget - 1, 0)] + "…"
-    recovered = "복구" in title
-    embed = {"title": title, "description": desc, "color": 0x3BA55D if recovered else 0xD64045}
+    # level 을 주지 않은 옛 호출: 제목에 "복구" 가 있으면 초록(장애 복구). "복구 코드" 로그인은 부르는 쪽이 alert 를 준다
+    color = COLORS[level or ("ok" if "복구" in title else "alert")]
+    embed = {"title": title, "description": desc, "color": color}
     if footer:
         embed["footer"] = {"text": footer}
     if url:
@@ -153,7 +157,7 @@ def _discord_payload(title, message, subtitle=None, url=None):
     return {"embeds": [embed], "allowed_mentions": {"parse": []}}
 
 
-def _discord(title, message, subtitle=None, url=None):
+def _discord(title, message, subtitle=None, url=None, level=None):
     hook = _secret("DISCORD_WEBHOOK_URL")
     if not hook:
         return False
@@ -165,7 +169,7 @@ def _discord(title, message, subtitle=None, url=None):
         import requests
     except ImportError:
         return False
-    payload = _discord_payload(title, message, subtitle, url)
+    payload = _discord_payload(title, message, subtitle, url, level)
     for attempt in range(1, DISCORD_RETRIES + 1):
         wait = DISCORD_BACKOFF * attempt
         try:
@@ -194,8 +198,8 @@ def _now():
     return dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
 
-def notify(title, message, subtitle=None, url=None):
-    """가능한 모든 채널로 알림. 실제 발송에 성공한 채널 이름 리스트 반환."""
+def notify(title, message, subtitle=None, url=None, level=None):
+    """가능한 모든 채널로 알림. 실제 발송에 성공한 채널 이름 리스트 반환. level: alert(빨강) · info(파랑) · ok(초록), Discord 색만 바뀐다."""
     used = []
     if _macos(title, message, subtitle):
         used.append("macos")
@@ -203,7 +207,7 @@ def notify(title, message, subtitle=None, url=None):
         used.append("slack")
     if _email(title, f"{message}" + (f"\n\n{url}" if url else "")):
         used.append("email")
-    if _discord(title, message, subtitle, url):
+    if _discord(title, message, subtitle, url, level):
         used.append("discord")
 
     ts = dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")

@@ -3,6 +3,11 @@
   {%- if k == 'EXAMPLE' %} <span class="tag" title="손으로 적어 넣은 예시 — 실제로 일어나거나 수집한 것이 아님">예시</span>
   {%- elif k == 'SYNTHETIC' %} <span class="tag" title="생성 스크립트가 만든 합성 데이터([SIM])">합성</span>{% endif -%}
 {%- endmacro %}
+{#- 3-4: 실습용 자산의 이벤트 · 시각이 확실하지 않은 이벤트 -#}
+{% macro lab_tag(i) -%}
+  {%- if i.lab %} <span class="tag" title="실습용 서버에서 수집한 것 — 회사 사고가 아님">실습</span>{% endif -%}
+  {%- if i.time_uncertain %} <span class="tag warn" title="서버 시계가 멈췄거나 바뀐 때와 겹쳐 시각을 확실히 알 수 없음">시각 불확실</span>{% endif -%}
+{%- endmacro %}
 {#- 데이터 종류 고르기(링크). url(k) 는 지금 조건에 kind 만 바꾼 주소 -#}
 {% macro kind_bar(kind, kinds, url) %}
 <p class="hint kinds">데이터 종류:
@@ -36,7 +41,7 @@
   <tbody>
   {% for i in items %}
   <tr>
-    <td><a href="/events/{{ i.event_id }}">#{{ i.event_id }}</a>{{ kind_tag(i.source_kind) }}</td>
+    <td><a href="/events/{{ i.event_id }}">#{{ i.event_id }}</a>{{ kind_tag(i.source_kind) }}{{ lab_tag(i) }}</td>
     <td>{{ sev(i.severity) }}</td>
     <td>{{ state(i.case_state) }}</td>
     <td>{{ ev_due(i) }}</td>

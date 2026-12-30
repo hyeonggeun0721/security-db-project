@@ -604,4 +604,5 @@ def stats_page(request: Request, s: Session = Depends(views.page_user), kind: Ki
     kind = routes_data.resolve_kind(kind or None, sim)
     data = routes_vulns.stats(request, s, kind=kind, sim=None, days=int(days) if days else None)
     return render(request, "stats.html", {"nav": "stats", "data": data, "kind": kind, "kinds": KIND_LABEL, "days": days or "",
+                                          "linux_logs": routes_data.linux_logs(request, s)["items"],
                                           "states": routes_vulns._STATES})

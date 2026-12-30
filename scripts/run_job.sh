@@ -39,6 +39,8 @@ case "$JOB" in
     purge_job_runs) ROLE=svc_maintenance;  LIMIT=300;  CMD=(psql -X -q -v ON_ERROR_STOP=1 -Atc "SELECT 'purged=' || fn_purge_job_runs()") ;;
     # 인증 기록 1년 + 만료·폐기 30일 지난 세션(2-2B, V050)
     purge_auth_events) ROLE=svc_maintenance; LIMIT=300; CMD=(psql -X -q -v ON_ERROR_STOP=1 -Atc "SELECT 'purged=' || fn_purge_auth_events()") ;;
+    # 리눅스 로그인 로그 90일(3-4, V067). 열린 처리 건의 근거 줄은 남긴다
+    purge_linux_log) ROLE=svc_maintenance; LIMIT=300; CMD=(psql -X -q -v ON_ERROR_STOP=1 -Atc "SELECT 'purged=' || fn_purge_linux_log()") ;;
     # 처리 기한(2-4, V055): 매시 위험 수용 만료·기한 재확인 / 매일 요약 1건(scripts/deadline_job.py)
     deadline_refresh) ROLE=svc_deadline; LIMIT=300; CMD=("$PY" "$S/deadline_job.py" refresh) ;;
     deadline_digest)  ROLE=svc_deadline; LIMIT=300; CMD=("$PY" "$S/deadline_job.py" digest) ;;

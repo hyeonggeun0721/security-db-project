@@ -125,7 +125,7 @@ def _code(adb, uid, secret):
         row = cur.fetchone()
     last = row[0] if row else None
     t = int(time.time() // 30)
-    for s in (t - 1, t, t + 1):
+    for s in ((t - 1, t, t + 1) if time.time() % 30 < 20 else (t, t + 1)):       # 30초 경계에 걸리면 앞 단계 코드는 거부된다
         if last is None or s > last:
             return security.totp_at(secret, s)
     pytest.skip("같은 30초 안에 2단계를 너무 많이 함")

@@ -56,7 +56,9 @@ def run(conn, dry_run=False, send=None):
             continue
         # 관리자 로그인은 시각과 사용자 번호만(사용자 결정) — 기록 번호가 든 ref_key 도 붙이지 않는다
         subtitle = None if a["kind"].startswith("admin_login") else a["ref_key"]
-        channels = send(TITLE.get(a["kind"], "security_db 로그인 이상"), a["summary"], subtitle=subtitle)
+        # 색(3-4A): 평소 관리자 로그인만 파랑. 복구 코드·2단계 새 등록·잠김·실패 몰림은 빨강
+        level = "info" if a["kind"] == "admin_login" else "alert"
+        channels = send(TITLE.get(a["kind"], "security_db 로그인 이상"), a["summary"], subtitle=subtitle, level=level)
         with conn.cursor() as cur:
             cur.execute("SELECT fn_login_alert_mark(%s, %s)", (a["alert_id"], channels))
         conn.commit()

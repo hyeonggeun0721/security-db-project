@@ -6,8 +6,10 @@
 - 실행(run)은 run_job.sh 대신 기록만 하는 가짜 실행기(CATCHUP_RUN_JOB)로 순서·1회·미룸을 본다 — 실제 잡·외부 API 없음.
 - 잠금은 실제 실행 이미지(워커)에서 flock 으로 시험한다(맥에는 flock 이 없다). 네트워크 없이, DB 접속 전 단계만.
 """
+import datetime as dt
 import json
 import os
+import re
 import shutil
 import subprocess
 import textwrap
@@ -22,7 +24,7 @@ ROOT = Path(__file__).resolve().parent.parent
 CATCHUP = ROOT / "scripts" / "catchup.sh"
 WORKER_CRONTAB = ROOT / "deploy" / "worker" / "crontab"
 BACKUP_CRONTAB = ROOT / "deploy" / "backup" / "crontab"
-TARGETS = ("archive_audit", "purge_job_runs", "purge_auth_events", "backup", "auditverify", "nvd_sync", "epss", "nvd_watch",
+TARGETS = ("archive_audit", "purge_job_runs", "purge_auth_events", "purge_linux_log", "backup", "auditverify", "nvd_sync", "epss", "nvd_watch",
            "deadline_digest", "pgbackrest_full", "pgbackrest_diff", "pitr_drill")
 
 # 2026-12-23 수 / 12-26 토 / 12-27 일 / 12-28 월 (KST)
@@ -98,8 +100,8 @@ def test_weekday_schedules_from_backup_crontab(scratch_db):
 
 def test_only_this_containers_crontab_jobs(scratch_db):
     assert set(plan(WORKER_CRONTAB, f"{WED} 12:00+09")) == {
-        "archive_audit", "purge_job_runs", "purge_auth_events", "backup", "auditverify", "nvd_sync", "epss", "nvd_watch",
-        "deadline_digest"}
+        "archive_audit", "purge_job_runs", "purge_auth_events", "purge_linux_log", "backup", "auditverify", "nvd_sync", "epss",
+        "nvd_watch", "deadline_digest"}
     assert set(plan(BACKUP_CRONTAB, f"{WED} 12:00+09")) == {"pgbackrest_full", "pgbackrest_diff", "pitr_drill"}
 
 
@@ -107,7 +109,7 @@ def test_order_backup_first_then_crontab_and_drill_before_full(scratch_db):
     r = subprocess.run(["bash", str(CATCHUP), "plan", str(WORKER_CRONTAB), "--now", f"{WED} 12:00+09"],
                        capture_output=True, text=True, env=_env(), timeout=60)
     assert [ln.split("|")[0] for ln in r.stdout.splitlines()] == [
-        "backup", "archive_audit", "purge_job_runs", "purge_auth_events", "auditverify", "nvd_sync", "epss", "nvd_watch",
+        "backup", "archive_audit", "purge_job_runs", "purge_auth_events", "purge_linux_log", "auditverify", "nvd_sync", "epss", "nvd_watch",
         "deadline_digest"]
     r = subprocess.run(["bash", str(CATCHUP), "plan", str(BACKUP_CRONTAB), "--now", f"{WED} 12:00+09"],
                        capture_output=True, text=True, env=_env(), timeout=60)
@@ -197,7 +199,7 @@ def _run(tmp_path, crontab, now, extra=None):
 def test_run_executes_each_missed_job_once_in_order(jr, tmp_path):
     jr("archive_audit", f"{WED} 03:00+09")
     jobs, lines, _ = _run(tmp_path, WORKER_CRONTAB, f"{WED} 12:00+09")
-    assert jobs == ["backup", "purge_job_runs", "purge_auth_events", "auditverify", "nvd_sync", "epss", "nvd_watch", "deadline_digest"]
+    assert jobs == ["backup", "purge_job_runs", "purge_auth_events", "purge_linux_log", "auditverify", "nvd_sync", "epss", "nvd_watch", "deadline_digest"]
     assert all(ln.split()[1] == "catchup" for ln in lines)          # run_job.sh 에 밀린 실행임을 알린다
     assert lines[0].endswith(f"{WED} 03:30")
 
@@ -212,7 +214,7 @@ def test_run_skips_full_covered_diff(jr, tmp_path):
 
 def test_run_defers_external_jobs_without_network(jr, tmp_path):
     jobs, _, out = _run(tmp_path, WORKER_CRONTAB, f"{WED} 12:00+09", {"CATCHUP_NETCHECK_CMD": "false"})
-    assert jobs == ["backup", "archive_audit", "purge_job_runs", "purge_auth_events", "auditverify"]
+    assert jobs == ["backup", "archive_audit", "purge_job_runs", "purge_auth_events", "purge_linux_log", "auditverify"]
     assert out.count("접속 안 됨") == 4                                            # nvd_sync·epss·nvd_watch·deadline_digest
 
 
@@ -227,6 +229,30 @@ def test_crontab_is_the_only_source_of_times():
         text = f.read_text()
         for hhmm in ("03:30", "04:30", "05:15", "02:00", "01:20", "09:00"):
             assert hhmm not in text, f"{f.name} 에 {hhmm}"
+
+
+def _crontab_jobs():
+    """{잡: 하루 이상 주기인가} — 분·시가 모두 숫자로 정해진 줄이 일일·주간 잡이다."""
+    out = {}
+    for f in (WORKER_CRONTAB, BACKUP_CRONTAB):
+        for line in f.read_text().splitlines():
+            p = line.split()
+            if not line.lstrip().startswith("#") and len(p) >= 7 and p[5].endswith("run_job.sh"):
+                out[p[6]] = p[0].isdigit() and p[1].isdigit()
+    return out
+
+
+def test_daily_jobs_are_in_crontab_healthcheck_and_catchup():
+    """일일·주간 잡은 세 곳에 모두 있어야 한다. catchup 에만 빠지면 맥이 그 시각에 잠든 날마다 채워지지 않아
+    며칠 뒤 헬스체크가 거짓 고장을 알린다(3-4A 의 purge_linux_log 에서 실제로 빠져 있었음)."""
+    import healthcheck as hc
+    daily = {j for j, d in _crontab_jobs().items() if d}
+    watched = {j for j, p in hc.JOB_PERIODS.items() if p >= dt.timedelta(days=1)}
+    text = CATCHUP.read_text()
+    filled = re.search(r'^TARGETS="([^"]+)"', text, re.M)[1].split()
+    assert "purge_linux_log" in daily and "pgbackrest_full" in daily          # 제대로 읽고 있는지
+    assert daily == watched == set(filled) == set(TARGETS)
+    assert len(filled) == len(set(filled))
 
 
 def test_unsupported_schedule_is_rejected(tmp_path):
