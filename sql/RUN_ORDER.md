@@ -840,7 +840,9 @@ bash scripts/scan_images.sh                  # 검사 + 가져오기
 ### 운영 적용 순서 (3-4B)
 1. main CI 확인 → `bash scripts/run_tests.sh` → 백업(pg_dump + pgBackRest) → 운영 덤프로 예행연습(V067).
 2. 되돌리기용으로 지금 api·worker 이미지에 `-pre3-4` 태그를 붙인 뒤 새로 빌드.
-3. `migrate.py up`(V067) → `bootstrap_role_passwords.py` 로 `svc_linux_log` 비밀번호만 만들기 → api·scheduler 재시작. 새 잡 `purge_linux_log` 를 손으로 한 번 돌리고 헬스체크.
+3. `migrate.py up`(V067) → `bootstrap_role_passwords.py` 로 `svc_linux_log` 비밀번호만 만들기 → api·scheduler 재시작.
+   **재시작 직후 바로** `docker compose exec -u app scheduler /app/scripts/run_job.sh purge_linux_log` → 그다음 `… run_job.sh healthcheck`.
+   순서를 지킨다: `purge_linux_log` 는 실행 기록이 하나도 없어 헬스체크(30분마다)가 먼저 돌면 실패로 알린다.
 4. VM 을 켜고 `python3 scripts/collect_linux_log.py --dry-run`(건수만) → 건수가 이상 없으면 한 번 실제로 → 두 번째 실행에서 이벤트 0건·저장 0줄 근처인지.
 5. 규칙마다 사용자가 직접 해 보기(지시서 3-4B) → VM 을 끄고 OFF·SKIP 확인.
 6. `cp scripts/com.security-db.linuxlog.plist ~/Library/LaunchAgents/ && launchctl load ~/Library/LaunchAgents/com.security-db.linuxlog.plist`
