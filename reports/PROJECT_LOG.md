@@ -9,7 +9,7 @@
 
 ## 현재 상태
 
-_최종 갱신: 2026-12-31 15:19 KST — **웹 화면 개편: 코드·맥 전체 시험까지 끝, 운영 적용 대기(사용자 승인 필요, DB 변경 없음 — api 이미지만 새로 빌드)**. **3-4B 모두 끝**: V067·리눅스 로그 5분 자동 수집(12:40), 공격 실습 이벤트 6건 모두 사용자가 종료, **설정 폴더 연결·백업 전용 이미지·깨어 있던 시간 판정도 운영에 적용(14:44)**. 웹 화면 개편을 빼면 저장소와 운영이 같다. 3-5 는 시작하지 않음_
+_최종 갱신: 2027-01-01 02:15 KST — **웹 화면 개편 운영 적용(02:14, api 만 교체, DB 변경 없음)**. **3-4B 모두 끝**: V067·리눅스 로그 5분 자동 수집(12:40), 공격 실습 이벤트 6건 모두 사용자가 종료, **설정 폴더 연결·백업 전용 이미지·깨어 있던 시간 판정도 운영에 적용(14:44)**. 저장소와 운영이 같다. 3-5 는 시작하지 않음_
 
 ### 1. 위치 · 환경
 - 경로 **`~/security_db_project/`**. GitHub **공개(PUBLIC)** 저장소 `origin` → `github.com/hyeonggeun0721/security-db-project`. 비밀번호·키·인증서·덤프는 절대 커밋 금지(`.gitignore`: `.env*`, `secrets/`, `deploy/certs/`, `db_backups/`, `logs/`, `*.dump`, `reports/private/` 등). 매 라운드 commit + push.
@@ -19,9 +19,9 @@ _최종 갱신: 2026-12-31 15:19 KST — **웹 화면 개편: 코드·맥 전체
   | `db` (`security-db-postgres`) | 자체 `security-db/postgres:15.20-pgvector0.8.0-pgbackrest2.60.2-3-2c`(gosu 대신 setpriv 스크립트, supercronic 직접 빌드) | **PostgreSQL 15.20** + **pgvector 0.8.0**, `127.0.0.1:5434`, WAL 보관 |
   | `scheduler` | `security-db/worker:3-2c` (python 3.11, supercronic 직접 빌드, setuptools·wheel 없음) | 잡 16개(3-4 `purge_linux_log` 더함) + 밀린 잡 확인, 비root(uid 10001). 12-31 14:44 다시 만듦(같은 태그, 새 빌드) |
   | `backup` | `security-db-backup:3-4`(DB 이미지 + 스크립트·crontab, 12-31 14:44) | pgBackRest, 네트워크 없음, pgdata 읽기 전용 |
-  | `api` (`security-db-api`) | `security-db/api:2-2` (python 3.11-slim, 해시 검증 lock, setuptools·wheel 없음) | FastAPI 웹 화면 + JSON, **`https://localhost:8443`**, `python -m app.serve`(받기 시한 10초·처리 중 요청 64개·해시 경로 16개), uid 10001·읽기 전용 FS·cap_drop ALL. DB 가 비밀번호·2단계를 직접 확인(V065). 12-31 12:40 3-4 이미지로 다시 만듦(같은 태그, 새 빌드). **앱 사용자 4명(활성 3·비활성 1, 모두 사용자가 만든 계정 — 손대지 않음)** |
+  | `api` (`security-db-api`) | `security-db/api:2-2` (python 3.11-slim, 해시 검증 lock, setuptools·wheel 없음) | FastAPI 웹 화면 + JSON, **`https://localhost:8443`**, `python -m app.serve`(받기 시한 10초·처리 중 요청 64개·해시 경로 16개), uid 10001·읽기 전용 FS·cap_drop ALL. DB 가 비밀번호·2단계를 직접 확인(V065). 01-01 02:14 웹 화면 개편 이미지로 다시 만듦(같은 태그, 새 빌드). **앱 사용자 4명(활성 3·비활성 1, 모두 사용자가 만든 계정 — 손대지 않음)** |
   | `dashboard` | `security-db/worker:3-2c` | Streamlit, **평소 꺼 둠**(profile `dashboard`, 2-6B). 켜면 `127.0.0.1:8501`, 8시간 뒤 스스로 멈춤 |
-- 되돌리기용 옛 이미지 태그(지우지 않음): `security-db/postgres:…pgbackrest2.60.2-pre3-2c` · `security-db/worker:2-2-pre3-2c`(「이미지 고치기 (3-2C-2)」), **`security-db/api:2-2-pre3-4` · `security-db/worker:3-2c-pre3-4`**(3-4 직전) · **`security-db/worker:3-2c-pre3-4b`**(12-31 14:44 직전) · **`security-db/api:2-2-pre3-3` · `security-db/worker:3-2c-pre3-3`**(3-3 직전, 「로그인 구조 (3-3)」 되돌리기 — V065 는 거꾸로 못 돌리므로 적용 직전 덤프 `security_db_20261230_011536.dump` 와 함께).
+- 되돌리기용 옛 이미지 태그(지우지 않음): **`security-db/api:2-2-pre-redesign`**(01-01 화면 개편 직전 — `docker tag` 로 `2-2` 에 되돌린 뒤 `docker compose up -d --no-deps api`) · `security-db/postgres:…pgbackrest2.60.2-pre3-2c` · `security-db/worker:2-2-pre3-2c`(「이미지 고치기 (3-2C-2)」), **`security-db/api:2-2-pre3-4` · `security-db/worker:3-2c-pre3-4`**(3-4 직전) · **`security-db/worker:3-2c-pre3-4b`**(12-31 14:44 직전) · **`security-db/api:2-2-pre3-3` · `security-db/worker:3-2c-pre3-3`**(3-3 직전, 「로그인 구조 (3-3)」 되돌리기 — V065 는 거꾸로 못 돌리므로 적용 직전 덤프 `security_db_20261230_011536.dump` 와 함께).
 - 대시보드 켜기 `docker compose --profile dashboard up -d dashboard` · 끄기 `docker compose --profile dashboard stop dashboard`.
 - 맥 launchd: **바깥 감시 `com.security-db.dockerwatch`**(5분, 알림만) + **이미지 점검 `com.security-db.imagescan`**(3-2B, 매일 12:40 깨어나 마지막 성공이 7일 지났을 때만 Trivy 검사·가져오기). 첫 자동 검사는 2027-01-05 12:40. + **리눅스 로그 수집 `com.security-db.linuxlog`**(3-4B, 5분, 저장소의 스크립트를 바로 실행하므로 고치면 바로 운영에 적용됨). 옛 launchd 7종은 `~/Library/LaunchAgents/disabled_security_db/`(지우지 않음).
 - **Homebrew PostgreSQL 15.20(5432)**: 같은 서버에 다른 DB 가 있어 계속 돈다. 이 프로젝트의 `security_db` 는 `default_transaction_read_only=on` 으로 잠금(되돌리기용).
@@ -80,7 +80,7 @@ _최종 갱신: 2026-12-31 15:19 KST — **웹 화면 개편: 코드·맥 전체
 
 ### 5. 테스트 · CI
 - pytest **945개**(`run_tests.sh`, 12-31 맥 전체 통과). 화면 개편 추가: `test_api_web_redesign.py`, 브라우저 찾기·이벤트 묶음 1개. 3-3A 추가: `test_auth_verify_db.py`(svc_auth 공격 목표 1~5)·`test_auth_upgrade.py`(V064 → V065 옮기기), 비밀값 흔적 찾기, V066 알림. 3-2C-2 추가: `test_image_build.py`(5개). 3-2C-1 추가: `test_image_target_db.py`·`test_api_vuln_bulk.py`, 브라우저 묶음 배정 1개, 가져오기 경로 1개 — 실제 브라우저(Playwright Chromium) 시험 포함. 3-2A 추가: `test_example_vulns_db.py`·`test_image_scan_db.py`·`test_image_scan_scripts.py`·`test_api_image_scan.py`. 시험의 '수집' 이벤트는 시험 DB 에만 있는 출처 `pytest_collected`(conftest)로 넣는다.
-- CI(`migrate-check.yml`, 매 push): DB·워커·API 이미지 빌드 → pip-audit(API 실패 처리, 워커 경고) → 빈 DB 에 V001~최신 → `미적용 0 · drift 0` → API 컨테이너 스모크 → pytest. 최근 성공 run 52563086466(`02c4c8d`, 3-3B) — 804 passed, V001~V066 재현 66·0·0, API 스모크 통과.
+- CI(`migrate-check.yml`, 매 push): DB·워커·API 이미지 빌드 → pip-audit(API 실패 처리, 워커 경고) → 빈 DB 에 V001~최신 → `미적용 0 · drift 0` → API 컨테이너 스모크 → pytest. 최근 성공 run 53004782780(`24692dd`, 화면 개편) — 945 passed, V001~V067 재현 67·0·0.
 - CI·pytest 가 대신하지 않는 검증: `RUN_ORDER.md` 「CI 에서 빠지는 검증」.
 - 시험 스크립트 두 개: 맥 `scripts/run_tests.sh`(db-test 컨테이너, 전체) · 클라우드 `scripts/cloud_test.sh`(Docker 없이 PG 16, 브라우저·Docker 시험 제외, 맥에서는 종료 코드 2). 작업 규칙은 루트 `CLAUDE.md`.
 
@@ -187,6 +187,17 @@ _최종 갱신: 2026-12-31 15:19 KST — **웹 화면 개편: 코드·맥 전체
 ---
 
 ## 히스토리
+
+### 2027-01-01 02:15 KST — 웹 화면 개편 운영 적용
+
+사용자 승인("적용할게") 뒤 main 커밋·push → CI → 백업 → api 교체 → 헬스체크 순서로 했다. DB 변경이 없어 운영 덤프 예행연습은 하지 않았다. 별도 작업 폴더·브랜치는 만들지 않았다.
+
+- CI run 53004782780(`24692dd`) 성공: 945 passed, 마이그레이션 재현 67·0·0. 아래 항목에서 못 봤던 좁은 화면 간격 한 줄은 브라우저 시험 6개를 다시 돌려 사진으로 확인.
+- 새 이미지 안의 앱 파일이 저장소와 같음(sha256). 옛 이미지는 `security-db/api:2-2-pre-redesign` 으로 남김.
+- 백업 `security_db_20270101_021421.dump`(32,302,832 bytes, 끝까지 읽힘).
+- api 만 교체(02:14:38 시작, 02:14:45 healthy 확인): `/healthz`·`/login` 200, 로그인 전 `/todo` 는 로그인 화면으로, 새 `app.css` 가 저장소와 같음, CSP 그대로, 로그 오류 0. 헬스체크 9개 모두 OK.
+
+**확인하지 못한 것**: 운영에서 로그인한 뒤의 화면(운영 계정을 쓰지 않음 — 사용자가 확인), Safari·Firefox.
 
 ### 2026-12-31 15:19 KST — 웹 화면 개편(왼쪽 메뉴·찾기·이벤트 묶음 처리·바로 하기) — 운영 적용 전
 
