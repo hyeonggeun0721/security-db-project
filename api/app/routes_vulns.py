@@ -172,12 +172,15 @@ _AV_JOIN = "LEFT JOIN asset_vulnerabilities av ON av.asset_id = c.asset_id AND a
 PROGRAM_SQL = "CASE WHEN f.target_pending THEN '?' ELSE nullif(regexp_replace(f.pkg_target, '^.*/', ''), '') END"
 _PROGRAMS = ("(SELECT string_agg(DISTINCT " + PROGRAM_SQL + ", ', ') FROM image_findings f "
              "WHERE f.asset_id = c.asset_id AND f.vuln_id = c.vuln_id) AS programs")
+# 화면 개편: 목록에서 무엇의 취약점인지 보이게 패키지 이름도(이미지 점검에서 온 건만, 그 밖은 NULL)
+_PACKAGES = ("(SELECT string_agg(DISTINCT f.pkg_name, ', ') FROM image_findings f "
+             "WHERE f.asset_id = c.asset_id AND f.vuln_id = c.vuln_id) AS packages")
 # 3-2C: 그 자산의 마지막 점검에 나왔는가(seen) · 안 나왔는가(gone) · 점검 결과가 아님(NULL, 예시 등). 같은 도구의 더 나중 점검이 있으면 gone
 LAST_SCAN = ("CASE WHEN av.scan_run_id IS NULL THEN NULL "
              "WHEN fn_vcase_missing_since(c.asset_id, av.scan_run_id) IS NULL THEN 'seen' ELSE 'gone' END")
 _LIST_SELECT = ("SELECT c.asset_id, a.asset_name, a.department, c.vuln_id, v.cve_id, v.finding_ref, v.source, v.severity, "
                 "c.state, c.assignee_user_id, c.due_date, fn_vuln_due_end(c.due_date) AS due_at, c.due_tier, c.due_epss_bump, "
-                "c.accepted_until, c.legacy, c.version, c.last_seen_at, c.review_kind, " + _PROGRAMS + ", " + LAST_SCAN + " AS last_scan, "
+                "c.accepted_until, c.legacy, c.version, c.last_seen_at, c.review_kind, left(v.description, 200) AS summary, " + _PACKAGES + ", " + _PROGRAMS + ", " + LAST_SCAN + " AS last_scan, "
                 + _VKIND_SQL + ", " + _DUE_SQL + " FROM " + _LIST_FROM)
 
 
@@ -208,6 +211,7 @@ def vuln_cases(request: Request, s: Session = Depends(deps.require_user),
                asset_id: int | None = Query(None, ge=1),
                department: str | None = Query(None, max_length=50),
                program: str | None = Query(None, max_length=100, description="이미지 안 프로그램 이름(예: gosu) — 그 프로그램의 패키지가 걸린 건만"),
+               q: str | None = Query(None, max_length=100, description="글자 찾기: CVE·점검 번호 · 설명 · 자산 이름 · 패키지 · 프로그램"),
                last_scan: Literal["seen", "gone"] | None = Query(None, description="seen(마지막 점검에 나옴) · gone(안 나옴)"),
                page: int = Query(1, ge=1, le=10_000), page_size: int = Query(50, ge=1, le=MAX_PAGE_SIZE)):
     where, args = [], []
@@ -215,6 +219,14 @@ def vuln_cases(request: Request, s: Session = Depends(deps.require_user),
         where.append(f"EXISTS (SELECT 1 FROM image_findings f WHERE f.asset_id = c.asset_id AND f.vuln_id = c.vuln_id "
                      f"AND {PROGRAM_SQL} = %s)")
         args.append(program)
+    q = (q or "").strip()
+    if q:
+        cols = ["v.cve_id", "v.finding_ref", "v.description", "a.asset_name"]
+        where.append("(" + " OR ".join([
+            "c.vuln_id::text = %s", *(f"{c} ILIKE %s" for c in cols),
+            f"EXISTS (SELECT 1 FROM image_findings f WHERE f.asset_id = c.asset_id AND f.vuln_id = c.vuln_id "
+            f"AND (f.pkg_name ILIKE %s OR {PROGRAM_SQL} ILIKE %s))"]) + ")")
+        args += [q.lstrip("#"), *[routes_data.like(q)] * (len(cols) + 2)]
     if last_scan is not None:
         where.append(f"({LAST_SCAN}) = %s")
         args.append(last_scan)

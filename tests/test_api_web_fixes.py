@@ -44,9 +44,9 @@ def list_total(html: str) -> int:
 def tiles(html: str) -> list[tuple[str, int, str, int, str]]:
     """할 일 숫자 칸: (제목, 이벤트 수, 이벤트 링크, 취약점 수, 취약점 링크)."""
     out = []
-    for m in re.finditer(r'<li><span><strong>(\d+)</strong> ([^<]+)</span>\s*<span class="split">'
+    for m in re.finditer(r'<(?:a|span) class="tile-main"[^>]*><span>([^<]+)</span> <strong>(\d+)</strong></(?:a|span)>\s*<span class="split">'
                          r'<a href="([^"]+)">이벤트 (\d+)</a> · <a href="([^"]+)">취약점 (\d+)</a>', html):
-        total, title, ev_link, ev_n, vu_link, vu_n = m.groups()
+        title, total, ev_link, ev_n, vu_link, vu_n = m.groups()
         assert int(total) == int(ev_n) + int(vu_n), title
         out.append((title, int(ev_n), htmllib.unescape(ev_link), int(vu_n), htmllib.unescape(vu_link)))
     return out
@@ -153,13 +153,13 @@ def test_assigned_sim_event_visible_in_my_todo(env, adb, people):
     us, cs = people
     an1, dept, an2 = cs["an1"], cs["dept"], cs["an2"]
     sim = _sim_event(adb, sev="HIGH")
-    before = tiles(page(dept, "/todo"))[0]
+    before = next(x for x in tiles(page(dept, "/todo")) if x[0] == "내 담당")
     submit(an1, f"/events/{sim}/act", ev_act(an1, sim, "ASSIGN", assignee_user_id=us["dept"].uid))
     t = page(dept, "/todo")                                     # 기본(실제만) 화면
     mine = section(t, "h-mine")
     assert f'href="/events/{sim}"' in mine and "합성</span>" in mine
-    after = tiles(t)[0]
-    assert after[0] == "내 담당" and after[1] == before[1] + 1
+    after = next(x for x in tiles(t) if x[0] == "내 담당")
+    assert after[1] == before[1] + 1
     assert "내 담당는" not in t and "종류와 관계없이 늘 보입니다" in t
     # 부서 담당자가 처리 → 완료 요청 → 다른 분석가의 '내가 종료할 확인 대기'에 합성이어도 보인다
     submit(dept, f"/events/{sim}/act", ev_act(dept, sim, "START"))
@@ -212,7 +212,7 @@ def test_no_dangling_dot_and_no_same_state_arrow(env, adb, people):
     with adb.cursor() as cur:
         cur.execute("SELECT event_type FROM security_events WHERE event_id = %s", (eid,))
         et = cur.fetchone()[0]
-    assert f'<td class="desc">{et} · </td>' not in lst
+    assert f'<td class="desc">{et}<br>' in lst and f'<td class="desc">{et} · <' not in lst
     for a in ("CLAIM", "START"):
         submit(an1, f"/events/{eid}/act", ev_act(an1, eid, a))
     submit(an1, f"/events/{eid}/act", ev_act(an1, eid, "RESPOND", action_taken="x", request_id=str(uuid.uuid4())))

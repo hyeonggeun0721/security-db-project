@@ -1,7 +1,7 @@
 {% extends "base.html" %}
 {% block title %}묶음 처리 결과 · security_db{% endblock %}
 {% block content %}
-<h1>묶음 처리 결과 — {{ {'ASSIGN': '배정', 'START': '조치 시작', 'RESPOND': '조치 등록', 'REQUEST_REVIEW': '완료 요청', 'CLOSE': '종료'}.get(action, action) }}</h1>
+<h1>묶음 처리 결과 — {{ label(ACTION, action) }}</h1>
 {% if not error %}
 <p class="ok" role="status">✓ {{ ok_items|length }}건 처리했습니다.{% if failed %} {{ failed|length }}건은 하지 못했습니다.{% endif %}{% if excluded %} {{ excluded|length }}건은 뺐습니다.{% endif %}</p>
 {% if failed %}<h2>하지 못한 건 {{ failed|length }}개</h2>

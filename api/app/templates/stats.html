@@ -16,7 +16,7 @@
 <h2 id="h-{{ key }}">{{ title }}</h2>
 <ul class="tiles">
   <li><span><strong>{{ x.overdue }}</strong> ⚠ 기한 초과</span></li>
-  <li><span><strong>{{ x.due_soon }}</strong> ⏰ 임박(24시간)</span></li>
+  <li><span><strong>{{ x.due_soon }}</strong> ◷ 임박(24시간)</span></li>
   <li><span><strong>{% if x.compliance.rate is not none %}{{ '%.1f'|format(x.compliance.rate * 100) }}%{% else %}—{% endif %}</strong> 기한 준수율 ({{ x.compliance.on_time }}/{{ x.compliance.closed_with_deadline }})</span></li>
 </ul>
 <table class="bars">

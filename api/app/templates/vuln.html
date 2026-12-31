@@ -1,6 +1,6 @@
 {% extends "base.html" %}
 {% from "_macros.html" import sev, state, kind_tag %}
-{% from "_actions.html" import actions with context %}
+{% from "_actions.html" import actions, steps with context %}
 {% from "_history.html" import history %}
 {% block title %}취약점 {{ d.cve_id or d.finding_ref or d.vuln_id }} · security_db{% endblock %}
 {% block content %}
@@ -8,31 +8,40 @@
 <p><a href="/vulns">← 취약점 목록</a></p>
 <h1>{{ d.cve_id or d.finding_ref or ('취약점 #' ~ d.vuln_id) }} {{ sev(d.severity) }} {{ state(c.state) }}{{ kind_tag(d.source_kind) }}</h1>
 {% if d.source_kind == 'EXAMPLE' %}<p class="hint">이 자산에 이 취약점이 있다는 것은 손으로 적은 <strong>예시</strong>입니다(실제 점검 결과 아님). CVE 정보가 실제라는 것과 이 자산에 실제로 있다는 것은 다릅니다.</p>{% endif %}
-<dl class="facts">
-  <dt>자산</dt><dd>{{ d.asset_name }} (#{{ d.asset_id }}) · {{ d.department }}</dd>
-  <dt>출처·점수</dt><dd>{{ d.source or '—' }}{% if d.cvss_score is not none %} · CVSS {{ d.cvss_score }}{% endif %}</dd>
-  <dt>처음 발견</dt><dd>{{ c.first_seen_on|kdate }} · 마지막 확인 {{ d.scan.last_seen_at|kst }}</dd>
-  <dt>담당</dt><dd>{{ c.assignee.display_name if c.assignee else '—' }}</dd>
-  <dt>기한</dt><dd>{% set dl = c.deadline %}{% if c.state == 'CLOSED' %}종료됨{% elif not dl %}기한 없음{% elif dl.overdue %}<span class="due over">⚠ 초과 · {{ dl.due_date|kdate }}</span>{% elif dl.due_soon %}<span class="due soon">⏰ 임박 · {{ dl.due_date|kdate }}</span>{% else %}{{ dl.due_date|kdate }}{% endif %}{% if dl %} ({{ dl.period_days }}일, 기준 {{ label(SEVERITY_PLAIN, dl.basis_severity) }}{% if dl.epss_bump %}, EPSS 높아 한 단계 앞당김{% endif %}{% if dl.met is not none %} · {{ '기한 안에 종료' if dl.met else '기한 넘겨 종료' }}{% endif %}){% endif %}</dd>
-  {% if c.state == 'PENDING_REVIEW' %}<dt>확인 대기</dt><dd>{{ label(REVIEW_KIND, c.review_kind) }}{% if c.proposed_reason %} · {{ label(REASON, c.proposed_reason) }}{% endif %}{% if c.proposed_by %} · 제안 {{ c.proposed_by.display_name }}{% endif %}</dd>{% endif %}
-  {% if c.state == 'CLOSED' %}<dt>종료</dt><dd>{{ c.closed_at|kst }} · {{ label(REASON, c.close_reason) }}{% if c.accepted_until %} · 위험 수용 {{ c.accepted_until|kdate }}까지(지나면 자동으로 다시 열림){% endif %}{% if c.closed_by %} · {{ c.closed_by.display_name }}{% endif %}</dd>{% endif %}
-  {% if d.scan.not_in_later_scan_since %}<dt>참고</dt><dd>{{ d.scan.not_in_later_scan_since|kst }} 이후 점검에서 보이지 않음(자동으로 닫지 않음)</dd>{% endif %}
-</dl>
+<div class="detail">
+<section class="panel pad info">
 <h2>설명</h2>
 <p class="text">{{ d.description or '—' }}</p>
 {% if d.observed_detail %}<h2>관측 내용</h2><p class="text">{{ d.observed_detail }}</p>{% endif %}
 {% if d.remediation %}<h2>조치 방법</h2><p class="text">{{ d.remediation }}</p>{% endif %}
-
-{% if d.packages %}<h2>영향받는 패키지</h2>
+<dl class="facts">
+  <dt>자산</dt><dd>{{ d.asset_name }} (#{{ d.asset_id }}) · {{ d.department }}</dd>
+  <dt>출처·점수</dt><dd>{{ d.source or '—' }}{% if d.cvss_score is not none %} · CVSS {{ d.cvss_score }}{% endif %}</dd>
+  <dt>처음 발견</dt><dd>{{ c.first_seen_on|kdate }} · 마지막 확인 {{ d.scan.last_seen_at|kst }}</dd>
+</dl>
+</section>
+<aside id="act" class="panel pad act" aria-label="처리">
+{{ steps(c.state, d.history) }}
+<dl class="facts">
+  <dt>담당</dt><dd>{{ c.assignee.display_name if c.assignee else '—' }}</dd>
+  <dt>기한</dt><dd>{% set dl = c.deadline %}{% if c.state == 'CLOSED' %}종료됨{% elif not dl %}기한 없음{% elif dl.overdue %}<span class="due over">⚠ 초과 · {{ dl.due_date|kdate }}</span>{% elif dl.due_soon %}<span class="due soon">◷ 임박 · {{ dl.due_date|kdate }}</span>{% else %}{{ dl.due_date|kdate }}{% endif %}{% if dl %} ({{ dl.period_days }}일, 기준 {{ label(SEVERITY_PLAIN, dl.basis_severity) }}{% if dl.epss_bump %}, EPSS 높아 한 단계 앞당김{% endif %}{% if dl.met is not none %} · {{ '기한 안에 종료' if dl.met else '기한 넘겨 종료' }}{% endif %}){% endif %}</dd>
+  {% if c.state == 'PENDING_REVIEW' %}<dt>확인 대기</dt><dd>{{ label(REVIEW_KIND, c.review_kind) }}{% if c.proposed_reason %} · {{ label(REASON, c.proposed_reason) }}{% endif %}{% if c.proposed_by %} · 제안 {{ c.proposed_by.display_name }}{% endif %}</dd>{% endif %}
+  {% if c.state == 'CLOSED' %}<dt>종료</dt><dd>{{ c.closed_at|kst }} · {{ label(REASON, c.close_reason) }}{% if c.accepted_until %} · 위험 수용 {{ c.accepted_until|kdate }}까지(지나면 자동으로 다시 열림){% endif %}{% if c.closed_by %} · {{ c.closed_by.display_name }}{% endif %}</dd>{% endif %}
+  {% if d.scan.not_in_later_scan_since %}<dt>참고</dt><dd>{{ d.scan.not_in_later_scan_since|kst }} 이후 점검에서 보이지 않음(자동으로 닫지 않음)</dd>{% endif %}
+</dl>
+{{ actions('vuln', '/vulns/' ~ d.asset_id ~ '/' ~ d.vuln_id ~ '/act', c, d.allowed_actions or [], keep, request_id, assignable, c.proposed_reason, accept_min, accept_max) }}
+{% if blocked %}<div class="notice" role="note"><p><strong>ⓘ 지금 못 하는 것</strong></p><ul>{% for b in blocked %}<li>{{ b }}</li>{% endfor %}</ul></div>{% endif %}
+</aside>
+<div class="rest">
+{% if d.packages %}<section class="panel pad"><h2>영향받는 패키지</h2>
 <div class="scroll"><table>
   <caption class="sr">영향받는 패키지와 고친 버전</caption>
   <thead><tr><th scope="col">패키지</th><th scope="col">프로그램·위치</th><th scope="col">설치된 버전</th><th scope="col">고친 버전</th><th scope="col">마지막 점검</th></tr></thead>
   <tbody>{% for p in d.packages %}
   <tr><td>{{ p.pkg_name }} <span class="muted">{{ p.pkg_type }}</span></td><td>{% if p.target_pending %}<span class="muted">위치 미확인(다음 점검에서 채움)</span>{% elif p.pkg_target %}<strong>{{ p.program }}</strong><br><span class="muted">{{ p.pkg_target }}</span>{% else %}<span class="muted">OS 패키지</span>{% endif %}</td><td>{{ p.installed_version }}</td><td>{{ p.fixed_version or '아직 없음' }}</td><td>{{ '나옴' if p.in_last_scan else '안 나옴' }}</td></tr>{% endfor %}
   </tbody>
-</table></div>{% endif %}
-
-{% if blocked %}<div class="notice" role="note"><p><strong>ⓘ 지금 못 하는 것</strong></p><ul>{% for b in blocked %}<li>{{ b }}</li>{% endfor %}</ul></div>{% endif %}
-{{ actions('vuln', '/vulns/' ~ d.asset_id ~ '/' ~ d.vuln_id ~ '/act', c, d.allowed_actions or [], keep, request_id, assignable, c.proposed_reason, accept_min, accept_max) }}
+</table></div></section>{% endif %}
 {{ history(d.history, d.responses) }}
+</div>
+</div>
 {% endblock %}

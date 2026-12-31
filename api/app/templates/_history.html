@@ -1,5 +1,5 @@
 {% macro history(items, responses) %}
-<section aria-labelledby="h-resp">
+<section aria-labelledby="h-resp" class="panel pad">
 <h2 id="h-resp">조치 {{ responses|length }}건</h2>
 {% if not responses %}<p class="empty">아직 등록된 조치가 없습니다.</p>{% else %}
 <ol class="timeline">
@@ -9,7 +9,7 @@
 {% endfor %}
 </ol>{% endif %}
 </section>
-<section aria-labelledby="h-hist">
+<section aria-labelledby="h-hist" class="panel pad">
 <h2 id="h-hist">이력(시간순)</h2>
 {% if not items %}<p class="empty">처리 이력이 없습니다.</p>{% else %}
 <div class="scroll"><table>

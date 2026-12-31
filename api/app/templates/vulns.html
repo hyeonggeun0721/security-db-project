@@ -1,76 +1,34 @@
 {% extends "base.html" %}
-{% from "_macros.html" import vu_table, pager, kind_bar, hidden_note %}
+{% from "_macros.html" import vu_table, pager, kind_bar, hidden_note, finder, opts, pick_links %}
 {% block title %}취약점 · security_db{% endblock %}
 {% block content %}
-<h1>취약점(자산별 처리 건)</h1>
-<p class="hint">고친 버전이 나온 것만 처리 건이 됩니다. <a href="/unfixed">수정본 없는 취약점 보기</a></p>
-<form method="get" action="/vulns" class="filters" aria-label="취약점 거르기">
-  <label>상태 <select name="state">
-    <option value="">전부</option>
-    {% for k in ['OPEN','NEW','ASSIGNED','IN_PROGRESS','PENDING_REVIEW','CLOSED'] %}<option value="{{ k }}"{% if f.state == k %} selected{% endif %}>{{ STATE[k] }}</option>{% endfor %}
-  </select></label>
-  <label>심각도 <select name="severity"><option value="">전부</option>
-    {% for k in ['CRITICAL','HIGH','MEDIUM','LOW'] %}<option value="{{ k }}"{% if f.severity == k %} selected{% endif %}>{{ SEVERITY_PLAIN[k] }}</option>{% endfor %}
-  </select></label>
-  <label>담당 <select name="assignee">
-    <option value="">전부</option><option value="me"{% if f.assignee == 'me' %} selected{% endif %}>나</option><option value="none"{% if f.assignee == 'none' %} selected{% endif %}>담당자 없음</option>
-  </select></label>
-  <label>기한 <select name="deadline"><option value="">전부</option>
-    {% for k, t in [('urgent','초과·임박'),('overdue','기한 초과'),('due_soon','임박(24시간)')] %}<option value="{{ k }}"{% if f.deadline == k %} selected{% endif %}>{{ t }}</option>{% endfor %}
-  </select></label>
-  <label>부서 <select name="department"><option value="">전부</option>
-    {% for d in departments %}<option value="{{ d }}"{% if f.department == d %} selected{% endif %}>{{ d }}</option>{% endfor %}
-  </select></label>
-  {% if images %}<label>이미지 <select name="image"><option value="">전부</option>
-    {% for m in images %}<option value="{{ m.asset_id }}"{% if f.image == m.asset_id|string %} selected{% endif %}>{{ m.image_name }}</option>{% endfor %}
-  </select></label>{% endif %}
-  {% if programs %}<label>프로그램 <select name="program"><option value="">전부</option>
-    {% for p in programs %}<option value="{{ p }}"{% if f.program == p %} selected{% endif %}>{{ p }}</option>{% endfor %}
-  </select></label>{% endif %}
-  <label>마지막 점검 <select name="last_scan"><option value="">전부</option>
-    {% for k, t in [('seen','나옴'),('gone','안 나옴')] %}<option value="{{ k }}"{% if f.last_scan == k %} selected{% endif %}>{{ t }}</option>{% endfor %}
-  </select></label>
-  <label>자산 번호 <input name="asset_id" value="{{ f.asset_id or '' }}" inputmode="numeric" pattern="[0-9]*" maxlength="9" size="6"></label>
-  <label>데이터 종류 <select name="kind">
-    {% for k, t in kinds.items() %}<option value="{{ k }}"{% if f.kind == k %} selected{% endif %}>{{ t }}</option>{% endfor %}
-  </select></label>
-  {% if f.closable %}<input type="hidden" name="closable" value="1">{% endif %}
-  <button type="submit">거르기</button> <a href="/vulns">처음 값으로</a>
-</form>
-{% if f.closable %}<p class="hint">내가 지금 종료할 수 있는 확인 대기 건만 보고 있습니다. <a href="/vulns{{ qs(f, closable='', page=none) }}">이 조건 빼기</a></p>{% endif %}
 {% macro kurl(k) %}/vulns{{ qs(f, kind=k, page=none) }}{% endmacro %}
-{{ kind_bar(f.kind, kinds, kurl) }}
+<div class="head"><h1>취약점</h1>{{ kind_bar(f.kind, kinds, kurl) }}</div>
+<p class="hint">자산마다 한 건입니다. 고친 버전이 나온 것만 처리 건이 됩니다.</p>
+{% call finder('/vulns', f, quick, applied, 'CVE 번호, 설명, 패키지·프로그램, 자산 이름으로 찾기', '취약점') %}
+  <label>상태 <select name="state">{{ opts([('OPEN', STATE.OPEN), ('NEW', STATE.NEW), ('ASSIGNED', STATE.ASSIGNED), ('IN_PROGRESS', STATE.IN_PROGRESS), ('PENDING_REVIEW', STATE.PENDING_REVIEW), ('CLOSED', STATE.CLOSED)], f.state) }}</select></label>
+  <label>심각도 <select name="severity">{{ opts([('CRITICAL', '긴급'), ('HIGH', '높음'), ('MEDIUM', '보통'), ('LOW', '낮음')], f.severity) }}</select></label>
+  <label>담당 <select name="assignee">{{ opts([('me', '나'), ('none', '담당자 없음')], f.assignee) }}</select></label>
+  <label>기한 <select name="deadline">{{ opts([('urgent','초과·임박'),('overdue','기한 초과'),('due_soon','임박(24시간)')], f.deadline) }}</select></label>
+  <label>부서 <select name="department">{% set ns = namespace(d=[]) %}{% for d in departments %}{% set ns.d = ns.d + [(d, d)] %}{% endfor %}{{ opts(ns.d, f.department) }}</select></label>
+  {% if images %}<label>이미지 <select name="image"><option value="">전부</option>{% for m in images %}<option value="{{ m.asset_id }}"{% if f.image == m.asset_id|string %} selected{% endif %}>{{ m.image_name }}</option>{% endfor %}</select></label>{% endif %}
+  {% if programs %}<label>프로그램 <select name="program"><option value="">전부</option>{% for p in programs %}<option value="{{ p }}"{% if f.program == p %} selected{% endif %}>{{ p }}</option>{% endfor %}</select></label>{% endif %}
+  <label>마지막 점검 <select name="last_scan">{{ opts([('seen','나옴'),('gone','안 나옴')], f.last_scan) }}</select></label>
+  <label>자산 <select name="asset_id"><option value="">전부</option>{% for a in assets %}<option value="{{ a.asset_id }}"{% if f.asset_id == a.asset_id|string %} selected{% endif %}>{{ a.asset_name }}</option>{% endfor %}</select></label>
+{% endcall %}
 {{ hidden_note(f.kind, out.by_kind, kurl, '취약점') }}
-{% if out.total == 0 and f.kind == 'real' and out.by_kind and not out.by_kind.real and out.by_kind.example %}<p class="empty">조건에 맞는 실제 점검 취약점이 없습니다. 예시는 거르기의 ‘데이터 종류’에서 볼 수 있습니다.</p>
+{% if out.total == 0 and f.kind == 'real' and out.by_kind and not out.by_kind.real and out.by_kind.example and not f.q %}<p class="empty">조건에 맞는 실제 점검 취약점이 없습니다. 예시는 위 ‘데이터 종류’에서 볼 수 있습니다.</p>
 {% elif out.total == 0 %}<p class="empty">조건에 맞는 취약점이 없습니다.</p>
 {% elif bulk_actions %}
-<form method="post" action="/vulns/bulk" aria-label="고른 취약점 묶음 처리">
+<form method="post" action="/vulns/bulk" aria-label="고른 취약점 묶음 처리" class="panel picks">
+  <button type="submit" name="action" value="NONE" hidden>처리 고르기</button>
   <input type="hidden" name="csrf" value="{{ csrf }}">
   <input type="hidden" name="batch_id" value="{{ batch_id }}">
   <input type="hidden" name="back" value="/vulns{{ qs(f) }}">
-  <p class="hint row-buttons" id="pick-bar"><a href="/vulns{{ qs(f, page=out.page, select='all') }}">이 화면 모두 고르기</a>
-    <a href="/vulns{{ qs(f, page=out.page) }}">모두 풀기</a>
-    <span role="status">{% if select_all %}이 화면에서 <strong>{{ picked }}건</strong> 골랐습니다(종료된 건 제외). 처리하려면 아래에서 할 일을 고르고 버튼을 누르세요.{% else %}고른 건은 버튼을 눌러야 처리됩니다.{% endif %}</span></p>
-  {{ vu_table(out['items'], '취약점 목록 — 고르기 칸으로 묶음 처리', select=true, scan=true, checked=select_all) }}
+  {{ pick_links('/vulns', f, out.page, qs, select_all, picked) }}
+  {{ vu_table(out['items'], '취약점 목록', scan=true, select=true, checked=select_all) }}
   {{ pager('/vulns', f, out.page, pages, out.total, qs) }}
-  <fieldset class="card wide">
-    <legend>고른 건 묶음 처리(한 번에 {{ bulk_max }}건까지)</legend>
-    <p class="hint">건마다 따로 처리하고 기록도 건마다 남습니다. 한 건이 안 되어도 나머지는 처리하고, 결과 화면에 안 된 건과 이유를 보여 줍니다. 오탐·위험 수용은 건마다 하나씩 처리합니다.</p>
-    <label for="b-act">할 일</label>
-    <select id="b-act" name="action" required>
-      <option value="">고르세요</option>
-      {% for a in bulk_actions %}<option value="{{ a }}">{{ {'ASSIGN': '배정', 'START': '조치 시작', 'RESPOND': '조치 등록(같은 내용)', 'REQUEST_REVIEW': '완료 요청', 'CLOSE': '종료(조치 완료 확인 · 마지막 점검에서 안 나온 건만)'}[a] }}</option>{% endfor %}
-    </select>
-    {% if 'ASSIGN' in bulk_actions %}<label for="b-as">담당자(배정할 때)</label>
-    <select id="b-as" name="assignee_user_id"><option value="">고르세요</option>
-      {% for u in bulk_assignable %}<option value="{{ u.user_id }}">{{ u.display_name }} ({{ label(ROLE, u.role) }})</option>{% endfor %}
-    </select>{% endif %}
-    <label for="b-text">한 일(조치 등록할 때, 고른 건 모두에 같은 내용 · 2000자까지)</label>
-    <textarea id="b-text" name="action_taken" rows="3" maxlength="2000"></textarea>
-    <label for="b-note">남길 말(배정·완료 요청·종료할 때, 선택)</label>
-    <textarea id="b-note" name="note" rows="2" maxlength="2000"></textarea>
-    <button type="submit">고른 건 처리</button>
-  </fieldset>
+  {% include "_bulk.html" %}
 </form>
-{% else %}{{ vu_table(out['items'], '취약점 목록', scan=true) }}{{ pager('/vulns', f, out.page, pages, out.total, qs) }}{% endif %}
+{% else %}<div class="panel">{{ vu_table(out['items'], '취약점 목록', scan=true) }}{{ pager('/vulns', f, out.page, pages, out.total, qs) }}</div>{% endif %}
 {% endblock %}

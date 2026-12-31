@@ -9,7 +9,7 @@
 
 ## 현재 상태
 
-_최종 갱신: 2026-12-31 15:01 KST — **3-4B 모두 끝**: V067·리눅스 로그 5분 자동 수집(12:40), 공격 실습 이벤트 6건 모두 사용자가 종료, **설정 폴더 연결·백업 전용 이미지·깨어 있던 시간 판정도 운영에 적용(14:44)**. 저장소와 운영이 같다. 3-5 는 시작하지 않음_
+_최종 갱신: 2026-12-31 15:19 KST — **웹 화면 개편: 코드·맥 전체 시험까지 끝, 운영 적용 대기(사용자 승인 필요, DB 변경 없음 — api 이미지만 새로 빌드)**. **3-4B 모두 끝**: V067·리눅스 로그 5분 자동 수집(12:40), 공격 실습 이벤트 6건 모두 사용자가 종료, **설정 폴더 연결·백업 전용 이미지·깨어 있던 시간 판정도 운영에 적용(14:44)**. 웹 화면 개편을 빼면 저장소와 운영이 같다. 3-5 는 시작하지 않음_
 
 ### 1. 위치 · 환경
 - 경로 **`~/security_db_project/`**. GitHub **공개(PUBLIC)** 저장소 `origin` → `github.com/hyeonggeun0721/security-db-project`. 비밀번호·키·인증서·덤프는 절대 커밋 금지(`.gitignore`: `.env*`, `secrets/`, `deploy/certs/`, `db_backups/`, `logs/`, `*.dump`, `reports/private/` 등). 매 라운드 commit + push.
@@ -79,7 +79,7 @@ _최종 갱신: 2026-12-31 15:01 KST — **3-4B 모두 끝**: V067·리눅스 �
 - **테스트 격리**: pytest 는 `scripts/run_tests.sh` → 일회용 `db-test` 에서만(conftest 가 `cluster_name` 확인).
 
 ### 5. 테스트 · CI
-- pytest **804개**(`run_tests.sh`, 12-30 01:00 맥 전체 통과). 3-3A 추가: `test_auth_verify_db.py`(svc_auth 공격 목표 1~5)·`test_auth_upgrade.py`(V064 → V065 옮기기), 비밀값 흔적 찾기, V066 알림. 3-2C-2 추가: `test_image_build.py`(5개). 3-2C-1 추가: `test_image_target_db.py`·`test_api_vuln_bulk.py`, 브라우저 묶음 배정 1개, 가져오기 경로 1개 — 실제 브라우저(Playwright Chromium) 시험 포함. 3-2A 추가: `test_example_vulns_db.py`·`test_image_scan_db.py`·`test_image_scan_scripts.py`·`test_api_image_scan.py`. 시험의 '수집' 이벤트는 시험 DB 에만 있는 출처 `pytest_collected`(conftest)로 넣는다.
+- pytest **945개**(`run_tests.sh`, 12-31 맥 전체 통과). 화면 개편 추가: `test_api_web_redesign.py`, 브라우저 찾기·이벤트 묶음 1개. 3-3A 추가: `test_auth_verify_db.py`(svc_auth 공격 목표 1~5)·`test_auth_upgrade.py`(V064 → V065 옮기기), 비밀값 흔적 찾기, V066 알림. 3-2C-2 추가: `test_image_build.py`(5개). 3-2C-1 추가: `test_image_target_db.py`·`test_api_vuln_bulk.py`, 브라우저 묶음 배정 1개, 가져오기 경로 1개 — 실제 브라우저(Playwright Chromium) 시험 포함. 3-2A 추가: `test_example_vulns_db.py`·`test_image_scan_db.py`·`test_image_scan_scripts.py`·`test_api_image_scan.py`. 시험의 '수집' 이벤트는 시험 DB 에만 있는 출처 `pytest_collected`(conftest)로 넣는다.
 - CI(`migrate-check.yml`, 매 push): DB·워커·API 이미지 빌드 → pip-audit(API 실패 처리, 워커 경고) → 빈 DB 에 V001~최신 → `미적용 0 · drift 0` → API 컨테이너 스모크 → pytest. 최근 성공 run 52563086466(`02c4c8d`, 3-3B) — 804 passed, V001~V066 재현 66·0·0, API 스모크 통과.
 - CI·pytest 가 대신하지 않는 검증: `RUN_ORDER.md` 「CI 에서 빠지는 검증」.
 - 시험 스크립트 두 개: 맥 `scripts/run_tests.sh`(db-test 컨테이너, 전체) · 클라우드 `scripts/cloud_test.sh`(Docker 없이 PG 16, 브라우저·Docker 시험 제외, 맥에서는 종료 코드 2). 작업 규칙은 루트 `CLAUDE.md`.
@@ -131,6 +131,7 @@ _최종 갱신: 2026-12-31 15:01 KST — **3-4B 모두 끝**: V067·리눅스 �
 - **postgres 바탕 이미지의 아래 층에 원래 gosu 파일이 남음** — 실행되는 파일 시스템에는 없다(3-2C-2). 바탕 이미지를 gosu 없이 직접 만들기 전까지.
 - **supercronic 을 직접 빌드함** — 공식 새 판이 고쳐진 Go 로 나오면 공식 파일 + sha256 대조로 돌아간다(`RUN_ORDER.md`).
 - **worker 에 setuptools 없음** — torch C++ 확장 빌드가 필요해지면 setuptools 84 이상을 넣는다. `pip check` 는 torch 가 요구한다고 경고한다.
+- **글자 찾기는 색인 없이 훑음**(ILIKE) — 이벤트가 수만 건을 넘어 느려지면 색인(새 마이그레이션)을 넣는다.
 - **묶음 처리는 웹 화면만**(JSON API 없음) — 건마다 기존 함수를 부르므로 JSON 으로는 한 건씩 같은 결과를 낼 수 있다.
 - **프로그램 이름은 경로의 마지막 부분**(`gosu`·`supercronic`·`Python`) — 같은 이름의 프로그램이 다른 경로에 있으면 상세 화면의 경로로 구분한다.
 - **예시 이벤트 설명 글 27건에 옛 CVE 번호가 남음** — V062 는 고치지 않고 건수만 셌다(지시서). 이벤트는 예시로 표시된다.
@@ -186,6 +187,24 @@ _최종 갱신: 2026-12-31 15:01 KST — **3-4B 모두 끝**: V067·리눅스 �
 ---
 
 ## 히스토리
+
+### 2026-12-31 15:19 KST — 웹 화면 개편(왼쪽 메뉴·찾기·이벤트 묶음 처리·바로 하기) — 운영 적용 전
+
+사용자 요청(밋밋함, 찾기 어려움, 처리할 때 클릭·입력 많음). 시안 4장을 먼저 보이고 사용자가 승인한 뒤 AI 가 구현했다. 참고한 서비스: Microsoft Defender·Elastic Security·Tenable 공식 문서(시안 때는 검색 요약만, 그 뒤 공식 화면 사진 확인). DB 변경·자바스크립트 없음, CSP 그대로.
+
+**바뀐 것**
+- 모양: 왼쪽 짙은 메뉴, 흰 카드, 심각도 배지, 상태 점, 처리 단계 띠. 어두운 화면·좁은 화면(표 한 줄이 카드처럼) 포함. `app.css` 새로 씀.
+- 찾기: 이벤트(번호·내용·종류·자산 이름)·취약점(CVE·점검 번호·설명·자산·패키지·프로그램) 글자 찾기(JSON 목록에도 `q`), 빠른 보기, 걸린 조건 하나씩 빼기, 상세 필터는 접음, 자산은 이름으로 고름(볼 수 있는 자산만).
+- 처리: 할 일은 숫자 칸 하나 = 목록 하나(이벤트·취약점 함께), 줄마다 '바로 하기'. '맡고 조치 시작'·'등록하고 완료 요청'은 기존 DB 함수 두 개를 차례로 부르고, 뒤가 막히면 앞만 처리됐다고 알린다. 상세는 다음 할 일만 펼침. 이벤트 묶음 처리 새로 넣음(`POST /events/bulk`), 묶음에 '맡기' 더함.
+- 그대로인 것: 권한·종료 규칙(DB 함수), 종료 전 확인 화면, 오탐·중복·위험 수용은 하나씩.
+
+**시험에서 찾아 고친 것**: 고르기 칸에서 Enter 를 누르면 첫 버튼('맡기')이 실행됐다 → 아무것도 하지 않는 기본 버튼을 앞에 둠(취약점·이벤트 모두).
+
+**확인한 것**: `run_tests.sh` 945개 모두 통과(약 3분, 실제 브라우저 시험·자바스크립트 끈 브라우저 시험 포함). 기존 시험 가운데 화면 구조·문구에 묶인 것은 새 화면에 맞게 고쳤다(`test_api_web_fixes`·`_pages`·`_browser`). 시험 서버 화면 사진을 밝게·어둡게·좁게 눈으로 봄.
+
+**확인하지 못한 것**: 운영 8443(적용 전), CI(push 전), Safari·Firefox(시험은 Chromium 만). 전체 시험이 도는 동안 좁은 화면 간격 CSS 한 줄을 더 고쳤고 그 줄은 화면으로 다시 보지 않음.
+
+**시안과 다르거나 직접 정한 것**: 시안의 '모두 지우기'는 '처음 값으로'(처음 값이 '열린 것 전부'라서). 심각도별 건수는 제안만 했고 넣지 않음. 별도 작업 폴더·새 브랜치는 답이 없어 만들지 않고 지금 폴더(main)에서 고침, 커밋·push 는 사용자에게 물음.
 
 ### 2026-12-31 15:01 KST — 3단계(3-4B) 이어서: 설정 폴더 연결 · 백업 이미지 · 깨어 있던 시간 판정 운영 적용
 

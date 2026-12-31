@@ -1,0 +1,20 @@
+{#- 고른 건 묶음 처리 띠(이벤트·취약점 공통). 건수는 CSS 가 센다(자바스크립트 없음).
+    목록 폼 맨 앞의 숨은 버튼(action=NONE): 고르기 칸에서 Enter 를 누르면 브라우저가 첫 버튼을 누른 것으로 보내므로,
+    '맡기'가 실행되지 않게 아무것도 하지 않는 버튼을 먼저 둔다 -#}
+{% set texts = [('RESPOND', '조치 등록'), ('REQUEST_REVIEW', '완료 요청'), ('CLOSE', '종료…(확인 화면)')] %}
+<div class="bulk" role="group" aria-label="고른 건 묶음 처리">
+  <strong class="picked"><span class="picked-n"></span>건 고름</strong>
+  {% if 'CLAIM' in bulk_actions %}<button type="submit" name="action" value="CLAIM">맡기</button>{% endif %}
+  {% if 'START' in bulk_actions %}<button type="submit" name="action" value="START">조치 시작</button>{% endif %}
+  {% if 'ASSIGN' in bulk_actions %}<span class="bulk-assign"><select name="assignee_user_id" aria-label="배정할 담당자"><option value="">담당자 고르기</option>
+    {% for u in bulk_assignable %}<option value="{{ u.user_id }}">{{ u.display_name }} ({{ label(ROLE, u.role) }})</option>{% endfor %}</select>
+  <button type="submit" name="action" value="ASSIGN">배정</button></span>{% endif %}
+  <details><summary>{{ '조치 등록·완료 요청·종료' if 'CLOSE' in bulk_actions else '조치 등록·완료 요청' }}</summary>
+    <label for="b-text">한 일(조치 등록할 때 필수, 고른 건 모두에 같은 내용 · 2000자까지)</label>
+    <textarea id="b-text" name="action_taken" rows="2" maxlength="2000"></textarea>
+    <label for="b-note">남길 말({{ '배정·완료 요청·종료' if 'CLOSE' in bulk_actions else '완료 요청' }}할 때, 선택)</label>
+    <textarea id="b-note" name="note" rows="2" maxlength="2000"></textarea>
+    <div class="row-buttons">{% for a, t in texts if a in bulk_actions %}<button type="submit" name="action" value="{{ a }}">{{ t }}</button>{% endfor %}</div>
+    <p>한 번에 {{ bulk_max }}건까지, 건마다 따로 처리하고 기록도 건마다 남습니다. 안 된 건은 결과 화면에 이유를 보여 줍니다. {% if nav == 'vulns' %}종료는 마지막 점검에서 안 나온 건만 됩니다. 오탐·위험 수용은 하나씩 처리합니다.{% else %}오탐·중복·위험 수용은 하나씩 처리합니다.{% endif %}</p>
+  </details>
+</div>

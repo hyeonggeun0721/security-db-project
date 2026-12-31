@@ -1,44 +1,49 @@
 {# 상세 화면의 동작 폼. allowed 에 있는 동작만 그린다. keep 은 오류 뒤 사용자가 입력한 값(같은 동작일 때만 되살림). #}
 {% macro actions(kind, post, case, allowed, keep, request_id, assignable, proposed_reason=none, accept_min=none, accept_max=none) %}
 {% set k = keep if keep and keep.action else {} %}
-{% macro v(action, field) %}{% if k and k.action == action %}{{ k[field] }}{% endif %}{% endmacro %}
+{#- '등록하고 완료 요청'에서 막혀도 적은 글이 조치 칸에 남게 -#}
+{% set kept = 'RESPOND' if k.action == 'RESPOND_REVIEW' else k.action %}
+{% macro v(action, field) %}{% if k and kept == action %}{{ k[field] }}{% endif %}{% endmacro %}
 {% macro head(action) %}<input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="action" value="{{ action }}"><input type="hidden" name="version" value="{{ case.version }}">{% endmacro %}
 <section aria-labelledby="h-act" class="actions">
-<h2 id="h-act">할 수 있는 일</h2>
+<h2 id="h-act">{{ "다음 할 일" if allowed else "할 수 있는 일" }}</h2>
 {% if not allowed %}<p class="empty">지금 할 수 있는 동작이 없습니다.</p>{% endif %}
 
-{% if 'CLAIM' in allowed or 'START' in allowed %}
-<div class="row-buttons">
-{% if 'CLAIM' in allowed %}<form method="post" action="{{ post }}">{{ head('CLAIM') }}<button type="submit">스스로 맡기</button></form>{% endif %}
-{% if 'START' in allowed %}<form method="post" action="{{ post }}">{{ head('START') }}<button type="submit">조치 시작</button></form>{% endif %}
-</div>
+{% if 'CLAIM' in allowed %}
+<form method="post" action="{{ post }}" class="next">
+  <input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="version" value="{{ case.version }}">
+  <button type="submit" name="action" value="CLAIM_START">맡고 조치 시작</button>
+  <button type="submit" name="action" value="CLAIM" class="secondary">스스로 맡기</button>
+</form>
 {% endif %}
+{% if 'START' in allowed %}<form method="post" action="{{ post }}" class="next">{{ head('START') }}<button type="submit">조치 시작</button></form>{% endif %}
 
 {% if 'RESPOND' in allowed %}
-<form method="post" action="{{ post }}" class="card wide">
-  {{ head('RESPOND') }}<input type="hidden" name="request_id" value="{{ (k.request_id if k and k.action == 'RESPOND' and k.request_id) or request_id }}">
+<form method="post" action="{{ post }}" class="next">
+  <input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="version" value="{{ case.version }}"><input type="hidden" name="request_id" value="{{ (k.request_id if k and kept == 'RESPOND' and k.request_id) or request_id }}">
   <h3>조치 등록</h3>
   <label for="f-respond">한 일(2000자까지)</label>
   <textarea id="f-respond" name="action_taken" rows="4" maxlength="2000" required>{{ v('RESPOND', 'action_taken') }}</textarea>
-  <button type="submit">조치 등록</button>
+  <button type="submit" name="action" value="RESPOND_REVIEW">등록하고 완료 요청</button>
+  <button type="submit" name="action" value="RESPOND" class="secondary">조치만 등록</button>
   <p class="hint">같은 화면에서 두 번 눌러도 한 번만 등록됩니다.</p>
 </form>
 {% endif %}
 
 {% if 'REQUEST_REVIEW' in allowed %}
-<form method="post" action="{{ post }}" class="card wide">
+<details open><summary>완료 요청(조치는 이미 등록함)</summary>
+<form method="post" action="{{ post }}">
   {{ head('REQUEST_REVIEW') }}
-  <h3>완료 요청</h3>
   <label for="f-rr">남길 말(선택)</label>
   <textarea id="f-rr" name="note" rows="2" maxlength="2000">{{ v('REQUEST_REVIEW', 'note') }}</textarea>
   <button type="submit">완료 요청</button>
-</form>
+</form></details>
 {% endif %}
 
 {% if 'ASSIGN' in allowed %}
-<form method="post" action="{{ post }}" class="card wide">
+<details{% if kept == 'ASSIGN' %} open{% endif %}><summary>{{ '재배정' if case.assignee else '배정' }}</summary>
+<form method="post" action="{{ post }}">
   {{ head('ASSIGN') }}
-  <h3>{{ '재배정' if case.assignee else '배정' }}</h3>
   <label for="f-as">담당자</label>
   <select id="f-as" name="assignee_user_id" required>
     <option value="">고르세요</option>
@@ -47,13 +52,13 @@
   <label for="f-as-note">남길 말(선택)</label>
   <textarea id="f-as-note" name="note" rows="2" maxlength="2000">{{ v('ASSIGN', 'note') }}</textarea>
   <button type="submit">배정</button>
-</form>
+</form></details>
 {% endif %}
 
 {% if 'PROPOSE_CLOSE' in allowed %}
-<form method="post" action="{{ post }}" class="card wide">
+<details{% if kept == 'PROPOSE_CLOSE' %} open{% endif %}><summary>종료 제안(오탐·위험 수용 등, 다른 사람이 확인)</summary>
+<form method="post" action="{{ post }}">
   {{ head('PROPOSE_CLOSE') }}
-  <h3>종료 제안(다른 사람이 확인)</h3>
   <label for="f-pc-r">사유</label>
   <select id="f-pc-r" name="reason" required>
     <option value="">고르세요</option>
@@ -64,13 +69,13 @@
   <label for="f-pc-n">근거(필수)</label>
   <textarea id="f-pc-n" name="note" rows="3" maxlength="2000" required>{{ v('PROPOSE_CLOSE', 'note') }}</textarea>
   <button type="submit">종료 제안</button>
-</form>
+</form></details>
 {% endif %}
 
 {% if 'CLOSE' in allowed %}
-<form method="post" action="{{ post }}" class="card wide">
+<details open><summary>종료(확인)</summary>
+<form method="post" action="{{ post }}">
   {{ head('CLOSE') }}
-  <h3>종료(확인)</h3>
   <p>{{ label(REVIEW_KIND, case.review_kind) }}{% if case.proposed_reason %} · 제안 사유: {{ label(REASON, case.proposed_reason) }}{% endif %}</p>
   {% if kind == 'vuln' and proposed_reason == 'RISK_ACCEPTED' %}
   <label for="f-cl-u">위험 수용 끝나는 날(내일 ~ 90일, 지나면 자동으로 다시 열림)</label>
@@ -79,13 +84,13 @@
   <label for="f-cl-n">남길 말(선택)</label>
   <textarea id="f-cl-n" name="note" rows="2" maxlength="2000">{{ v('CLOSE', 'note') }}</textarea>
   <button type="submit">종료…(확인 화면)</button>
-</form>
+</form></details>
 {% endif %}
 
 {% if 'CLOSE_NOW' in allowed %}
-<form method="post" action="{{ post }}" class="card wide">
+<details{% if kept == 'CLOSE_NOW' %} open{% endif %}><summary>바로 종료(낮음·보통만)</summary>
+<form method="post" action="{{ post }}">
   {{ head('CLOSE_NOW') }}
-  <h3>바로 종료(낮음·보통만)</h3>
   <label for="f-cn-r">사유</label>
   <select id="f-cn-r" name="reason" required>
     <option value="">고르세요</option>
@@ -98,23 +103,23 @@
   <label for="f-cn-n">근거(필수)</label>
   <textarea id="f-cn-n" name="note" rows="3" maxlength="2000" required>{{ v('CLOSE_NOW', 'note') }}</textarea>
   <button type="submit">바로 종료…(확인 화면)</button>
-</form>
+</form></details>
 {% endif %}
 
 {% if 'SEND_BACK' in allowed %}
-<form method="post" action="{{ post }}" class="card wide">
+<details{% if kept == 'SEND_BACK' %} open{% endif %}><summary>돌려보내기(조치 중으로)</summary>
+<form method="post" action="{{ post }}">
   {{ head('SEND_BACK') }}
-  <h3>돌려보내기(조치 중으로)</h3>
   <label for="f-sb">사유(필수)</label>
   <textarea id="f-sb" name="note" rows="2" maxlength="2000" required>{{ v('SEND_BACK', 'note') }}</textarea>
   <button type="submit" class="secondary">돌려보내기</button>
-</form>
+</form></details>
 {% endif %}
 
 {% if 'REOPEN' in allowed %}
-<form method="post" action="{{ post }}" class="card wide">
+<details open><summary>다시 열기</summary>
+<form method="post" action="{{ post }}">
   {{ head('REOPEN') }}
-  <h3>다시 열기</h3>
   <label for="f-ro-a">담당자(선택)</label>
   <select id="f-ro-a" name="assignee_user_id">
     <option value="">담당자 없이(신규)</option>
@@ -123,7 +128,15 @@
   <label for="f-ro-n">사유(필수)</label>
   <textarea id="f-ro-n" name="note" rows="2" maxlength="2000" required>{{ v('REOPEN', 'note') }}</textarea>
   <button type="submit" class="secondary">다시 열기</button>
-</form>
+</form></details>
 {% endif %}
 </section>
+{% endmacro %}
+{#- 처리 단계 띠: 이력에 있는 단계만 '지남'으로 표시(바로 종료처럼 건너뛴 단계는 지난 것으로 보이지 않게) -#}
+{% macro steps(now, items) %}
+{% set seen = items|map(attribute='to_state')|list + ['NEW'] %}
+{% set order = ['NEW', 'ASSIGNED', 'IN_PROGRESS', 'PENDING_REVIEW', 'CLOSED'] %}
+<ol class="steps" aria-label="처리 단계">
+{% for st in order %}{% set past = loop.index0 < order.index(now) and st in seen %}<li class="{{ 'now' if st == now else 'past' if past else 'todo' }}"{% if st == now %} aria-current="step"{% endif %}><span aria-hidden="true">{{ '●' if st == now else '✓' if past else '○' }}</span>{{ STATE[st] }}</li>{% endfor %}
+</ol>
 {% endmacro %}

@@ -104,7 +104,7 @@ def a11y_basics(page):
         if (!(el.labels && el.labels.length) && !el.getAttribute('aria-label')) out.push(el.outerHTML.slice(0, 80));
       }
       for (const el of document.querySelectorAll('button, a[href]')) {
-        if (!(el.innerText || '').trim() && !el.getAttribute('aria-label')) out.push(el.outerHTML.slice(0, 80));
+        if (!(el.innerText || el.textContent || '').trim() && !el.getAttribute('aria-label')) out.push(el.outerHTML.slice(0, 80));
       }
       if (document.documentElement.lang !== 'ko') out.push('lang');
       return out; }""")
@@ -150,9 +150,14 @@ def test_four_roles_take_event_to_close(server, browser, adb, cast, tmp_path):
     # 분석가: 할 일에서 담당자 없음 → 상세 → 개발팀 담당자에게 배정
     a = pages["analyst"]
     a.goto(f"{base}/todo")
-    a.get_by_role("link", name=f"#{eid}").first.click()
+    a.locator("a[href='#p-unassigned']").click()                     # 숫자 칸 → 그 목록만 보임(자바스크립트 없이)
+    assert a.locator(".pane:visible").count() == 1 and a.locator("#p-unassigned").is_visible()
+    shot(a, tmp_path, "todo_analyst")
+    a.locator("#p-unassigned").get_by_role("link", name=f"#{eid}", exact=True).click()
     a.wait_for_url(f"{base}/events/{eid}")
     a11y_basics(a)
+    shot(a, tmp_path, "event_detail_new")
+    a.locator("summary", has_text="배정").click()
     a.get_by_label("담당자", exact=True).select_option(str(cast["dept"].uid))
     a.locator("#f-as-note").fill("서버 로그 확인 부탁드립니다.")
     a.get_by_role("button", name="배정", exact=True).click()
@@ -164,11 +169,13 @@ def test_four_roles_take_event_to_close(server, browser, adb, cast, tmp_path):
     d.goto(f"{base}/todo")
     assert "내 담당" in d.content()
     shot(d, tmp_path, "todo_dept")
-    d.get_by_role("link", name=f"#{eid}").first.click()
+    d.locator("a[href='#p-mine']").click()
+    d.locator("#p-mine").get_by_role("link", name=f"#{eid}", exact=True).click()
     d.get_by_role("button", name="조치 시작").click()
     d.wait_for_url(f"{base}/events/{eid}?done=START")
     d.get_by_label("한 일(2000자까지)").fill("계정 잠금 정책 적용, 원격 접속 IP 제한.")
-    d.get_by_role("button", name="조치 등록").dblclick()
+    shot(d, tmp_path, "event_detail_respond")
+    d.get_by_role("button", name="조치만 등록").dblclick()
     d.wait_for_load_state("networkidle")
     d.wait_for_timeout(500)
     d.goto(f"{base}/events/{eid}")
@@ -176,7 +183,7 @@ def test_four_roles_take_event_to_close(server, browser, adb, cast, tmp_path):
         cur.execute("SELECT count(*) FROM responses WHERE event_id = %s", (eid,))
         assert cur.fetchone()[0] == 1
     d.reload()                                                    # 새로 고침해도 다시 등록 안 됨
-    d.get_by_role("button", name="완료 요청").click()
+    d.get_by_role("button", name="완료 요청", exact=True).click()
     d.wait_for_url(f"{base}/events/{eid}?done=REQUEST_REVIEW")
 
     # 매니저: 조회만(버튼 없음, 이유 표시), 현황
@@ -240,6 +247,7 @@ def test_vuln_risk_acceptance_in_browser(server, browser, adb, cast, tmp_path):
         pg[k] = p
     a = pg["analyst"]
     a.goto(f"{base}/vulns/{aid}/{vid}")
+    a.locator("summary", has_text="종료 제안").click()
     a.get_by_label("사유", exact=True).first.select_option("RISK_ACCEPTED")
     a.locator("#f-pc-n").fill("내부망 전용, 보완 통제 있음.")
     a.get_by_role("button", name="종료 제안").click()
@@ -289,10 +297,9 @@ def test_vuln_bulk_assign_in_browser(server, browser, adb, cast, tmp_path):
     a11y_basics(p)
     for a, v in keys:
         p.locator(f"#pick-{a}-{v}").check()
-    p.get_by_label("할 일").select_option("ASSIGN")
-    p.get_by_label("담당자(배정할 때)").select_option(label="시험 개발팀 담당 (부서 담당자)")
+    p.get_by_label("배정할 담당자").select_option(label="시험 개발팀 담당 (부서 담당자)")
     shot(p, tmp_path, "vuln_bulk_select")
-    p.get_by_role("button", name="고른 건 처리").click()
+    p.get_by_role("button", name="배정", exact=True).click()
     p.wait_for_load_state()
     assert "2건 처리했습니다" in p.content()
     shot(p, tmp_path, "vuln_bulk_result")
@@ -410,4 +417,47 @@ def test_narrow_screen_keyboard_and_dept_scope(server, browser, adb, cast, tmp_p
     assert "권한 없음" in p.content()
     assert not real_problems(w, (403, 404)), w.problems
     assert sorted(s for s, _ in w.bad) == [403, 404], w.bad
+    ctx.close()
+
+
+def test_event_search_filters_and_bulk_in_browser(server, browser, adb, cast, tmp_path):
+    """화면 개편: 글자 찾기 → 상세 필터 → 여러 건 골라 맡기·조치 시작 → 할 일에서 바로 하기(자바스크립트 없이)."""
+    base, word = server, "찾기" + secrets.token_hex(4)
+    ids = [new_event(adb, "MEDIUM", f"{word} {i}") for i in range(3)]
+    ctx = browser.new_context(ignore_https_errors=True, viewport={"width": 1360, "height": 900}, java_script_enabled=False)
+    p = ctx.new_page()
+    login(p, base, adb, cast["analyst"])
+    p.goto(f"{base}/events")
+    p.get_by_label("찾을 글자").fill(word)
+    p.get_by_role("button", name="찾기", exact=True).click()
+    assert "모두 3건" in p.content() and p.locator("tbody tr").count() == 3
+    assert not p.get_by_label("부서").is_visible()                    # 상세 필터는 접혀 있다가
+    p.locator("summary", has_text="상세 필터").click()
+    p.get_by_label("부서").select_option(DEPT)
+    p.get_by_role("button", name="적용").click()
+    assert "모두 3건" in p.content() and p.get_by_role("link", name=f"부서: {DEPT} 조건 빼기").is_visible()
+    for i in ids[:2]:
+        p.locator(f"#pick-{i}").check()
+    p.screenshot(path=str(tmp_path / "events_bulk_open.png"))
+    p.locator(f"#pick-{ids[0]}").press("Enter")                       # 고르기 칸에서 Enter 로는 아무것도 처리되지 않는다
+    p.wait_for_url(f"{base}/events/bulk")
+    assert "처리한 것은 없습니다" in p.content()
+    with adb.cursor() as cur:
+        cur.execute("SELECT count(*) FROM event_cases WHERE event_id = ANY(%s) AND state <> 'NEW'", (ids,))
+        assert cur.fetchone()[0] == 0
+    p.get_by_role("link", name="← 목록으로").click()
+    for i in ids[:2]:
+        p.locator(f"#pick-{i}").check()
+    p.screenshot(path=str(tmp_path / "events_bulk.png"), full_page=True)
+    p.get_by_role("button", name="맡기", exact=True).click()
+    assert "2건 처리했습니다" in p.content()
+    p.goto(f"{base}/todo#p-mine")
+    p.locator("#p-mine").get_by_role("button", name=f"#{ids[0]} 조치 시작").click()
+    p.wait_for_url(f"{base}/events/{ids[0]}?done=START")
+    p.get_by_label("한 일(2000자까지)").fill("막음")
+    p.get_by_role("button", name="등록하고 완료 요청").click()
+    p.wait_for_url(f"{base}/events/{ids[0]}?done=RESPOND_REVIEW")
+    with adb.cursor() as cur:
+        cur.execute("SELECT state FROM event_cases WHERE event_id = ANY(%s) ORDER BY event_id", (ids,))
+        assert [r[0] for r in cur.fetchall()] == ["PENDING_REVIEW", "ASSIGNED", "NEW"]
     ctx.close()

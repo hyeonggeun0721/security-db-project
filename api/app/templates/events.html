@@ -1,40 +1,31 @@
 {% extends "base.html" %}
-{% from "_macros.html" import ev_table, pager, kind_bar, hidden_note %}
+{% from "_macros.html" import ev_table, pager, kind_bar, hidden_note, finder, opts, pick_links %}
 {% block title %}이벤트 · security_db{% endblock %}
 {% block content %}
-<h1>이벤트</h1>
-<form method="get" action="/events" class="filters" aria-label="이벤트 거르기">
-  <label>상태 <select name="state">
-    <option value="">전부</option>
-    {% for k in ['OPEN','NEW','ASSIGNED','IN_PROGRESS','PENDING_REVIEW','CLOSED'] %}<option value="{{ k }}"{% if f.state == k %} selected{% endif %}>{{ STATE[k] }}</option>{% endfor %}
-  </select></label>
-  <label>심각도 <select name="severity"><option value="">전부</option>
-    {% for k in ['CRITICAL','HIGH','MEDIUM','LOW'] %}<option value="{{ k }}"{% if f.severity == k %} selected{% endif %}>{{ SEVERITY_PLAIN[k] }}</option>{% endfor %}
-  </select></label>
-  <label>담당 <select name="assignee">
-    <option value="">전부</option><option value="me"{% if f.assignee == 'me' %} selected{% endif %}>나</option><option value="none"{% if f.assignee == 'none' %} selected{% endif %}>담당자 없음</option>
-  </select></label>
-  <label>기한 <select name="deadline"><option value="">전부</option>
-    {% for k, t in [('urgent','초과·임박'),('overdue','기한 초과'),('due_soon','임박(24시간)'),('any','기한 있음'),('none','기한 없음')] %}<option value="{{ k }}"{% if f.deadline == k %} selected{% endif %}>{{ t }}</option>{% endfor %}
-  </select></label>
-  <label>부서 <select name="department"><option value="">전부</option>
-    {% for d in departments %}<option value="{{ d }}"{% if f.department == d %} selected{% endif %}>{{ d }}</option>{% endfor %}
-  </select></label>
-  <label>자산 번호 <input name="asset_id" value="{{ f.asset_id or '' }}" inputmode="numeric" pattern="[0-9]*" maxlength="9" size="6"></label>
-  <label>데이터 종류 <select name="kind">
-    {% for k, t in kinds.items() %}<option value="{{ k }}"{% if f.kind == k %} selected{% endif %}>{{ t }}</option>{% endfor %}
-  </select></label>
-  <label>순서 <select name="sort">
-    {% for k, t in [('','최신순'),('due','기한 급한 순')] %}<option value="{{ k }}"{% if (f.sort or '') == k %} selected{% endif %}>{{ t }}</option>{% endfor %}
-  </select></label>
-  {% if f.closable %}<input type="hidden" name="closable" value="1">{% endif %}
-  <button type="submit">거르기</button> <a href="/events">처음 값으로</a>
-</form>
-{% if f.closable %}<p class="hint">내가 지금 종료할 수 있는 확인 대기 건만 보고 있습니다. <a href="/events{{ qs(f, closable='', page=none) }}">이 조건 빼기</a></p>{% endif %}
 {% macro kurl(k) %}/events{{ qs(f, kind=k, page=none) }}{% endmacro %}
-{{ kind_bar(f.kind, kinds, kurl) }}
-{{ hidden_note(f.kind, out.by_kind, kurl) }}
-{% if out.total == 0 and f.kind == 'real' and out.by_kind and not out.by_kind.real %}<p class="empty">아직 수집한 이벤트가 없습니다. 예시·합성은 거르기의 ‘데이터 종류’에서 볼 수 있습니다.</p>
+<div class="head"><h1>이벤트</h1>{{ kind_bar(f.kind, kinds, kurl) }}</div>
+{% call finder('/events', f, quick, applied, '번호, 내용, 종류, 자산 이름으로 찾기', '이벤트') %}
+  <label>상태 <select name="state">{{ opts([('OPEN', STATE.OPEN), ('NEW', STATE.NEW), ('ASSIGNED', STATE.ASSIGNED), ('IN_PROGRESS', STATE.IN_PROGRESS), ('PENDING_REVIEW', STATE.PENDING_REVIEW), ('CLOSED', STATE.CLOSED)], f.state) }}</select></label>
+  <label>심각도 <select name="severity">{{ opts([('CRITICAL', '긴급'), ('HIGH', '높음'), ('MEDIUM', '보통'), ('LOW', '낮음')], f.severity) }}</select></label>
+  <label>담당 <select name="assignee">{{ opts([('me', '나'), ('none', '담당자 없음')], f.assignee) }}</select></label>
+  <label>기한 <select name="deadline">{{ opts([('urgent','초과·임박'),('overdue','기한 초과'),('due_soon','임박(24시간)'),('any','기한 있음'),('none','기한 없음')], f.deadline) }}</select></label>
+  <label>부서 <select name="department">{% set ns = namespace(d=[]) %}{% for d in departments %}{% set ns.d = ns.d + [(d, d)] %}{% endfor %}{{ opts(ns.d, f.department) }}</select></label>
+  <label>자산 <select name="asset_id"><option value="">전부</option>{% for a in assets %}<option value="{{ a.asset_id }}"{% if f.asset_id == a.asset_id|string %} selected{% endif %}>{{ a.asset_name }}</option>{% endfor %}</select></label>
+  <label>순서 <select name="sort">{{ opts([('due','기한 급한 순')], f.sort, '최신순') }}</select></label>
+{% endcall %}
+{{ hidden_note(f.kind, out.by_kind, kurl, '이벤트') }}
+{% if out.total == 0 and f.kind == 'real' and out.by_kind and not out.by_kind.real and (out.by_kind.example or out.by_kind.synthetic) and not f.q %}<p class="empty">아직 수집한 이벤트가 없습니다. 예시·합성은 위 ‘데이터 종류’에서 볼 수 있습니다.</p>
 {% elif out.total == 0 %}<p class="empty">조건에 맞는 이벤트가 없습니다.</p>
-{% else %}{{ ev_table(out['items'], '이벤트 목록') }}{{ pager('/events', f, out.page, pages, out.total, qs) }}{% endif %}
+{% elif bulk_actions %}
+<form method="post" action="/events/bulk" aria-label="고른 이벤트 묶음 처리" class="panel picks">
+  <button type="submit" name="action" value="NONE" hidden>처리 고르기</button>
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <input type="hidden" name="batch_id" value="{{ batch_id }}">
+  <input type="hidden" name="back" value="/events{{ qs(f) }}">
+  {{ pick_links('/events', f, out.page, qs, select_all, picked) }}
+  {{ ev_table(out['items'], '이벤트 목록', select=true, checked=select_all) }}
+  {{ pager('/events', f, out.page, pages, out.total, qs) }}
+  {% include "_bulk.html" %}
+</form>
+{% else %}<div class="panel">{{ ev_table(out['items'], '이벤트 목록') }}{{ pager('/events', f, out.page, pages, out.total, qs) }}</div>{% endif %}
 {% endblock %}

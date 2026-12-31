@@ -143,7 +143,7 @@ def test_empty_real_list_explains_and_links_hidden(env, adb, people):
                     "ORDER BY 1 LIMIT 1")[0]
     n_ex = sql1(adb, "SELECT count(*) FROM security_events WHERE asset_id = %s AND source_code = 'example_seed'", (aid,))[0]
     html = page(cs["admin"], f"/events?state=&asset_id={aid}")
-    assert "아직 수집한 이벤트가 없습니다. 예시·합성은 거르기의 ‘데이터 종류’에서 볼 수 있습니다." in html
+    assert "아직 수집한 이벤트가 없습니다. 예시·합성은 위 ‘데이터 종류’에서 볼 수 있습니다." in html
     assert f">예시 {n_ex}건</a>" in html and "kind=example" in html
     ex = page(cs["admin"], f"/events?state=&asset_id={aid}&kind=example")
     assert f"모두 {n_ex}건" in ex and '>예시</span>' in ex

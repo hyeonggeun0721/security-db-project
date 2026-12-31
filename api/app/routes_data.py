@@ -4,6 +4,7 @@ fn_api_vulnerabilities()(V053, 부서 담당자에게는 자기 자산과 연결
 SQL 문장은 고정 조각만 이어 붙이고 값은 모두 바인드 파라미터로 넘긴다."""
 from __future__ import annotations
 
+import re
 from datetime import datetime
 from typing import Literal
 
@@ -41,6 +42,11 @@ def sev_rank(col: str) -> str:
     """등급을 긴급 → 높음 → 보통 → 낮음 순으로 세우는 정렬 식(2-6A). 글자 순(DESC)이면 MEDIUM·LOW·HIGH·CRITICAL 이 된다.
     col 은 코드 안의 고정 열 이름만 넣는다(사용자 입력 아님)."""
     return f"CASE {col} WHEN 'CRITICAL' THEN 0 WHEN 'HIGH' THEN 1 WHEN 'MEDIUM' THEN 2 WHEN 'LOW' THEN 3 ELSE 4 END"
+
+
+def like(q: str) -> str:
+    """글자 찾기용 ILIKE 값: 사용자가 넣은 % _ \\ 는 글자 그대로 찾는다."""
+    return "%" + re.sub(r"([\\%_])", r"\\\1", q) + "%"
 
 
 def _page(page: int, page_size: int) -> tuple[int, int]:
@@ -199,6 +205,7 @@ def events(request: Request, s: Session = Depends(deps.require_user),
            deadline: Literal["overdue", "due_soon", "urgent", "none", "any"] | None = Query(
                None, description="overdue(기한 초과) · due_soon(24시간 안) · urgent(초과 또는 24시간 안) · none(기한 없음) · any(기한 있음)"),
            closable: bool = Query(False, description="내가 지금 종료할 수 있는 건만(확인 대기 중 규칙상 내가 종료 가능)"),
+           q: str | None = Query(None, max_length=100, description="글자 찾기: 번호(#12 또는 12) · 내용 · 종류 · 자산 이름"),
            sort: Literal["recent", "due"] = Query("recent", description="recent(최신순) · due(기한 급한 순, 같으면 긴급 먼저)"),
            page: int = Query(1, ge=1, le=10_000), page_size: int = Query(50, ge=1, le=MAX_PAGE_SIZE)):
     where, args = [], []
@@ -234,6 +241,11 @@ def events(request: Request, s: Session = Depends(deps.require_user),
         if val is not None:
             where.append(f"{col} = %s")
             args.append(val)
+    q = (q or "").strip()
+    if q:
+        cols = ["e.description", "e.event_type", "a.asset_name"]
+        where.append("(" + " OR ".join(["e.event_id::text = %s", *(f"{c} ILIKE %s" for c in cols)]) + ")")
+        args += [q.lstrip("#"), *[like(q)] * len(cols)]
     if since is not None:
         where.append("e.detected_at >= %s")
         args.append(since)

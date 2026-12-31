@@ -9,9 +9,11 @@
 </head>
 <body>
 <a class="skip" href="#main">본문으로 건너뛰기</a>
+{% set inside = session and session.authenticated %}
+<div class="{{ 'app' if inside else 'plain' }}">
 <header class="top">
   <a class="brand" href="/">security_db</a>
-  {% if session and session.authenticated %}
+  {% if inside %}
   <nav aria-label="주 메뉴" class="menu">
     <ul>
       <li><a href="/todo"{% if nav == 'todo' %} aria-current="page"{% endif %}>할 일</a></li>
@@ -33,5 +35,6 @@
 {% if error %}<p class="error" role="alert">✗ {{ error }}</p>{% endif %}
 {% block content %}{% endblock %}
 </main>
+</div>
 </body>
 </html>

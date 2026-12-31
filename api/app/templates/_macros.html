@@ -10,8 +10,8 @@
 {%- endmacro %}
 {#- 데이터 종류 고르기(링크). url(k) 는 지금 조건에 kind 만 바꾼 주소 -#}
 {% macro kind_bar(kind, kinds, url) %}
-<p class="hint kinds">데이터 종류:
-{%- for k, t in kinds.items() %} {% if k == kind %}<strong aria-current="true">{{ t }}</strong>{% else %}<a href="{{ url(k) }}">{{ t }}</a>{% endif %}{% if not loop.last %} ·{% endif %}{% endfor %}</p>
+<p class="kinds"><span class="kinds-title">데이터 종류:</span>
+{%- for k, t in kinds.items() %} {% if k == kind %}<strong aria-current="true">{{ t }}</strong>{% else %}<a href="{{ url(k) }}">{{ t }}</a>{% endif %}{% endfor %}</p>
 {% endmacro %}
 {#- 실제만 보는데 비었을 때: 고장이 아니라 아직 수집한 것이 없다는 안내 + 숨긴 건수와 보는 링크 -#}
 {% macro hidden_note(kind, by_kind, url, what='이벤트') %}
@@ -24,55 +24,101 @@
 {% macro ev_due(i) -%}
   {%- if not i.has_deadline %}<span class="muted">기한 없음</span>
   {%- elif i.overdue %}<span class="due over">⚠ 초과 · {{ i.due_at|kst }}</span>
-  {%- elif i.due_soon %}<span class="due soon">⏰ 임박 · {{ i.due_at|kst }}</span>
+  {%- elif i.due_soon %}<span class="due soon">◷ 임박 · {{ i.due_at|kst }}</span>
   {%- elif i.case_state == 'CLOSED' %}<span class="muted">종료됨</span>
   {%- else %}{{ i.due_at|kst }}{% endif -%}
 {%- endmacro %}
 {% macro vu_due(i) -%}
   {%- if i.state == 'CLOSED' %}<span class="muted">종료됨{% if i.accepted_until %} · 수용 {{ i.accepted_until|kdate }}까지{% endif %}</span>
   {%- elif i.overdue %}<span class="due over">⚠ 초과 · {{ i.due_date|kdate }}</span>
-  {%- elif i.due_soon %}<span class="due soon">⏰ 임박 · {{ i.due_date|kdate }}</span>
+  {%- elif i.due_soon %}<span class="due soon">◷ 임박 · {{ i.due_date|kdate }}</span>
   {%- elif i.due_date %}{{ i.due_date|kdate }}{% else %}<span class="muted">기한 없음</span>{% endif -%}
 {%- endmacro %}
-{% macro ev_table(items, caption, show_desc=true) %}
-<div class="scroll"><table>
+{% macro vu_name(i) %}{{ i.cve_id or i.finding_ref or ('#' ~ i.vuln_id) }}{% endmacro %}
+{#- 무엇의 취약점인가: 프로그램(언어 패키지) → 패키지 이름 → 설명 앞부분 -#}
+{% macro vu_what(i) %}{% if i.programs %}<strong>{{ i.programs|replace('?', '위치 미확인') }}</strong>{% if i.packages %} · {{ i.packages|truncate(60) }}{% endif %}{% elif i.packages %}{{ i.packages|truncate(80) }}{% else %}{{ (i.summary or '—')|truncate(80) }}{% endif %}{% endmacro %}
+{% macro ev_what(i) %}{{ [i.event_type, (i.description or '')|truncate(80)]|select|join(' · ') }}{% endmacro %}
+{% macro where(i) %}<br><span class="muted">{{ i.asset_name }} · {{ i.department }}</span>{% endmacro %}
+{% macro who(i) %}{{ i.assignee_name or (i.assignee.display_name if i.assignee else none) or '—' }}{% endmacro %}
+{#- select=true: 묶음 처리용 고르기 칸(값 = 건:버전 — 고른 때의 버전으로 건마다 확인) -#}
+{% macro ev_table(items, caption, select=false, checked=false) %}
+<div class="scroll"><table class="list">
   <caption class="sr">{{ caption }}</caption>
-  <thead><tr><th scope="col">번호</th><th scope="col">심각도</th><th scope="col">상태</th><th scope="col">기한</th><th scope="col">자산·부서</th><th scope="col">담당</th>{% if show_desc %}<th scope="col">내용</th>{% endif %}</tr></thead>
+  <thead><tr>{% if select %}<th scope="col"><span class="sr">고르기</span></th>{% endif %}<th scope="col">번호</th><th scope="col">심각도</th><th scope="col">내용·자산</th><th scope="col">상태</th><th scope="col">기한</th><th scope="col">담당</th></tr></thead>
   <tbody>
   {% for i in items %}
   <tr>
+    {% if select %}<td>{% if i.case_version %}<input type="checkbox" name="pick" value="{{ i.event_id }}:{{ i.case_version }}" id="pick-{{ i.event_id }}"{% if checked and i.case_state != 'CLOSED' %} checked{% endif %} aria-label="#{{ i.event_id }} · {{ i.asset_name }} 고르기">{% endif %}</td>{% endif %}
     <td><a href="/events/{{ i.event_id }}">#{{ i.event_id }}</a>{{ kind_tag(i.source_kind) }}{{ lab_tag(i) }}</td>
     <td>{{ sev(i.severity) }}</td>
+    <td class="desc">{{ ev_what(i) }}{{ where(i) }}</td>
     <td>{{ state(i.case_state) }}</td>
     <td>{{ ev_due(i) }}</td>
-    <td>{{ i.asset_name }}<br><span class="muted">{{ i.department }}</span></td>
-    <td>{{ i.assignee_name or (i.assignee.display_name if i.assignee else none) or '—' }}</td>
-    {% if show_desc %}<td class="desc">{{ [i.event_type, (i.description or '')|truncate(80)]|select|join(' · ') }}</td>{% endif %}
+    <td>{{ who(i) }}</td>
   </tr>
   {% endfor %}
   </tbody>
 </table></div>
 {% endmacro %}
-{#- select=true: 묶음 처리용 고르기 칸(값 = 자산:취약점:버전 — 고른 때의 버전으로 건마다 확인). scan=true: 마지막 점검 칸 -#}
+{#- scan=true: 마지막 점검 칸 -#}
 {% macro vu_table(items, caption, select=false, scan=false, checked=false) %}
-<div class="scroll"><table>
+<div class="scroll"><table class="list">
   <caption class="sr">{{ caption }}</caption>
-  <thead><tr>{% if select %}<th scope="col"><span class="sr">고르기</span></th>{% endif %}<th scope="col">취약점</th><th scope="col">심각도</th><th scope="col">상태</th><th scope="col">기한</th><th scope="col">자산·부서</th>{% if scan %}<th scope="col">마지막 점검</th>{% endif %}<th scope="col">담당</th></tr></thead>
+  <thead><tr>{% if select %}<th scope="col"><span class="sr">고르기</span></th>{% endif %}<th scope="col">취약점</th><th scope="col">심각도</th><th scope="col">프로그램·자산</th><th scope="col">상태</th><th scope="col">기한</th>{% if scan %}<th scope="col">마지막 점검</th>{% endif %}<th scope="col">담당</th></tr></thead>
   <tbody>
   {% for i in items %}
   <tr>
-    {% if select %}<td><input type="checkbox" name="pick" value="{{ i.asset_id }}:{{ i.vuln_id }}:{{ i.version }}" id="pick-{{ i.asset_id }}-{{ i.vuln_id }}"{% if checked and i.state != 'CLOSED' %} checked{% endif %} aria-label="{{ i.cve_id or i.finding_ref or ('#' ~ i.vuln_id) }} · {{ i.asset_name }} 고르기"></td>{% endif %}
-    <td><a href="/vulns/{{ i.asset_id }}/{{ i.vuln_id }}">{{ i.cve_id or i.finding_ref or ('#' ~ i.vuln_id) }}</a>{{ kind_tag(i.source_kind) }}</td>
+    {% if select %}<td><input type="checkbox" name="pick" value="{{ i.asset_id }}:{{ i.vuln_id }}:{{ i.version }}" id="pick-{{ i.asset_id }}-{{ i.vuln_id }}"{% if checked and i.state != 'CLOSED' %} checked{% endif %} aria-label="{{ vu_name(i) }} · {{ i.asset_name }} 고르기"></td>{% endif %}
+    <td><a href="/vulns/{{ i.asset_id }}/{{ i.vuln_id }}">{{ vu_name(i) }}</a>{{ kind_tag(i.source_kind) }}</td>
     <td>{{ sev(i.severity) }}</td>
+    <td class="desc">{{ vu_what(i) }}{{ where(i) }}</td>
     <td>{{ state(i.state) }}</td>
     <td>{{ vu_due(i) }}</td>
-    <td>{{ i.asset_name }}{% if i.programs %} · <strong>{{ i.programs|replace('?', '위치 미확인') }}</strong>{% endif %}<br><span class="muted">{{ i.department }}</span></td>
     {% if scan %}<td>{% if i.last_scan == 'seen' %}나옴{% elif i.last_scan == 'gone' %}<strong>안 나옴</strong>{% else %}<span class="muted">—</span>{% endif %}</td>{% endif %}
-    <td>{{ i.assignee_name or (i.assignee.display_name if i.assignee else none) or '—' }}</td>
+    <td>{{ who(i) }}</td>
   </tr>
   {% endfor %}
   </tbody>
 </table></div>
+{% endmacro %}
+{#- 할 일: 이벤트와 취약점을 한 표에. 마지막 칸은 DB 가 된다고 한 동작 하나(quick) -#}
+{% macro todo_table(rows, caption, csrf) %}
+<div class="scroll"><table class="list">
+  <caption class="sr">{{ caption }}</caption>
+  <thead><tr><th scope="col">심각도</th><th scope="col">번호</th><th scope="col">내용·자산</th><th scope="col">상태</th><th scope="col">기한</th><th scope="col">담당</th><th scope="col">바로 하기</th></tr></thead>
+  <tbody>
+  {% for i in rows %}{% set ev = i.what == 'event' %}{% set url = ('/events/' ~ i.event_id) if ev else ('/vulns/' ~ i.asset_id ~ '/' ~ i.vuln_id) %}{% set name = ('#' ~ i.event_id) if ev else vu_name(i) %}
+  <tr>
+    <td>{{ sev(i.severity) }}</td>
+    <td><a href="{{ url }}">{{ name }}</a>{{ kind_tag(i.source_kind) }}{% if ev %}{{ lab_tag(i) }}{% endif %}<br><span class="muted">{{ '이벤트' if ev else '취약점' }}</span></td>
+    <td class="desc">{{ ev_what(i) if ev else vu_what(i) }}{{ where(i) }}</td>
+    <td>{{ state(i.case_state if ev else i.state) }}</td>
+    <td>{{ ev_due(i) if ev else vu_due(i) }}</td>
+    <td>{{ who(i) }}</td>
+    <td>{% if i.quick in ('CLAIM', 'START') %}<form method="post" action="{{ url }}/act"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="version" value="{{ i.case_version if ev else i.version }}"><button type="submit" name="action" value="{{ 'CLAIM_START' if i.quick == 'CLAIM' else 'START' }}" aria-label="{{ name }} {{ '맡고 조치 시작' if i.quick == 'CLAIM' else '조치 시작' }}">{{ '맡고 조치 시작' if i.quick == 'CLAIM' else '조치 시작' }}</button></form>
+    {%- elif i.quick %}<a class="button secondary" href="{{ url }}#act" aria-label="{{ name }} {{ '확인하고 종료' if i.quick == 'CLOSE' else '이어서 처리' }}">{{ '확인하고 종료…' if i.quick == 'CLOSE' else '이어서 처리' }}</a>
+    {%- else %}<span class="muted">—</span>{% endif %}</td>
+  </tr>
+  {% endfor %}
+  </tbody>
+</table></div>
+{% endmacro %}
+{#- 목록 위: 빠른 보기 · 글자 찾기 · 지금 조건 · 상세 필터(caller 에 고르는 칸들) -#}
+{% macro finder(base, f, quick, applied, placeholder, name) %}
+<nav aria-label="빠른 보기"><ul class="quick">{% for v in quick %}<li><a href="{{ v.url }}"{% if v.on %} aria-current="true"{% endif %}>{{ v.label }}</a></li>{% endfor %}{% if base == '/vulns' %}<li><a href="/unfixed">수정본 없음</a></li>{% endif %}</ul></nav>
+<form method="get" action="{{ base }}" class="finder" aria-label="{{ name }} 찾기">
+  <div class="find-row"><input type="search" name="q" value="{{ f.q }}" maxlength="100" aria-label="찾을 글자" placeholder="{{ placeholder }}"><button type="submit">찾기</button></div>
+  <p class="applied"><span class="muted">지금 조건</span>{% for a in applied %} <a class="chip" href="{{ a.url }}" aria-label="{{ a.label }} 조건 빼기">{{ a.label }} <span aria-hidden="true">✕</span></a>{% else %} <span class="muted">없음</span>{% endfor %} <a href="{{ base }}?kind={{ f.kind }}">처음 값으로</a></p>
+  <input type="hidden" name="kind" value="{{ f.kind }}">
+  {% if f.closable %}<input type="hidden" name="closable" value="1">{% endif %}
+  <details><summary>상세 필터</summary><div class="filters">{{ caller() }}<button type="submit" class="secondary">적용</button></div></details>
+</form>
+{% endmacro %}
+{% macro opts(pairs, now, any='전부') %}{% if any %}<option value="">{{ any }}</option>{% endif %}{% for k, t in pairs %}<option value="{{ k }}"{% if (now or '')|string == k|string %} selected{% endif %}>{{ t }}</option>{% endfor %}{% endmacro %}
+{% macro pick_links(base, f, page, qs, select_all, picked) %}
+<p class="hint pick-links"><a href="{{ base }}{{ qs(f, page=page, select='all') }}">이 화면 모두 고르기</a>
+  <a href="{{ base }}{{ qs(f, page=page) }}">모두 풀기</a>
+  {% if select_all %}<span role="status">이 화면에서 <strong>{{ picked }}건</strong> 골랐습니다(종료된 건 제외). 아래 버튼을 눌러야 처리됩니다.</span>{% endif %}</p>
 {% endmacro %}
 {% macro pager(base, f, page, pages, total, qs) %}
 <nav class="pager" aria-label="쪽 넘기기">

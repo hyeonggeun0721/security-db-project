@@ -5,15 +5,15 @@
 <h1>묶음 종료 확인</h1>
 <div class="card wide warnbox">
   <p><strong>⚠ 아래 {{ todo|length }}건을 종료합니다.</strong> 종료한 뒤에는 관리자·분석가가 사유를 적어 하나씩 다시 열어야 합니다. 건마다 종료 규칙(높음·긴급은 조치한 사람이 아닌 사람이 종료)을 다시 확인합니다.</p>
-  {% if todo %}<ul>{% for a, v, ver in todo %}{% set r = rows.get((a, v)) %}<li>{{ item_label(r, a, v) }}{% if r %} · {{ sev(r.severity) }}{% endif %}</li>{% endfor %}</ul>{% else %}<p class="empty">종료할 수 있는 건이 없습니다.</p>{% endif %}
+  {% if todo %}<ul>{% for i in todo %}<li>{{ i.label }} · {{ sev(i.severity) }}</li>{% endfor %}</ul>{% else %}<p class="empty">종료할 수 있는 건이 없습니다.</p>{% endif %}
   {% if excluded %}<h2>빼는 건 {{ excluded|length }}개</h2>
   <ul>{% for name, why in excluded %}<li>{{ name }} — {{ why }}</li>{% endfor %}</ul>{% endif %}
-  <form method="post" action="/vulns/bulk">
+  <form method="post" action="/{{ nav }}/bulk">
     <input type="hidden" name="csrf" value="{{ csrf }}">
     <input type="hidden" name="confirmed" value="1">
     <input type="hidden" name="action" value="CLOSE">
     <input type="hidden" name="back" value="{{ back }}">
-    {% for a, v, ver in todo %}<input type="hidden" name="pick" value="{{ a }}:{{ v }}:{{ ver }}">{% endfor %}
+    {% for i in todo %}<input type="hidden" name="pick" value="{{ i.pick }}">{% endfor %}
     {% if note %}<input type="hidden" name="note" value="{{ note }}">{% endif %}
     {% if todo %}<button type="submit">{{ todo|length }}건 종료 — 확정</button>{% endif %}
     <a href="{{ back }}" class="button secondary">취소</a>
