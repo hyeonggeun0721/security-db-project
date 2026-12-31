@@ -35,6 +35,7 @@ from pathlib import Path
 import psycopg2
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import awake_clock  # noqa: E402
 from alert_notifier import notify  # noqa: E402
 
 DB_NAME = os.environ.get("PGDATABASE", "security_db")
@@ -137,6 +138,10 @@ def main():
     ap.add_argument("--database", default=DB_NAME)
     ap.add_argument("--dry-run", action="store_true")
     a = ap.parse_args()
+
+    # 2분마다 도는 잡이라 시계 기록도 맡는다(3-4B, 헬스체크가 잠든 시간을 빼는 데 씀). DB 가 죽어 있어도 남게 접속 전에.
+    if not a.dry_run and os.environ.get("HEALTHCHECK_MODE", "").strip().lower() == "container":
+        awake_clock.sample()
 
     conn = psycopg2.connect(dbname=a.database, user=DB_USER)
     conn.autocommit = False

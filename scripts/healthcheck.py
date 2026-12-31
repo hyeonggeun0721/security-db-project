@@ -37,6 +37,9 @@ healthcheck.py — security_db 운영 헬스체크 + 실패 알림 (launchd 30�
   FAIL 대신 SKIP 한다. 깨어난 시각은 macOS sysctl kern.waketime/boottime 로 얻는다.
   container 모드(1-6)는 맥의 sysctl 이 안 보여 job_runs 의 공백(15분 이상 아무 잡도 안 끝남)으로 재개 시각을 보고,
   유예 60분 동안 jobs 의 '오래됨' 도 SKIP 한다(scripts/catchup.sh 가 밀린 일일 잡을 채우는 시간). 실패·기록 없음은 유예 없음.
+  3-4B: 자는 중에 잠깐씩 깨는 날에는 공백이 15분보다 짧아 이 유예가 틀린다. 그래서 짧은 주기(1시간 이하) 잡과
+  fresh_match·linux_log 의 '얼마나 지났나'는 **깨어 있던 시간**으로 잰다(scripts/awake_clock.py). 기준 자체는 그대로다.
+  하루 이상 주기의 잡은 벽시계 그대로 — catchup.sh 가 채우므로 오래 밀리면 진짜 문제다.
 
 사용:
   python3 scripts/healthcheck.py                 # 점검 + 알림 + 상태파일/로그 기록
@@ -62,6 +65,7 @@ import psycopg2
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from alert_notifier import notify  # noqa: E402
+import awake_clock  # noqa: E402
 import db_target_guard  # noqa: E402
 
 PROJ = Path(__file__).resolve().parent.parent
@@ -129,6 +133,8 @@ WAKE_GRACE = dt.timedelta(minutes=60 if MODE == "container" else 30)
 # container 모드의 '깨어남' 판정: 컨테이너 안에선 맥의 잠자기를 sysctl 로 볼 수 없다 → job_runs 의 공백으로 본다.
 # 평소 잡 간격은 2분(alertpoll)·10분(threatlink) — 15분 넘게 아무 잡도 끝나지 않았다가 다시 돌기 시작하면 '재개'.
 RESUME_GAP = dt.timedelta(minutes=15)
+# 이 주기 이하의 잡은 catchup.sh 가 채우지 않는다(저절로 다시 돈다) → 밀림을 깨어 있던 시간으로 잰다(3-4B)
+AWAKE_PERIOD_MAX = dt.timedelta(hours=1)
 
 
 @dataclass
@@ -178,6 +184,11 @@ def resume_from_job_runs(finished, now, gap=RESUME_GAP):
         if ts[i] - ts[i - 1] >= gap:
             return now - ts[i]
     return None
+
+
+def awake_age_fn(now, samples, clock):
+    """그 시각부터 지금까지 깨어 있던 시간을 돌려주는 함수. 기록이 없는 구간은 벽시계로 센다."""
+    return lambda t: dt.timedelta(seconds=awake_clock.awake_seconds(samples, t.timestamp(), (now.timestamp(), clock[1], clock[2])))
 
 
 def container_awake_duration(conn, now):
@@ -275,41 +286,58 @@ def check_launchd(jobs):
 
 
 # --- 2'. jobs (container 모드: job_runs) ------------------------------------------
-def eval_jobs(latest, last_ok, now, awake_for=None):
+def eval_jobs(latest, last_ok, now, awake_for=None, awake_age=None):
     """
     latest  : {job: (finished_at, exit_code, message)}  가장 최근 실행
     last_ok : {job: finished_at}                       마지막 성공
     → CheckResult('jobs'). 문제: 기록 없음 / 마지막 성공이 주기×2+여유 밖 / 가장 최근 실행 실패
+    awake_age: 짧은 주기 잡의 지난 시간을 재는 함수(깨어 있던 시간). 없으면 벽시계.
     깨어난 직후(유예 안)에는 '오래됨' 만 있으면 SKIP — 밀린 잡이 채워질 때까지. 실패·기록 없음은 유예 없이 FAIL.
     """
-    problems, stale = [], []
+    problems, stale, slept = [], [], []
+
+    def late(job, period, at, what):
+        """기준을 넘었으면 사유, 아니면 None. 잠든 시간 때문에만 넘은 것은 slept 에 적는다."""
+        limit, wall = period * 2 + JOB_GRACE, now - at
+        if wall <= limit:
+            return None
+        if awake_age is None or period > AWAKE_PERIOD_MAX:
+            return f"{job}: {what} {fmt_td(wall)} 전 (기준 {fmt_td(limit)})"
+        age = awake_age(at)
+        if age <= limit:
+            slept.append(job)
+            return None
+        return f"{job}: {what} {fmt_td(wall)} 전, 깨어 있던 시간 {fmt_td(age)} (기준 {fmt_td(limit)})"
+
     for job, period in JOB_PERIODS.items():
-        limit = period * 2 + JOB_GRACE
         if job not in latest:
             if job not in FIRST_RUN_PENDING_OK:
                 problems.append(f"{job}: 실행 기록 없음")
             continue
         fin, rc, msg = latest[job]
         if job in EXIT_AGNOSTIC_JOBS:
-            if now - fin > limit:
-                stale.append(f"{job}: 마지막 실행 {fmt_td(now - fin)} 전 (기준 {fmt_td(limit)})")
+            if why := late(job, period, fin, "마지막 실행"):
+                stale.append(why)
             continue
         if rc != 0:
             tail = (msg or "").strip().splitlines()[-1:] or [""]
             problems.append(f"{job}: 최근 실행 실패 exit={rc} ({tail[0][:80]})")
             continue
         ok = last_ok.get(job)
-        if ok is None or now - ok > limit:
-            stale.append(f"{job}: 마지막 성공 {fmt_td(now - ok) + ' 전' if ok else '없음'} (기준 {fmt_td(limit)})")
+        if ok is None:
+            stale.append(f"{job}: 마지막 성공 없음 (기준 {fmt_td(period * 2 + JOB_GRACE)})")
+        elif why := late(job, period, ok, "마지막 성공"):
+            stale.append(why)
     if stale and not problems and in_wake_grace(awake_for):
         return CheckResult("jobs", "SKIP", f"{'; '.join(stale)} — 재개 {fmt_td(awake_for)} 뒤, 밀린 잡 대기")
     problems += stale
     if problems:
         return CheckResult("jobs", "FAIL", "; ".join(problems))
-    return CheckResult("jobs", "OK", f"{len(JOB_PERIODS)}개 잡 최근 성공")
+    note = f" (맥이 잠들어 늦어진 것: {', '.join(slept)} — 깨어 있던 시간으로는 기준 안)" if slept else ""
+    return CheckResult("jobs", "OK", f"{len(JOB_PERIODS)}개 잡 최근 성공{note}")
 
 
-def check_jobs(conn, conn_err, now, awake_for=None):
+def check_jobs(conn, conn_err, now, awake_for=None, awake_age=None):
     if conn is None:
         return CheckResult("jobs", "FAIL", f"DB 접속 실패: {conn_err}")
     cur = conn.cursor()
@@ -323,7 +351,7 @@ def check_jobs(conn, conn_err, now, awake_for=None):
         return _db_fail("jobs", conn, e)
     finally:
         cur.close()
-    return eval_jobs(latest, last_ok, now, awake_for)
+    return eval_jobs(latest, last_ok, now, awake_for, awake_age)
 
 
 # --- 2''. wal_archive (container 모드: pg_stat_archiver, 1-4) ------------------------
@@ -427,18 +455,20 @@ def eval_epss(model_date, today):
     return CheckResult("fresh_epss", "FAIL", f"epss_model_date={model_date} ({days}일 전, 기준 {EPSS_MAX_AGE_DAYS}일)")
 
 
-def eval_match_pending(n_stale, oldest_age, n_recent, awake_for=None):
+def eval_match_pending(n_stale, oldest_age, n_recent, awake_for=None, oldest_awake=None):
     """임베딩 안 된 이벤트: 들어온 지 MATCH_PENDING_MAX 넘은 것(n_stale)이 있으면 FAIL(깨어난 직후면 SKIP)."""
     if n_stale == 0:
         return CheckResult("fresh_match", "OK",
                            f"처리 대기 {n_recent}건(모두 {fmt_td(MATCH_PENDING_MAX)} 안)" if n_recent else "처리 대기 0건")
+    if oldest_awake is not None and oldest_awake <= MATCH_PENDING_MAX:
+        return CheckResult("fresh_match", "OK", f"처리 대기 {n_stale + n_recent}건 — 맥이 잠들어 늦어짐(깨어 있던 시간 {fmt_td(oldest_awake)})")
     msg = f"임베딩 안 된 이벤트 {n_stale}건이 {fmt_td(oldest_age)} 동안 남음 (기준 {fmt_td(MATCH_PENDING_MAX)})"
     if in_wake_grace(awake_for):
         return CheckResult("fresh_match", "SKIP", f"{msg}이지만 깨어난 지 {fmt_td(awake_for)} — 밀린 잡 대기")
     return CheckResult("fresh_match", "FAIL", msg)
 
 
-def check_freshness(conn, conn_err, jobs, now, awake_for):
+def check_freshness(conn, conn_err, jobs, now, awake_for, awake_age=None):
     out = []
     if "threatlink" not in jobs:
         out.append(CheckResult("fresh_match", "SKIP", "threatlink 잡 unload 상태"))
@@ -452,7 +482,8 @@ def check_freshness(conn, conn_err, jobs, now, awake_for):
                             "FROM security_events WHERE description IS NOT NULL AND embedding IS NULL",
                             (now - MATCH_PENDING_MAX, now, now - MATCH_PENDING_MAX))
                 n_stale, oldest, n_all = cur.fetchone()
-            out.append(eval_match_pending(n_stale, oldest, n_all - n_stale, awake_for))
+            out.append(eval_match_pending(n_stale, oldest, n_all - n_stale, awake_for,
+                                          awake_age(now - oldest) if awake_age and n_stale else None))
         except Exception as e:
             out.append(_db_fail("fresh_match", conn, e))
     if conn is None:
@@ -492,17 +523,18 @@ def check_image_scan(conn, conn_err, now, awake_for=None):
         return _db_fail("image_scan", conn, e)
 
 
-def eval_linux_log(rows, now, awake_for=None):
+def eval_linux_log(rows, now, awake_for=None, awake_age=None):
     """rows: [(서버, 상태, 이유, 그 상태가 된 때, 마지막 시도, 마지막 성공)]. 한 번도 안 돌았거나 VM 이 꺼져 있으면 SKIP(알리지 않음)."""
     bad, off, ok = [], [], []
+    age = awake_age or (lambda t: now - t)            # 수집기도 맥이 잠들면 멈춘다 — 판정은 깨어 있던 시간으로
     for host, status, reason, since, attempt, last_ok in rows:
         if status == "NEVER":
             continue
-        if attempt is None or now - attempt > LINUX_LOG_SILENT:
+        if attempt is None or age(attempt) > LINUX_LOG_SILENT:
             bad.append(f"{host}: 수집기가 {fmt_td(now - attempt) + ' 동안' if attempt else ''} 돌지 않음")
         elif status == "OFF":
             off.append(host)
-        elif status == "ERROR" and now - since > LINUX_LOG_ERROR_FOR:
+        elif status == "ERROR" and age(since) > LINUX_LOG_ERROR_FOR:
             bad.append(f"{host}: 켜져 있는데 {fmt_td(now - since)} 동안 못 읽음({reason})")
         elif status == "ERROR":
             off.append(f"{host}(방금 실패 {reason}, 다시 시도 중)")
@@ -518,13 +550,13 @@ def eval_linux_log(rows, now, awake_for=None):
     return CheckResult("linux_log", "SKIP", f"VM 꺼짐 또는 대기: {', '.join(off)}" if off else "로그 수집 기록 없음 — 아직 시작 전")
 
 
-def check_linux_log(conn, conn_err, now, awake_for=None):
+def check_linux_log(conn, conn_err, now, awake_for=None, awake_age=None):
     if conn is None:
         return CheckResult("linux_log", "FAIL", f"DB 접속 실패: {conn_err}")
     try:
         with conn.cursor() as cur:
             cur.execute("SELECT host, status, status_reason, status_since, last_attempt_at, last_ok_at FROM linux_log_state ORDER BY host")
-            return eval_linux_log(cur.fetchall(), now, awake_for)
+            return eval_linux_log(cur.fetchall(), now, awake_for, awake_age)
     except Exception as e:
         return _db_fail("linux_log", conn, e)
 
@@ -616,7 +648,9 @@ def run_checks(backup_dir, database, now):
     except Exception as e:
         conn_err = str(e).strip().splitlines()[0] if str(e).strip() else type(e).__name__
 
+    awake_age = None
     if MODE == "container":
+        awake_age = awake_age_fn(now, awake_clock.load(), awake_clock.read_clock())
         # 스케줄러 컨테이너: crontab 의 잡은 늘 등록돼 있다고 보고(unload 개념 없음), 잡 상태는 job_runs 로 본다.
         # 깨어남은 job_runs 공백으로(1-6) — 맥의 sysctl 은 컨테이너에서 안 보인다
         awake_for = container_awake_duration(conn, now)
@@ -629,13 +663,13 @@ def run_checks(backup_dir, database, now):
 
     # 각 DB 점검은 자체적으로 예외를 잡아 FAIL 로 바꾼다(한 점검 실패가 나머지를 막지 않음)
     if MODE == "container":
-        results.append(check_jobs(conn, conn_err, now, awake_for))
+        results.append(check_jobs(conn, conn_err, now, awake_for, awake_age))
         results.append(check_wal_archive(conn, conn_err, now))
     results.append(check_extension(conn, conn_err))
-    results.extend(check_freshness(conn, conn_err, jobs, now, awake_for))
+    results.extend(check_freshness(conn, conn_err, jobs, now, awake_for, awake_age))
     results.append(check_audit_chain(conn, conn_err))
     results.append(check_image_scan(conn, conn_err, now, awake_for))
-    results.append(check_linux_log(conn, conn_err, now, awake_for))
+    results.append(check_linux_log(conn, conn_err, now, awake_for, awake_age))
     return results, conn
 
 
@@ -663,6 +697,8 @@ def main():
             print(f"[dry-run] FAIL {len(fails)}건 — 알림/상태 기록 안 함")
             return 1 if fails else 0
 
+        if MODE == "container":
+            awake_clock.sample()
         state = load_state(a.state_file)
         today = now.date().isoformat()
         new_fail, recovered = [], []

@@ -2,7 +2,7 @@
 -- PostgreSQL database dump
 --
 
-\restrict zm8SYGudjUjdamp7QccB5UwEClDLITjkDdzXvbMOhLr0tCSbXLKvq15CCFHFUrc
+\restrict whVBY12vmaZ8gXZnkxXD7cO2T4J2z75hTmWHMGBjS2H84eROvSC2TWIArXMAIkX
 
 -- Dumped from database version 15.20 (Debian 15.20-1.pgdg12+1)
 -- Dumped by pg_dump version 15.20 (Homebrew)
@@ -3160,6 +3160,477 @@ CREATE FUNCTION public.fn_kst_date(p_at timestamp with time zone) RETURNS date
 
 
 --
+-- Name: fn_linux_addr(text); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.fn_linux_addr(p text) RETURNS inet
+    LANGUAGE plpgsql IMMUTABLE
+    SET search_path TO 'pg_catalog', 'public', 'pg_temp'
+    AS $_$
+BEGIN
+    IF p IS NULL OR p !~ '^[0-9a-fA-F.:]{2,45}$' THEN RETURN NULL; END IF;
+    RETURN p::inet;
+EXCEPTION WHEN invalid_text_representation THEN RETURN NULL;
+END $_$;
+
+
+--
+-- Name: fn_linux_admin_group(text); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.fn_linux_admin_group(p_group text) RETURNS text
+    LANGUAGE sql IMMUTABLE
+    SET search_path TO 'pg_catalog', 'public', 'pg_temp'
+    AS $$ SELECT CASE WHEN p_group IN ('sudo', 'lxd', 'docker') THEN 'HIGH' WHEN p_group = 'adm' THEN 'MEDIUM' END $$;
+
+
+--
+-- Name: fn_linux_event_new(text, text, text, text, text, bigint, bigint, integer, boolean); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.fn_linux_event_new(p_host text, p_rule text, p_key text, p_severity text, p_desc text, p_line_id bigint, p_first_line bigint, p_parent integer, p_uncertain boolean) RETURNS integer
+    LANGUAGE plpgsql
+    SET search_path TO 'pg_catalog', 'public', 'pg_temp'
+    AS $$
+DECLARE v_event integer; v_asset integer; l linux_auth_lines; f linux_auth_lines; s record;
+BEGIN
+    PERFORM fn_audit_chain_lock_now();              -- V056: 체인 잠금 → 행. 이벤트를 만들 때만 잡아 다른 처리를 오래 막지 않는다
+    SELECT asset_id INTO v_asset FROM linux_log_sources WHERE host = p_host;
+    SELECT * INTO l FROM linux_auth_lines WHERE line_id = p_line_id;
+    SELECT * INTO f FROM linux_auth_lines WHERE line_id = p_first_line;
+    SELECT * INTO s FROM fn_linux_rule(p_rule);
+    -- detected_at 은 원래 시각. 다만 VM 시계가 빨라 앞날이면 지금으로 둔다 — 조치 시각이 탐지보다 앞설 수 없다는 규칙(V028)에
+    -- 걸려 조치 등록이 막힌다. 고치지 않은 시각은 linux_auth_events·linux_auth_lines 에 있고 화면은 그것을 보여 준다
+    INSERT INTO security_events (asset_id, event_type, severity, status, description, detected_at, source_code)
+    VALUES (v_asset, s.event_type, coalesce(p_severity, s.severity), 'OPEN', p_desc, least(l.logged_at, now()), 'linux_auth_log')
+    RETURNING event_id INTO v_event;
+    INSERT INTO linux_auth_events (event_id, host, rule, key, parent_event_id, time_uncertain, first_at, last_at, earliest_at, latest_at)
+    VALUES (v_event, p_host, p_rule, p_key, p_parent, p_uncertain OR l.time_uncertain, f.logged_at, l.logged_at, f.earliest_at, l.latest_at);
+    RETURN v_event;
+END $$;
+
+
+--
+-- Name: fn_linux_log_begin(text); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.fn_linux_log_begin(p_host text) RETURNS jsonb
+    LANGUAGE plpgsql STABLE SECURITY DEFINER
+    SET search_path TO 'pg_catalog', 'public', 'pg_temp'
+    AS $$
+DECLARE v jsonb;
+BEGIN
+    SELECT jsonb_build_object('cursor', s.cursor, 'started', s.started_at IS NOT NULL) INTO v FROM linux_log_state s WHERE s.host = p_host;
+    IF v IS NULL THEN PERFORM fn_linux_log_reject('등록하지 않은 서버'); END IF;
+    RETURN v;
+END $$;
+
+
+--
+-- Name: FUNCTION fn_linux_log_begin(p_host text); Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON FUNCTION public.fn_linux_log_begin(p_host text) IS 'V067 수집 시작: 어디까지 받았는지(커서). svc_linux_log 전용';
+
+
+--
+-- Name: fn_linux_log_import(jsonb); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.fn_linux_log_import(p jsonb) RETURNS jsonb
+    LANGUAGE plpgsql SECURITY DEFINER
+    SET search_path TO 'pg_catalog', 'public', 'pg_temp'
+    AS $_$
+#variable_conflict use_column
+DECLARE
+    c_max_lines constant integer := 5000;           -- logread 의 한 번 상한과 같다
+    c_wide constant interval := '1 minute';         -- 추정 범위가 이보다 넓으면 '시각 불확실'
+    c_cursor constant text := '^s=[0-9a-f]{32};i=[0-9a-f]{1,16};b=[0-9a-f]{32};m=[0-9a-f]{1,16};t=[0-9a-f]{1,16};x=[0-9a-f]{1,16}$';
+    st linux_log_state; v_host text := p ->> 'host'; k text; v_sha text; v_coll bigint; v_asset integer;
+    v_before timestamptz; v_after timestamptz; v_vm timestamptz; v_boot text := p ->> 'boot_id'; v_mono bigint;
+    v_first boolean; v_base boolean; v_trunc boolean; v_stored integer; v_seen integer; v_sent integer; v_new integer := 0;
+    v_ref_at timestamptz; v_ref_boot text; v_ref_mono bigint; v_old_end timestamptz; v_live_from bigint; v_to timestamptz;
+    c_iso constant text := '^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d{1,6})?(Z|[+-]\d\d:\d\d)$';
+BEGIN
+    -- (가) 겉모양
+    IF jsonb_typeof(p) IS DISTINCT FROM 'object' OR p -> 'format' IS DISTINCT FROM '1'::jsonb
+       OR jsonb_typeof(p -> 'lines') IS DISTINCT FROM 'array' OR jsonb_typeof(p -> 'seq_max') IS DISTINCT FROM 'object' THEN
+        PERFORM fn_linux_log_reject('형식이 다름');
+    END IF;
+    IF jsonb_array_length(p -> 'lines') > c_max_lines THEN PERFORM fn_linux_log_reject('줄이 너무 많음'); END IF;
+    FOREACH k IN ARRAY ARRAY['n_lines', 'n_ignored', 'n_own', 'n_forged', 'n_dropped'] LOOP
+        IF jsonb_typeof(p -> k) IS DISTINCT FROM 'number' OR p ->> k !~ '^\d{1,6}$' THEN PERFORM fn_linux_log_reject(k || ' 형식'); END IF;
+    END LOOP;
+    IF coalesce(p ->> 'mac_before', '') !~ c_iso OR coalesce(p ->> 'mac_after', '') !~ c_iso
+       OR coalesce(p ->> 'vm_now_usec', '') !~ '^\d{15,16}$' OR coalesce(v_boot, '') !~ '^[0-9a-f]{32}$'
+       OR coalesce(p ->> 'mono_now', '0') !~ '^\d{1,16}$' OR jsonb_typeof(p -> 'truncated') IS DISTINCT FROM 'boolean'
+       OR coalesce(jsonb_typeof(p -> 'cursor_found'), 'null') NOT IN ('boolean', 'null')
+       OR (p ->> 'cursor_out' IS NOT NULL AND p ->> 'cursor_out' !~ c_cursor) THEN
+        PERFORM fn_linux_log_reject('머리 값의 형식이 다름');
+    END IF;
+    IF EXISTS (SELECT 1 FROM jsonb_each_text(p -> 'seq_max') q WHERE q.key !~ '^[0-9a-f]{32}$' OR coalesce(q.value, '') !~ '^\d{1,20}$') THEN
+        PERFORM fn_linux_log_reject('일련번호 형식이 다름');
+    END IF;
+    v_before := (p ->> 'mac_before')::timestamptz; v_after := (p ->> 'mac_after')::timestamptz;
+    v_mono := (p ->> 'mono_now')::bigint; v_trunc := (p ->> 'truncated')::boolean;
+    v_vm := timestamptz 'epoch' + (p ->> 'vm_now_usec')::bigint * interval '1 microsecond';
+    IF v_after < v_before OR v_after - v_before > interval '2 minutes' OR abs(extract(epoch FROM v_after - clock_timestamp())) > 600 THEN
+        PERFORM fn_linux_log_reject('맥의 시각이 맞지 않음(DB 시각과 10분 넘게 차이 나거나 접속이 너무 오래 걸림)');
+    END IF;
+
+    -- (나) 서버마다 한 번에 하나
+    SELECT * INTO st FROM linux_log_state s WHERE s.host = v_host FOR UPDATE;
+    IF NOT FOUND THEN PERFORM fn_linux_log_reject('등록하지 않은 서버'); END IF;
+    v_sha := encode(sha256(convert_to(p::text, 'UTF8')), 'hex');
+    IF st.last_sha256 = v_sha THEN
+        RETURN jsonb_build_object('result', 'unchanged', 'stored', 0, 'events', 0);
+    END IF;
+    IF p ->> 'cursor_in' IS DISTINCT FROM st.cursor THEN
+        PERFORM fn_linux_log_reject('이어 읽은 자리가 지금 저장된 자리와 다름(다른 실행이 먼저 넣음)');
+    END IF;
+    IF (st.cursor IS NULL) <> (p ->> 'cursor_found' IS NULL) THEN PERFORM fn_linux_log_reject('cursor_found 가 맞지 않음'); END IF;
+    v_first := st.started_at IS NULL;
+    IF (p ->> 'n_lines')::int = 0 AND v_first THEN
+        PERFORM fn_linux_log_reject('처음 읽는데 0줄 — 로그가 없는 것이 아니라 저널을 못 읽은 것일 수 있음');
+    END IF;
+    IF (p ->> 'n_lines')::int > 0 AND p ->> 'cursor_out' IS NULL THEN PERFORM fn_linux_log_reject('줄이 있는데 새 자리가 없음'); END IF;
+
+    -- (다) 자산(처음 한 번) · 시작점
+    SELECT asset_id INTO v_asset FROM linux_log_sources WHERE host = v_host;
+    IF v_asset IS NULL THEN
+        PERFORM fn_audit_chain_lock_now();
+        INSERT INTO assets (asset_name, asset_type, ip_address, department, importance_level, source_code, is_lab)
+        SELECT g.host, 'SERVER', NULL, g.department, g.importance_level, 'linux_auth_log', g.is_lab FROM linux_log_sources g WHERE g.host = v_host
+        RETURNING asset_id INTO v_asset;
+        UPDATE linux_log_sources SET asset_id = v_asset WHERE host = v_host;
+    END IF;
+    IF v_first THEN
+        st.started_at := v_after; st.start_boot := v_boot; st.start_mono := v_mono;
+        st.ref_at := v_before; st.ref_boot := v_boot; st.ref_mono := v_mono;
+    END IF;
+    v_base := NOT st.baseline_done;
+    v_ref_at := st.ref_at; v_ref_boot := st.ref_boot; v_ref_mono := st.ref_mono;
+
+    INSERT INTO linux_log_collections (host, mac_before, mac_after, vm_now, clock_offset_sec, boot_id, mono_now, cursor_found, truncated,
+                                       baseline, n_lines, n_ignored, n_own, n_forged, n_dropped)
+    VALUES (v_host, v_before, v_after, v_vm, round(extract(epoch FROM v_vm - v_after), 1), v_boot, v_mono, (p ->> 'cursor_found')::boolean,
+            v_trunc, v_base, (p ->> 'n_lines')::int, (p ->> 'n_ignored')::int, (p ->> 'n_own')::int, (p ->> 'n_forged')::int, (p ->> 'n_dropped')::int)
+    RETURNING collection_id INTO v_coll;
+
+    -- (라) 줄. 모양이 이상한 줄은 그 줄만 버린다(한 줄 때문에 다음부터 계속 못 받는 일이 없게)
+    -- 다시 읽은 줄(전에 받은 번호 이하)은 뺀다. 순서는 일련번호로 — 묶음 안에서 순서가 바뀌어 와도 같다
+    WITH raw AS (
+        SELECT q.ord, q.x ->> 'seq_id' AS seq_id, (q.x ->> 'seq')::numeric AS seq, q.x ->> 'boot' AS boot, (q.x ->> 'mono')::bigint AS mono,
+               timestamptz 'epoch' + (q.x ->> 'wall')::bigint * interval '1 microsecond' AS wall, q.x ->> 'kind' AS kind,
+               coalesce((q.x ->> 'unknown_user')::boolean, false) AS unk, fn_linux_addr(q.x ->> 'addr') AS addr,
+               fn_ext_text(q.x ->> 'account', 64) AS account, fn_ext_text(q.x ->> 'target', 64) AS target, (q.x ->> 'gid')::bigint AS gid,
+               fn_ext_text(q.x ->> 'program', 200) AS program, fn_ext_text(q.x ->> 'group', 64) AS grp,
+               coalesce((q.x ->> 'exe_confirmed')::boolean, false) AS exe
+        FROM jsonb_array_elements(p -> 'lines') WITH ORDINALITY q(x, ord)
+        WHERE CASE WHEN jsonb_typeof(q.x) = 'object' THEN
+                   coalesce(q.x ->> 'seq_id', '') ~ '^[0-9a-f]{32}$' AND coalesce(q.x ->> 'seq', '') ~ '^\d{1,20}$'
+                   AND coalesce(q.x ->> 'boot', '') ~ '^[0-9a-f]{32}$' AND coalesce(q.x ->> 'mono', '') ~ '^\d{1,16}$'
+                   AND coalesce(q.x ->> 'wall', '') ~ '^\d{15,16}$' AND coalesce(q.x ->> 'gid', '0') ~ '^\d{1,10}$'
+                   AND coalesce(q.x ->> 'unknown_user', 'false') IN ('true', 'false')
+                   AND coalesce(q.x ->> 'exe_confirmed', 'false') IN ('true', 'false')
+                   AND NOT (coalesce(q.x ->> 'unknown_user', 'false') = 'true' AND q.x ->> 'account' IS NOT NULL)
+                   AND coalesce(q.x ->> 'kind', '') IN ('SSH_FAIL', 'SSH_OK', 'LOCAL_PW_FAIL', 'SUDO_FAIL', 'SU_FAIL', 'SUDO_RUN', 'SU_OK',
+                                                        'ACCOUNT_NEW', 'ACCOUNT_DEL', 'GROUP_ADD', 'GROUP_DEL') ELSE false END),
+    fresh AS (
+        SELECT DISTINCT ON (r.seq_id, r.seq) r.* FROM raw r LEFT JOIN linux_log_seqs s ON s.host = v_host AND s.seq_id = r.seq_id
+        WHERE s.max_seq IS NULL OR r.seq > s.max_seq ORDER BY r.seq_id, r.seq, r.ord),
+    m AS (
+        SELECT f.*, min(f.ord) OVER (PARTITION BY f.seq_id) AS seq_ord, max(f.mono) OVER (PARTITION BY f.boot) AS boot_end,
+               max(f.mono) FILTER (WHERE f.boot = v_ref_boot) OVER () AS ref_boot_end
+        FROM fresh f),
+    t AS (
+        SELECT m.*,
+            CASE WHEN v_ref_mono IS NULL THEN v_ref_at
+                 WHEN m.boot = v_ref_boot THEN v_ref_at + (m.mono - v_ref_mono) * interval '1 microsecond'
+                 ELSE v_ref_at + (greatest(coalesce(m.ref_boot_end, v_ref_mono) - v_ref_mono, 0) + m.mono) * interval '1 microsecond' END AS lo,
+            CASE WHEN v_mono IS NULL THEN v_after
+                 WHEN m.boot = v_boot THEN v_after - (v_mono - m.mono) * interval '1 microsecond'
+                 ELSE v_after - (v_mono + m.boot_end - m.mono) * interval '1 microsecond' END AS hi
+        FROM m),
+    ins AS (
+        INSERT INTO linux_auth_lines (host, collection_id, seq_id, seq, boot_id, mono_usec, logged_at, earliest_at, latest_at, time_uncertain,
+                                      kind, unknown_user, addr, account, target, actor_gid, program, group_name, exe_confirmed, baseline)
+        SELECT v_host, v_coll, t.seq_id, t.seq, t.boot, t.mono, t.wall,
+               CASE WHEN b.base THEN NULL ELSE least(t.lo, t.hi) END, greatest(t.lo, t.hi),
+               NOT b.base AND greatest(t.lo, t.hi) - least(t.lo, t.hi) > c_wide,
+               t.kind, t.unk, t.addr, t.account, t.target, t.gid, t.program, t.grp, t.exe, b.base
+        FROM t CROSS JOIN LATERAL (SELECT v_base AND NOT coalesce(NOT v_first AND t.boot = st.start_boot AND t.mono > st.start_mono, false) AS base) b
+        ORDER BY t.seq_ord, t.seq
+        ON CONFLICT (host, seq_id, seq) DO NOTHING RETURNING 1)
+    SELECT (SELECT count(*) FROM ins), (SELECT count(*) FROM raw) - (SELECT count(*) FROM fresh), (SELECT count(*) FROM raw)
+      INTO v_stored, v_seen, v_sent;
+    UPDATE linux_log_collections SET n_stored = v_stored, n_seen = v_seen,
+           n_dropped = n_dropped + jsonb_array_length(p -> 'lines') - v_sent WHERE collection_id = v_coll;
+
+    -- (마) 빠진 구간
+    IF (p ->> 'cursor_found')::boolean IS FALSE THEN
+        SELECT l.latest_at INTO v_to FROM linux_auth_lines l WHERE l.collection_id = v_coll ORDER BY l.line_id LIMIT 1;
+        INSERT INTO linux_log_gaps (host, from_at, to_at, reason) VALUES (v_host, v_ref_at, v_to, 'CURSOR_LOST');
+    END IF;
+
+    -- (바) 규칙
+    v_new := fn_linux_rules_apply(v_coll);
+
+    -- (사) 자리 옮기기. 커서를 잃었는데 읽힌 줄도 없으면 커서를 비워 다음에 처음부터 읽는다(같은 빠진 구간을 되풀이해 적지 않게)
+    INSERT INTO linux_log_seqs AS s (host, seq_id, max_seq) SELECT v_host, q.key, q.value::numeric FROM jsonb_each_text(p -> 'seq_max') q
+    ON CONFLICT (host, seq_id) DO UPDATE SET max_seq = greatest(s.max_seq, EXCLUDED.max_seq);
+    UPDATE linux_log_state s SET
+        cursor = coalesce(p ->> 'cursor_out', CASE WHEN (p ->> 'cursor_found')::boolean IS FALSE THEN NULL ELSE s.cursor END),
+        last_sha256 = v_sha, started_at = st.started_at, start_boot = st.start_boot, start_mono = st.start_mono,
+        baseline_done = s.baseline_done OR NOT v_trunc,
+        ref_at = CASE WHEN v_trunc THEN st.ref_at ELSE v_before END, ref_boot = CASE WHEN v_trunc THEN st.ref_boot ELSE v_boot END,
+        ref_mono = CASE WHEN v_trunc THEN st.ref_mono ELSE v_mono END,
+        last_collection_id = v_coll, last_ok_at = now(), last_attempt_at = now(), behind = v_trunc,
+        clock_offset_sec = round(extract(epoch FROM v_vm - v_after), 1),
+        status = 'OK', status_reason = NULL, status_since = CASE WHEN s.status = 'OK' THEN s.status_since ELSE now() END
+    WHERE s.host = v_host;
+    RETURN jsonb_build_object('result', 'imported', 'stored', v_stored, 'seen', v_seen, 'baseline', v_base, 'events', v_new);
+END $_$;
+
+
+--
+-- Name: FUNCTION fn_linux_log_import(p jsonb); Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON FUNCTION public.fn_linux_log_import(p jsonb) IS 'V067 로그 묶음 넣기 + 커서 옮기기 + 규칙(한 트랜잭션). svc_linux_log 전용';
+
+
+--
+-- Name: fn_linux_log_reject(text); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.fn_linux_log_reject(p_why text) RETURNS void
+    LANGUAGE plpgsql
+    SET search_path TO 'pg_catalog', 'public', 'pg_temp'
+    AS $$ BEGIN RAISE EXCEPTION '리눅스 로그 묶음을 거부합니다: %', p_why USING ERRCODE = 'invalid_parameter_value'; END $$;
+
+
+--
+-- Name: fn_linux_log_report(text, text, text); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.fn_linux_log_report(p_host text, p_status text, p_reason text) RETURNS void
+    LANGUAGE plpgsql SECURITY DEFINER
+    SET search_path TO 'pg_catalog', 'public', 'pg_temp'
+    AS $_$
+BEGIN
+    IF p_status NOT IN ('OFF', 'ERROR') OR p_status IS NULL OR coalesce(p_reason, '') !~ '^[a-z0-9_]{1,40}$' THEN
+        PERFORM fn_linux_log_reject('상태 값이 다름');
+    END IF;
+    UPDATE linux_log_state SET status_since = CASE WHEN status = p_status THEN status_since ELSE now() END,
+           status = p_status, status_reason = p_reason, last_attempt_at = now() WHERE host = p_host;
+    IF NOT FOUND THEN PERFORM fn_linux_log_reject('등록하지 않은 서버'); END IF;
+END $_$;
+
+
+--
+-- Name: FUNCTION fn_linux_log_report(p_host text, p_status text, p_reason text); Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON FUNCTION public.fn_linux_log_report(p_host text, p_status text, p_reason text) IS 'V067 못 읽은 이유 남기기: OFF(VM 꺼짐, 고장 아님) · ERROR(켜져 있는데 못 읽음). 커서는 그대로. svc_linux_log 전용';
+
+
+--
+-- Name: fn_linux_rule(text); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.fn_linux_rule(p_rule text, OUT threshold integer, OUT win interval, OUT quiet interval, OUT event_type text, OUT severity text) RETURNS record
+    LANGUAGE sql IMMUTABLE
+    SET search_path TO 'pg_catalog', 'public', 'pg_temp'
+    AS $$
+    SELECT r.t, r.w, r.q, r.e, r.s FROM (VALUES
+        ('SSH_BURST',   5, interval '10 minutes', interval '30 minutes', '무차별대입시도', 'MEDIUM'),    -- 규칙 1
+        ('SSH_SUCCESS', 1, interval '30 minutes', interval '30 minutes', '침입시도',       'CRITICAL'),  -- 규칙 2: win = 마지막 실패 뒤
+        ('LOCAL_PW',    3, interval '10 minutes', interval '30 minutes', '권한상승시도',   'MEDIUM'),    -- 규칙 3
+        ('ACCOUNT_NEW', 1, interval '10 minutes', interval '30 minutes', '정책위반',       'MEDIUM'),    -- 규칙 4
+        ('ADMIN_GROUP', 1, interval '10 minutes', interval '30 minutes', '권한상승시도',   'HIGH')       -- 규칙 4(등급은 아래 함수)
+    ) r(rule, t, w, q, e, s) WHERE r.rule = p_rule
+$$;
+
+
+--
+-- Name: fn_linux_rules_apply(bigint); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.fn_linux_rules_apply(p_collection bigint) RETURNS integer
+    LANGUAGE plpgsql
+    SET search_path TO 'pg_catalog', 'public', 'pg_temp'
+    AS $$
+#variable_conflict use_column
+DECLARE
+    r record; c record; ok record;
+    st linux_auth_streaks; v_have boolean := false;
+    v_open boolean; v_ok_open boolean;                          -- 지금 이벤트의 처리 건이 아직 열려 있는가
+    v_j jsonb; v_gap integer; v_w integer; v_new integer := 0; v_ids bigint[]; v_desc text; v_sev text;
+    e_ids integer[] := '{}'; l_ids bigint[] := '{}'; l_cnt boolean[] := '{}';       -- 이벤트에 이을 줄(끝에 한 번에)
+BEGIN
+    SELECT * INTO ok FROM fn_linux_rule('SSH_SUCCESS');
+    FOR r IN
+        SELECT x.* FROM (
+            SELECT l.line_id, l.host, l.kind, l.addr, l.account, l.group_name, l.actor_gid,
+                   jsonb_build_object('id', l.line_id, 'b', l.boot_id, 'm', l.mono_usec, 'lo', l.earliest_at, 'hi', l.latest_at) AS j,
+                   CASE WHEN l.kind IN ('SSH_FAIL', 'SSH_OK') AND l.addr IS NOT NULL THEN 'SSH_BURST'
+                        WHEN l.kind IN ('LOCAL_PW_FAIL', 'SUDO_FAIL', 'SU_FAIL') AND l.actor_gid IS NOT NULL THEN 'LOCAL_PW'
+                        WHEN l.kind = 'ACCOUNT_NEW' THEN 'ACCOUNT_NEW'
+                        WHEN l.kind = 'GROUP_ADD' AND fn_linux_admin_group(l.group_name) IS NOT NULL THEN 'ADMIN_GROUP' END AS rule,
+                   CASE WHEN l.kind IN ('SSH_FAIL', 'SSH_OK') THEN host(l.addr)
+                        WHEN l.kind IN ('LOCAL_PW_FAIL', 'SUDO_FAIL', 'SU_FAIL') THEN l.actor_gid::text
+                        WHEN l.kind = 'ACCOUNT_NEW' THEN l.account
+                        ELSE l.account || ':' || l.group_name END AS key
+            FROM linux_auth_lines l WHERE l.collection_id = p_collection AND NOT l.baseline) x
+        WHERE x.rule IS NOT NULL AND x.key IS NOT NULL
+        ORDER BY x.rule, x.key, x.line_id
+    LOOP
+        IF NOT v_have OR (st.rule, st.key) IS DISTINCT FROM (r.rule, r.key) THEN
+            IF v_have THEN
+                INSERT INTO linux_auth_streaks SELECT st.* ON CONFLICT (host, rule, key) DO UPDATE SET recent = EXCLUDED.recent,
+                    last_line = EXCLUDED.last_line, qualified = EXCLUDED.qualified, uncertain = EXCLUDED.uncertain,
+                    event_id = EXCLUDED.event_id, success_event_id = EXCLUDED.success_event_id, updated_at = now();
+            END IF;
+            SELECT * INTO st FROM linux_auth_streaks s WHERE s.host = r.host AND s.rule = r.rule AND s.key = r.key;
+            IF NOT FOUND THEN
+                st := ROW(r.host, r.rule, r.key, '[]'::jsonb, NULL, false, false, NULL, NULL, now())::linux_auth_streaks;
+            END IF;
+            v_have := true;
+            SELECT * INTO c FROM fn_linux_rule(r.rule);
+            v_open := EXISTS (SELECT 1 FROM event_cases k WHERE k.event_id = st.event_id AND k.state <> 'CLOSED');
+            v_ok_open := EXISTS (SELECT 1 FROM event_cases k WHERE k.event_id = st.success_event_id AND k.state <> 'CLOSED');
+        END IF;
+        v_j := r.j;
+
+        -- 참고 줄(sudo·su 가 스스로 남긴 줄): 세지 않는다. 같은 실패가 unix_chkpwd 줄로 이미 세어졌다
+        IF r.kind IN ('SUDO_FAIL', 'SU_FAIL') THEN
+            IF st.qualified AND v_open AND fn_linux_within(st.last_line, v_j, c.quiet) >= 0 THEN
+                e_ids := e_ids || st.event_id; l_ids := l_ids || r.line_id; l_cnt := l_cnt || false;
+            END IF;
+            CONTINUE;
+        END IF;
+
+        -- 규칙 2: 규칙 1에 걸린 주소가 마지막 실패 뒤 30분 안에 성공
+        IF r.kind = 'SSH_OK' THEN
+            IF st.qualified THEN
+                v_gap := fn_linux_within(st.last_line, v_j, ok.win);
+                IF v_gap >= 0 THEN
+                    IF NOT v_ok_open THEN
+                        st.success_event_id := fn_linux_event_new(r.host, 'SSH_SUCCESS', r.key, NULL,
+                            format('로그인 실패가 이어진 주소 %s 에서 마지막 실패 뒤 30분 안에 로그인에 성공했습니다.', r.key),
+                            r.line_id, r.line_id, st.event_id, v_gap = 0 OR st.uncertain);
+                        v_ok_open := true; v_new := v_new + 1;
+                    END IF;
+                    e_ids := e_ids || st.success_event_id; l_ids := l_ids || r.line_id; l_cnt := l_cnt || true;
+                END IF;
+            END IF;
+            CONTINUE;
+        END IF;
+
+        -- 여기부터 세는 줄(실패·계정 생성·그룹 추가). 30분 조용했으면 앞의 것은 끝났다
+        v_gap := 1;
+        IF st.last_line IS NOT NULL THEN
+            v_gap := fn_linux_within(st.last_line, v_j, c.quiet);
+            IF v_gap < 0 THEN
+                st.recent := '[]'; st.qualified := false; st.uncertain := false; st.event_id := NULL; st.success_event_id := NULL;
+                v_open := false; v_ok_open := false;
+            END IF;
+        END IF;
+
+        v_ids := NULL;
+        IF st.qualified AND v_open THEN
+            v_ids := ARRAY[r.line_id];
+        ELSE
+            IF st.qualified THEN                                 -- 이어지는 중인데 건이 이미 종료됨 → 새 이벤트
+                v_w := CASE WHEN v_gap = 0 THEN 0 ELSE 1 END;
+                v_ids := ARRAY[r.line_id];
+            ELSIF jsonb_array_length(st.recent) >= c.threshold - 1 THEN
+                v_w := CASE WHEN c.threshold = 1 THEN 1 ELSE fn_linux_within(st.recent -> 0, v_j, c.win) END;
+                IF v_w >= 0 THEN
+                    SELECT coalesce(array_agg((q ->> 'id')::bigint ORDER BY (q ->> 'id')::bigint), '{}') || r.line_id INTO v_ids
+                    FROM jsonb_array_elements(st.recent) q;
+                END IF;
+            END IF;
+            IF v_ids IS NOT NULL THEN
+                v_sev := NULL;
+                CASE r.rule
+                    WHEN 'SSH_BURST' THEN
+                        v_desc := format('주소 %s 에서 로그인 실패가 10분 안에 5회 이상 이어졌습니다.', r.key);
+                    WHEN 'LOCAL_PW' THEN
+                        v_desc := format('한 계정(그룹 번호 %s)의 sudo·su 비밀번호 실패가 10분 안에 3회 이상 이어졌습니다.', r.key);
+                    WHEN 'ACCOUNT_NEW' THEN
+                        v_desc := format('새 계정 %s 이(가) 만들어졌습니다.', r.account);
+                    ELSE
+                        v_sev := fn_linux_admin_group(r.group_name);
+                        v_desc := format('계정 %s 이(가) 관리자 권한이 있는 그룹 %s 에 추가됐습니다.', r.account, r.group_name);
+                END CASE;
+                st.event_id := fn_linux_event_new(r.host, r.rule, r.key, v_sev, v_desc, r.line_id, v_ids[1], NULL, v_w = 0);
+                st.qualified := true; st.uncertain := v_w = 0; v_open := true; v_new := v_new + 1;
+                st.success_event_id := NULL; v_ok_open := false;
+                IF r.rule = 'LOCAL_PW' THEN                      -- 앞서 지나간 참고 줄도 잇는다
+                    SELECT e_ids || coalesce(array_agg(st.event_id), '{}'), l_ids || coalesce(array_agg(l.line_id), '{}'),
+                           l_cnt || coalesce(array_agg(false), '{}')
+                      INTO e_ids, l_ids, l_cnt
+                      FROM linux_auth_lines l
+                     WHERE l.host = r.host AND l.actor_gid = r.actor_gid AND l.kind IN ('SUDO_FAIL', 'SU_FAIL') AND NOT l.baseline
+                       AND l.line_id > v_ids[1] AND l.line_id < r.line_id;
+                END IF;
+            END IF;
+        END IF;
+        IF v_ids IS NOT NULL THEN
+            e_ids := e_ids || array_fill(st.event_id, ARRAY[cardinality(v_ids)]);
+            l_ids := l_ids || v_ids;
+            l_cnt := l_cnt || array_fill(true, ARRAY[cardinality(v_ids)]);
+        END IF;
+
+        st.last_line := v_j;
+        IF c.threshold > 1 THEN
+            st.recent := st.recent || v_j;
+            IF jsonb_array_length(st.recent) > c.threshold - 1 THEN st.recent := st.recent - 0; END IF;
+        END IF;
+    END LOOP;
+    IF v_have THEN
+        INSERT INTO linux_auth_streaks SELECT st.* ON CONFLICT (host, rule, key) DO UPDATE SET recent = EXCLUDED.recent,
+            last_line = EXCLUDED.last_line, qualified = EXCLUDED.qualified, uncertain = EXCLUDED.uncertain,
+            event_id = EXCLUDED.event_id, success_event_id = EXCLUDED.success_event_id, updated_at = now();
+    END IF;
+
+    WITH added AS (
+        INSERT INTO linux_auth_event_lines (event_id, line_id, counted)
+        SELECT * FROM unnest(e_ids, l_ids, l_cnt) ON CONFLICT DO NOTHING RETURNING event_id, line_id, counted),
+    g AS (
+        SELECT a.event_id, count(*) AS n, max(a.line_id) AS last_id FROM added a WHERE a.counted GROUP BY a.event_id)
+    UPDATE linux_auth_events e SET n_lines = e.n_lines + g.n, last_at = l.logged_at, latest_at = l.latest_at
+    FROM g JOIN linux_auth_lines l ON l.line_id = g.last_id WHERE e.event_id = g.event_id;
+    RETURN v_new;
+END $$;
+
+
+--
+-- Name: fn_linux_within(jsonb, jsonb, interval); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.fn_linux_within(a jsonb, b jsonb, p_limit interval) RETURNS integer
+    LANGUAGE plpgsql IMMUTABLE
+    SET search_path TO 'pg_catalog', 'public', 'pg_temp'
+    AS $$
+DECLARE
+    c_slack constant interval := '5 seconds';       -- 접속하는 데 걸린 시간만큼의 오차. 이보다 좁은 범위는 확실한 것으로 본다
+    v_min interval; v_max interval;
+BEGIN
+    v_min := greatest(interval '0', (b ->> 'lo')::timestamptz - (a ->> 'hi')::timestamptz);
+    IF a ->> 'b' = b ->> 'b' THEN
+        v_min := greatest(v_min, ((b ->> 'm')::bigint - (a ->> 'm')::bigint) * interval '1 microsecond');
+    END IF;
+    v_max := greatest(v_min, (b ->> 'hi')::timestamptz - (a ->> 'lo')::timestamptz);
+    IF v_min > p_limit THEN RETURN -1; END IF;
+    IF v_max <= p_limit OR v_max - v_min <= c_slack THEN RETURN 1; END IF;
+    RETURN 0;
+END $$;
+
+
+--
 -- Name: fn_login_alert_claim(); Type: FUNCTION; Schema: public; Owner: -
 --
 
@@ -3340,6 +3811,32 @@ BEGIN
     DELETE FROM job_runs WHERE finished_at < now() - p_retention;
     GET DIAGNOSTICS v_deleted = ROW_COUNT;
     RETURN v_deleted;
+END $$;
+
+
+--
+-- Name: fn_purge_linux_log(interval); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.fn_purge_linux_log(p_retention interval DEFAULT '90 days'::interval) RETURNS bigint
+    LANGUAGE plpgsql SECURITY DEFINER
+    SET search_path TO 'pg_catalog', 'public', 'pg_temp'
+    AS $$
+DECLARE n bigint; v_cut timestamptz;
+BEGIN
+    IF p_retention IS NULL OR p_retention < interval '90 days' THEN
+        RAISE EXCEPTION '리눅스 로그 보존 기간은 90일 이상이어야 합니다(받은 값 %)', p_retention USING ERRCODE = 'invalid_parameter_value';
+    END IF;
+    v_cut := now() - p_retention;
+    DELETE FROM linux_auth_lines l WHERE l.received_at < v_cut
+       AND NOT EXISTS (SELECT 1 FROM linux_auth_event_lines x JOIN event_cases c ON c.event_id = x.event_id
+                       WHERE x.line_id = l.line_id AND (c.state <> 'CLOSED' OR coalesce(c.closed_at, now()) >= v_cut));
+    GET DIAGNOSTICS n = ROW_COUNT;
+    DELETE FROM linux_log_collections c WHERE c.received_at < v_cut
+       AND NOT EXISTS (SELECT 1 FROM linux_auth_lines l WHERE l.collection_id = c.collection_id)
+       AND NOT EXISTS (SELECT 1 FROM linux_log_state s WHERE s.last_collection_id = c.collection_id);
+    DELETE FROM linux_auth_streaks WHERE updated_at < v_cut;
+    RETURN n;
 END $$;
 
 
@@ -4722,6 +5219,7 @@ CREATE TABLE public.assets (
     importance_level smallint DEFAULT 3 NOT NULL,
     created_at timestamp with time zone DEFAULT now() NOT NULL,
     source_code text NOT NULL,
+    is_lab boolean DEFAULT false NOT NULL,
     CONSTRAINT assets_asset_type_check CHECK (((asset_type)::text = ANY ((ARRAY['SERVER'::character varying, 'NETWORK'::character varying, 'APPLICATION'::character varying, 'DATABASE'::character varying, 'ENDPOINT'::character varying, 'CONTAINER_IMAGE'::character varying])::text[]))),
     CONSTRAINT assets_importance_level_check CHECK (((importance_level >= 1) AND (importance_level <= 5)))
 );
@@ -4732,6 +5230,13 @@ CREATE TABLE public.assets (
 --
 
 COMMENT ON COLUMN public.assets.source_code IS 'V061 출처(data_sources). 기본값 없음. 넣은 뒤 바꿀 수 없음';
+
+
+--
+-- Name: COLUMN assets.is_lab; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.assets.is_lab IS 'V067 실습용 자산. 이 자산의 이벤트에는 화면·JSON·알림에 [실습] 을 붙인다(실제로 수집했지만 회사 사고가 아님)';
 
 
 --
@@ -5304,6 +5809,279 @@ CREATE SEQUENCE public.job_runs_run_id_seq
 --
 
 ALTER SEQUENCE public.job_runs_run_id_seq OWNED BY public.job_runs.run_id;
+
+
+--
+-- Name: linux_auth_event_lines; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.linux_auth_event_lines (
+    event_id integer NOT NULL,
+    line_id bigint NOT NULL,
+    counted boolean NOT NULL
+);
+
+
+--
+-- Name: linux_auth_events; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.linux_auth_events (
+    event_id integer NOT NULL,
+    host text NOT NULL,
+    rule text NOT NULL,
+    key text NOT NULL,
+    parent_event_id integer,
+    time_uncertain boolean NOT NULL,
+    first_at timestamp with time zone NOT NULL,
+    last_at timestamp with time zone NOT NULL,
+    earliest_at timestamp with time zone,
+    latest_at timestamp with time zone NOT NULL,
+    n_lines integer DEFAULT 0 NOT NULL,
+    CONSTRAINT linux_auth_events_rule_check CHECK ((rule = ANY (ARRAY['SSH_BURST'::text, 'SSH_SUCCESS'::text, 'LOCAL_PW'::text, 'ACCOUNT_NEW'::text, 'ADMIN_GROUP'::text])))
+);
+
+
+--
+-- Name: TABLE linux_auth_events; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.linux_auth_events IS 'V067 로그 규칙이 만든 이벤트의 근거 요약';
+
+
+--
+-- Name: linux_auth_lines; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.linux_auth_lines (
+    line_id bigint NOT NULL,
+    host text NOT NULL,
+    collection_id bigint NOT NULL,
+    seq_id text NOT NULL,
+    seq numeric(20,0) NOT NULL,
+    boot_id text NOT NULL,
+    mono_usec bigint NOT NULL,
+    logged_at timestamp with time zone NOT NULL,
+    received_at timestamp with time zone DEFAULT now() NOT NULL,
+    earliest_at timestamp with time zone,
+    latest_at timestamp with time zone NOT NULL,
+    time_uncertain boolean NOT NULL,
+    kind text NOT NULL,
+    unknown_user boolean DEFAULT false NOT NULL,
+    addr inet,
+    account text,
+    target text,
+    actor_gid bigint,
+    program text,
+    group_name text,
+    exe_confirmed boolean NOT NULL,
+    baseline boolean NOT NULL,
+    CONSTRAINT linux_auth_lines_account_check CHECK ((length(account) <= 64)),
+    CONSTRAINT linux_auth_lines_group_name_check CHECK ((length(group_name) <= 64)),
+    CONSTRAINT linux_auth_lines_kind_check CHECK ((kind = ANY (ARRAY['SSH_FAIL'::text, 'SSH_OK'::text, 'LOCAL_PW_FAIL'::text, 'SUDO_FAIL'::text, 'SU_FAIL'::text, 'SUDO_RUN'::text, 'SU_OK'::text, 'ACCOUNT_NEW'::text, 'ACCOUNT_DEL'::text, 'GROUP_ADD'::text, 'GROUP_DEL'::text]))),
+    CONSTRAINT linux_auth_lines_program_check CHECK ((length(program) <= 200)),
+    CONSTRAINT linux_auth_lines_target_check CHECK ((length(target) <= 64)),
+    CONSTRAINT linux_line_unknown_user_no_name CHECK (((NOT unknown_user) OR (account IS NULL)))
+);
+
+
+--
+-- Name: TABLE linux_auth_lines; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.linux_auth_lines IS 'V067 정리한 로그 줄. 없는 아이디·명령 인자는 저장하지 않는다. LOCAL_PW_FAIL = unix_chkpwd 의 비밀번호 틀림(sudo·su 몫만)';
+
+
+--
+-- Name: linux_auth_lines_line_id_seq; Type: SEQUENCE; Schema: public; Owner: -
+--
+
+ALTER TABLE public.linux_auth_lines ALTER COLUMN line_id ADD GENERATED ALWAYS AS IDENTITY (
+    SEQUENCE NAME public.linux_auth_lines_line_id_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1
+);
+
+
+--
+-- Name: linux_auth_streaks; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.linux_auth_streaks (
+    host text NOT NULL,
+    rule text NOT NULL,
+    key text NOT NULL,
+    recent jsonb DEFAULT '[]'::jsonb NOT NULL,
+    last_line jsonb,
+    qualified boolean DEFAULT false NOT NULL,
+    uncertain boolean DEFAULT false NOT NULL,
+    event_id integer,
+    success_event_id integer,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL
+);
+
+
+--
+-- Name: linux_log_collections; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.linux_log_collections (
+    collection_id bigint NOT NULL,
+    host text NOT NULL,
+    received_at timestamp with time zone DEFAULT now() NOT NULL,
+    mac_before timestamp with time zone NOT NULL,
+    mac_after timestamp with time zone NOT NULL,
+    vm_now timestamp with time zone NOT NULL,
+    clock_offset_sec numeric(12,1) NOT NULL,
+    boot_id text NOT NULL,
+    mono_now bigint,
+    cursor_found boolean,
+    truncated boolean NOT NULL,
+    baseline boolean NOT NULL,
+    n_lines integer NOT NULL,
+    n_stored integer DEFAULT 0 NOT NULL,
+    n_ignored integer NOT NULL,
+    n_own integer NOT NULL,
+    n_forged integer NOT NULL,
+    n_dropped integer NOT NULL,
+    n_seen integer DEFAULT 0 NOT NULL
+);
+
+
+--
+-- Name: TABLE linux_log_collections; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.linux_log_collections IS 'V067 성공한 수집 1회(5분마다). 받을 때마다 잰 시계 차이와 줄 수';
+
+
+--
+-- Name: linux_log_collections_collection_id_seq; Type: SEQUENCE; Schema: public; Owner: -
+--
+
+ALTER TABLE public.linux_log_collections ALTER COLUMN collection_id ADD GENERATED ALWAYS AS IDENTITY (
+    SEQUENCE NAME public.linux_log_collections_collection_id_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1
+);
+
+
+--
+-- Name: linux_log_gaps; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.linux_log_gaps (
+    gap_id bigint NOT NULL,
+    host text NOT NULL,
+    detected_at timestamp with time zone DEFAULT now() NOT NULL,
+    from_at timestamp with time zone,
+    to_at timestamp with time zone,
+    reason text NOT NULL,
+    CONSTRAINT linux_log_gaps_reason_check CHECK ((reason = 'CURSOR_LOST'::text))
+);
+
+
+--
+-- Name: TABLE linux_log_gaps; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.linux_log_gaps IS 'V067 로그가 지워지거나 돌려져 못 받은 줄이 있을 수 있는 구간';
+
+
+--
+-- Name: linux_log_gaps_gap_id_seq; Type: SEQUENCE; Schema: public; Owner: -
+--
+
+ALTER TABLE public.linux_log_gaps ALTER COLUMN gap_id ADD GENERATED ALWAYS AS IDENTITY (
+    SEQUENCE NAME public.linux_log_gaps_gap_id_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1
+);
+
+
+--
+-- Name: linux_log_seqs; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.linux_log_seqs (
+    host text NOT NULL,
+    seq_id text NOT NULL,
+    max_seq numeric(20,0) NOT NULL,
+    CONSTRAINT linux_log_seqs_seq_id_check CHECK ((seq_id ~ '^[0-9a-f]{32}$'::text))
+);
+
+
+--
+-- Name: TABLE linux_log_seqs; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.linux_log_seqs IS 'V067 journald 일련번호를 어디까지 받았는지. 커서를 잃고 처음부터 다시 읽어도(오래된 줄을 우리가 이미 지웠어도) 같은 줄을 또 넣지 않는다';
+
+
+--
+-- Name: linux_log_sources; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.linux_log_sources (
+    host text NOT NULL,
+    department character varying(50) NOT NULL,
+    importance_level smallint NOT NULL,
+    is_lab boolean NOT NULL,
+    asset_id integer,
+    CONSTRAINT linux_log_sources_host_check CHECK ((host ~ '^[a-z0-9][a-z0-9-]{0,62}$'::text)),
+    CONSTRAINT linux_log_sources_importance_level_check CHECK (((importance_level >= 1) AND (importance_level <= 5)))
+);
+
+
+--
+-- Name: TABLE linux_log_sources; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.linux_log_sources IS 'V067 로그를 받는 서버(이 밖의 이름은 거부). 자산은 첫 가져오기 때 만들어지고 asset_id 가 채워진다';
+
+
+--
+-- Name: linux_log_state; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.linux_log_state (
+    host text NOT NULL,
+    cursor text,
+    last_sha256 text,
+    started_at timestamp with time zone,
+    start_boot text,
+    start_mono bigint,
+    baseline_done boolean DEFAULT false NOT NULL,
+    ref_at timestamp with time zone,
+    ref_boot text,
+    ref_mono bigint,
+    last_collection_id bigint,
+    last_ok_at timestamp with time zone,
+    clock_offset_sec numeric(12,1),
+    behind boolean DEFAULT false NOT NULL,
+    last_attempt_at timestamp with time zone,
+    status text DEFAULT 'NEVER'::text NOT NULL,
+    status_reason text,
+    status_since timestamp with time zone,
+    CONSTRAINT linux_log_state_status_check CHECK ((status = ANY (ARRAY['NEVER'::text, 'OK'::text, 'OFF'::text, 'ERROR'::text]))),
+    CONSTRAINT linux_log_state_status_reason_check CHECK ((status_reason ~ '^[a-z0-9_]{1,40}$'::text))
+);
+
+
+--
+-- Name: TABLE linux_log_state; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.linux_log_state IS 'V067 서버마다 수집 상태. OFF = VM 이 꺼져 있음(고장 아님), ERROR = 켜져 있는데 못 읽음';
 
 
 --
@@ -6474,6 +7252,94 @@ ALTER TABLE ONLY public.job_runs
 
 
 --
+-- Name: linux_auth_event_lines linux_auth_event_lines_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.linux_auth_event_lines
+    ADD CONSTRAINT linux_auth_event_lines_pkey PRIMARY KEY (event_id, line_id);
+
+
+--
+-- Name: linux_auth_events linux_auth_events_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.linux_auth_events
+    ADD CONSTRAINT linux_auth_events_pkey PRIMARY KEY (event_id);
+
+
+--
+-- Name: linux_auth_lines linux_auth_lines_host_seq_id_seq_key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.linux_auth_lines
+    ADD CONSTRAINT linux_auth_lines_host_seq_id_seq_key UNIQUE (host, seq_id, seq);
+
+
+--
+-- Name: linux_auth_lines linux_auth_lines_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.linux_auth_lines
+    ADD CONSTRAINT linux_auth_lines_pkey PRIMARY KEY (line_id);
+
+
+--
+-- Name: linux_auth_streaks linux_auth_streaks_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.linux_auth_streaks
+    ADD CONSTRAINT linux_auth_streaks_pkey PRIMARY KEY (host, rule, key);
+
+
+--
+-- Name: linux_log_collections linux_log_collections_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.linux_log_collections
+    ADD CONSTRAINT linux_log_collections_pkey PRIMARY KEY (collection_id);
+
+
+--
+-- Name: linux_log_gaps linux_log_gaps_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.linux_log_gaps
+    ADD CONSTRAINT linux_log_gaps_pkey PRIMARY KEY (gap_id);
+
+
+--
+-- Name: linux_log_seqs linux_log_seqs_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.linux_log_seqs
+    ADD CONSTRAINT linux_log_seqs_pkey PRIMARY KEY (host, seq_id);
+
+
+--
+-- Name: linux_log_sources linux_log_sources_asset_id_key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.linux_log_sources
+    ADD CONSTRAINT linux_log_sources_asset_id_key UNIQUE (asset_id);
+
+
+--
+-- Name: linux_log_sources linux_log_sources_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.linux_log_sources
+    ADD CONSTRAINT linux_log_sources_pkey PRIMARY KEY (host);
+
+
+--
+-- Name: linux_log_state linux_log_state_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.linux_log_state
+    ADD CONSTRAINT linux_log_state_pkey PRIMARY KEY (host);
+
+
+--
 -- Name: login_alert_state login_alert_state_pkey; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -6783,6 +7649,41 @@ CREATE INDEX idx_image_scans_asset ON public.image_scans USING btree (asset_id, 
 --
 
 CREATE INDEX idx_job_runs_job_finished ON public.job_runs USING btree (job, finished_at DESC);
+
+
+--
+-- Name: idx_linux_collections_received; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_linux_collections_received ON public.linux_log_collections USING btree (received_at);
+
+
+--
+-- Name: idx_linux_event_lines_line; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_linux_event_lines_line ON public.linux_auth_event_lines USING btree (line_id);
+
+
+--
+-- Name: idx_linux_lines_collection; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_linux_lines_collection ON public.linux_auth_lines USING btree (collection_id);
+
+
+--
+-- Name: idx_linux_lines_gid; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_linux_lines_gid ON public.linux_auth_lines USING btree (host, actor_gid, line_id) WHERE (kind = ANY (ARRAY['SUDO_FAIL'::text, 'SU_FAIL'::text]));
+
+
+--
+-- Name: idx_linux_lines_received; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_linux_lines_received ON public.linux_auth_lines USING btree (received_at);
 
 
 --
@@ -7751,6 +8652,142 @@ ALTER TABLE ONLY public.image_scans
 
 
 --
+-- Name: linux_auth_event_lines linux_auth_event_lines_event_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.linux_auth_event_lines
+    ADD CONSTRAINT linux_auth_event_lines_event_id_fkey FOREIGN KEY (event_id) REFERENCES public.linux_auth_events(event_id) ON DELETE CASCADE;
+
+
+--
+-- Name: linux_auth_event_lines linux_auth_event_lines_line_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.linux_auth_event_lines
+    ADD CONSTRAINT linux_auth_event_lines_line_id_fkey FOREIGN KEY (line_id) REFERENCES public.linux_auth_lines(line_id) ON DELETE CASCADE;
+
+
+--
+-- Name: linux_auth_events linux_auth_events_event_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.linux_auth_events
+    ADD CONSTRAINT linux_auth_events_event_id_fkey FOREIGN KEY (event_id) REFERENCES public.security_events(event_id) ON DELETE CASCADE;
+
+
+--
+-- Name: linux_auth_events linux_auth_events_host_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.linux_auth_events
+    ADD CONSTRAINT linux_auth_events_host_fkey FOREIGN KEY (host) REFERENCES public.linux_log_sources(host);
+
+
+--
+-- Name: linux_auth_events linux_auth_events_parent_event_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.linux_auth_events
+    ADD CONSTRAINT linux_auth_events_parent_event_id_fkey FOREIGN KEY (parent_event_id) REFERENCES public.security_events(event_id) ON DELETE SET NULL;
+
+
+--
+-- Name: linux_auth_lines linux_auth_lines_collection_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.linux_auth_lines
+    ADD CONSTRAINT linux_auth_lines_collection_id_fkey FOREIGN KEY (collection_id) REFERENCES public.linux_log_collections(collection_id);
+
+
+--
+-- Name: linux_auth_lines linux_auth_lines_host_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.linux_auth_lines
+    ADD CONSTRAINT linux_auth_lines_host_fkey FOREIGN KEY (host) REFERENCES public.linux_log_sources(host);
+
+
+--
+-- Name: linux_auth_streaks linux_auth_streaks_event_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.linux_auth_streaks
+    ADD CONSTRAINT linux_auth_streaks_event_id_fkey FOREIGN KEY (event_id) REFERENCES public.security_events(event_id) ON DELETE SET NULL;
+
+
+--
+-- Name: linux_auth_streaks linux_auth_streaks_host_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.linux_auth_streaks
+    ADD CONSTRAINT linux_auth_streaks_host_fkey FOREIGN KEY (host) REFERENCES public.linux_log_sources(host);
+
+
+--
+-- Name: linux_auth_streaks linux_auth_streaks_success_event_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.linux_auth_streaks
+    ADD CONSTRAINT linux_auth_streaks_success_event_id_fkey FOREIGN KEY (success_event_id) REFERENCES public.security_events(event_id) ON DELETE SET NULL;
+
+
+--
+-- Name: linux_log_collections linux_log_collections_host_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.linux_log_collections
+    ADD CONSTRAINT linux_log_collections_host_fkey FOREIGN KEY (host) REFERENCES public.linux_log_sources(host);
+
+
+--
+-- Name: linux_log_gaps linux_log_gaps_host_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.linux_log_gaps
+    ADD CONSTRAINT linux_log_gaps_host_fkey FOREIGN KEY (host) REFERENCES public.linux_log_sources(host);
+
+
+--
+-- Name: linux_log_seqs linux_log_seqs_host_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.linux_log_seqs
+    ADD CONSTRAINT linux_log_seqs_host_fkey FOREIGN KEY (host) REFERENCES public.linux_log_sources(host);
+
+
+--
+-- Name: linux_log_sources linux_log_sources_asset_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.linux_log_sources
+    ADD CONSTRAINT linux_log_sources_asset_id_fkey FOREIGN KEY (asset_id) REFERENCES public.assets(asset_id);
+
+
+--
+-- Name: linux_log_sources linux_log_sources_department_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.linux_log_sources
+    ADD CONSTRAINT linux_log_sources_department_fkey FOREIGN KEY (department) REFERENCES public.departments(dept_name) ON UPDATE CASCADE;
+
+
+--
+-- Name: linux_log_state linux_log_state_host_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.linux_log_state
+    ADD CONSTRAINT linux_log_state_host_fkey FOREIGN KEY (host) REFERENCES public.linux_log_sources(host);
+
+
+--
+-- Name: linux_log_state linux_log_state_last_collection_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.linux_log_state
+    ADD CONSTRAINT linux_log_state_last_collection_id_fkey FOREIGN KEY (last_collection_id) REFERENCES public.linux_log_collections(collection_id) ON DELETE SET NULL;
+
+
+--
 -- Name: nvd_cve_details nvd_cve_details_cve_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -7861,6 +8898,60 @@ ALTER TABLE public.image_scan_targets ENABLE ROW LEVEL SECURITY;
 --
 
 ALTER TABLE public.image_scans ENABLE ROW LEVEL SECURITY;
+
+--
+-- Name: linux_auth_event_lines; Type: ROW SECURITY; Schema: public; Owner: -
+--
+
+ALTER TABLE public.linux_auth_event_lines ENABLE ROW LEVEL SECURITY;
+
+--
+-- Name: linux_auth_events; Type: ROW SECURITY; Schema: public; Owner: -
+--
+
+ALTER TABLE public.linux_auth_events ENABLE ROW LEVEL SECURITY;
+
+--
+-- Name: linux_auth_lines; Type: ROW SECURITY; Schema: public; Owner: -
+--
+
+ALTER TABLE public.linux_auth_lines ENABLE ROW LEVEL SECURITY;
+
+--
+-- Name: linux_auth_streaks; Type: ROW SECURITY; Schema: public; Owner: -
+--
+
+ALTER TABLE public.linux_auth_streaks ENABLE ROW LEVEL SECURITY;
+
+--
+-- Name: linux_log_collections; Type: ROW SECURITY; Schema: public; Owner: -
+--
+
+ALTER TABLE public.linux_log_collections ENABLE ROW LEVEL SECURITY;
+
+--
+-- Name: linux_log_gaps; Type: ROW SECURITY; Schema: public; Owner: -
+--
+
+ALTER TABLE public.linux_log_gaps ENABLE ROW LEVEL SECURITY;
+
+--
+-- Name: linux_log_seqs; Type: ROW SECURITY; Schema: public; Owner: -
+--
+
+ALTER TABLE public.linux_log_seqs ENABLE ROW LEVEL SECURITY;
+
+--
+-- Name: linux_log_sources; Type: ROW SECURITY; Schema: public; Owner: -
+--
+
+ALTER TABLE public.linux_log_sources ENABLE ROW LEVEL SECURITY;
+
+--
+-- Name: linux_log_state; Type: ROW SECURITY; Schema: public; Owner: -
+--
+
+ALTER TABLE public.linux_log_state ENABLE ROW LEVEL SECURITY;
 
 --
 -- Name: app_users p_app_users_svc_api; Type: POLICY; Schema: public; Owner: -
@@ -8079,6 +9170,117 @@ CREATE POLICY p_image_targets_healthcheck ON public.image_scan_targets FOR SELEC
 --
 
 CREATE POLICY p_image_targets_rbac ON public.image_scan_targets FOR SELECT TO security_analyst, security_admin, security_manager USING (true);
+
+
+--
+-- Name: linux_auth_event_lines p_linux_auth_event_lines_rbac; Type: POLICY; Schema: public; Owner: -
+--
+
+CREATE POLICY p_linux_auth_event_lines_rbac ON public.linux_auth_event_lines FOR SELECT TO security_analyst, security_admin, security_manager USING (true);
+
+
+--
+-- Name: linux_auth_events p_linux_auth_events_rbac; Type: POLICY; Schema: public; Owner: -
+--
+
+CREATE POLICY p_linux_auth_events_rbac ON public.linux_auth_events FOR SELECT TO security_analyst, security_admin, security_manager USING (true);
+
+
+--
+-- Name: linux_auth_lines p_linux_auth_lines_rbac; Type: POLICY; Schema: public; Owner: -
+--
+
+CREATE POLICY p_linux_auth_lines_rbac ON public.linux_auth_lines FOR SELECT TO security_analyst, security_admin, security_manager USING (true);
+
+
+--
+-- Name: linux_log_collections p_linux_collections_api; Type: POLICY; Schema: public; Owner: -
+--
+
+CREATE POLICY p_linux_collections_api ON public.linux_log_collections FOR SELECT TO svc_api USING ((host IN ( SELECT s.host
+   FROM public.linux_log_sources s)));
+
+
+--
+-- Name: linux_auth_event_lines p_linux_event_lines_api; Type: POLICY; Schema: public; Owner: -
+--
+
+CREATE POLICY p_linux_event_lines_api ON public.linux_auth_event_lines FOR SELECT TO svc_api USING ((event_id IN ( SELECT e.event_id
+   FROM public.linux_auth_events e)));
+
+
+--
+-- Name: linux_auth_events p_linux_events_alert; Type: POLICY; Schema: public; Owner: -
+--
+
+CREATE POLICY p_linux_events_alert ON public.linux_auth_events FOR SELECT TO svc_alertpoll USING (true);
+
+
+--
+-- Name: linux_auth_events p_linux_events_api; Type: POLICY; Schema: public; Owner: -
+--
+
+CREATE POLICY p_linux_events_api ON public.linux_auth_events FOR SELECT TO svc_api USING ((host IN ( SELECT s.host
+   FROM public.linux_log_sources s)));
+
+
+--
+-- Name: linux_log_gaps p_linux_gaps_api; Type: POLICY; Schema: public; Owner: -
+--
+
+CREATE POLICY p_linux_gaps_api ON public.linux_log_gaps FOR SELECT TO svc_api USING ((host IN ( SELECT s.host
+   FROM public.linux_log_sources s)));
+
+
+--
+-- Name: linux_auth_lines p_linux_lines_api; Type: POLICY; Schema: public; Owner: -
+--
+
+CREATE POLICY p_linux_lines_api ON public.linux_auth_lines FOR SELECT TO svc_api USING ((host IN ( SELECT s.host
+   FROM public.linux_log_sources s)));
+
+
+--
+-- Name: linux_log_collections p_linux_log_collections_rbac; Type: POLICY; Schema: public; Owner: -
+--
+
+CREATE POLICY p_linux_log_collections_rbac ON public.linux_log_collections FOR SELECT TO security_analyst, security_admin, security_manager USING (true);
+
+
+--
+-- Name: linux_log_gaps p_linux_log_gaps_rbac; Type: POLICY; Schema: public; Owner: -
+--
+
+CREATE POLICY p_linux_log_gaps_rbac ON public.linux_log_gaps FOR SELECT TO security_analyst, security_admin, security_manager USING (true);
+
+
+--
+-- Name: linux_log_sources p_linux_log_sources_rbac; Type: POLICY; Schema: public; Owner: -
+--
+
+CREATE POLICY p_linux_log_sources_rbac ON public.linux_log_sources FOR SELECT TO security_analyst, security_admin, security_manager USING (true);
+
+
+--
+-- Name: linux_log_sources p_linux_sources_api; Type: POLICY; Schema: public; Owner: -
+--
+
+CREATE POLICY p_linux_sources_api ON public.linux_log_sources FOR SELECT TO svc_api USING ((asset_id IN ( SELECT public.fn_app_visible_asset_ids() AS fn_app_visible_asset_ids)));
+
+
+--
+-- Name: linux_log_state p_linux_state_api; Type: POLICY; Schema: public; Owner: -
+--
+
+CREATE POLICY p_linux_state_api ON public.linux_log_state FOR SELECT TO svc_api USING ((host IN ( SELECT s.host
+   FROM public.linux_log_sources s)));
+
+
+--
+-- Name: linux_log_state p_linux_state_health; Type: POLICY; Schema: public; Owner: -
+--
+
+CREATE POLICY p_linux_state_health ON public.linux_log_state FOR SELECT TO svc_healthcheck USING (true);
 
 
 --
@@ -9485,6 +10687,79 @@ REVOKE ALL ON FUNCTION public.fn_image_scan_time(p_image text, p_name text, p_va
 
 
 --
+-- Name: FUNCTION fn_linux_addr(p text); Type: ACL; Schema: public; Owner: -
+--
+
+REVOKE ALL ON FUNCTION public.fn_linux_addr(p text) FROM PUBLIC;
+
+
+--
+-- Name: FUNCTION fn_linux_admin_group(p_group text); Type: ACL; Schema: public; Owner: -
+--
+
+REVOKE ALL ON FUNCTION public.fn_linux_admin_group(p_group text) FROM PUBLIC;
+
+
+--
+-- Name: FUNCTION fn_linux_event_new(p_host text, p_rule text, p_key text, p_severity text, p_desc text, p_line_id bigint, p_first_line bigint, p_parent integer, p_uncertain boolean); Type: ACL; Schema: public; Owner: -
+--
+
+REVOKE ALL ON FUNCTION public.fn_linux_event_new(p_host text, p_rule text, p_key text, p_severity text, p_desc text, p_line_id bigint, p_first_line bigint, p_parent integer, p_uncertain boolean) FROM PUBLIC;
+
+
+--
+-- Name: FUNCTION fn_linux_log_begin(p_host text); Type: ACL; Schema: public; Owner: -
+--
+
+REVOKE ALL ON FUNCTION public.fn_linux_log_begin(p_host text) FROM PUBLIC;
+GRANT ALL ON FUNCTION public.fn_linux_log_begin(p_host text) TO svc_linux_log;
+
+
+--
+-- Name: FUNCTION fn_linux_log_import(p jsonb); Type: ACL; Schema: public; Owner: -
+--
+
+REVOKE ALL ON FUNCTION public.fn_linux_log_import(p jsonb) FROM PUBLIC;
+GRANT ALL ON FUNCTION public.fn_linux_log_import(p jsonb) TO svc_linux_log;
+
+
+--
+-- Name: FUNCTION fn_linux_log_reject(p_why text); Type: ACL; Schema: public; Owner: -
+--
+
+REVOKE ALL ON FUNCTION public.fn_linux_log_reject(p_why text) FROM PUBLIC;
+
+
+--
+-- Name: FUNCTION fn_linux_log_report(p_host text, p_status text, p_reason text); Type: ACL; Schema: public; Owner: -
+--
+
+REVOKE ALL ON FUNCTION public.fn_linux_log_report(p_host text, p_status text, p_reason text) FROM PUBLIC;
+GRANT ALL ON FUNCTION public.fn_linux_log_report(p_host text, p_status text, p_reason text) TO svc_linux_log;
+
+
+--
+-- Name: FUNCTION fn_linux_rule(p_rule text, OUT threshold integer, OUT win interval, OUT quiet interval, OUT event_type text, OUT severity text); Type: ACL; Schema: public; Owner: -
+--
+
+REVOKE ALL ON FUNCTION public.fn_linux_rule(p_rule text, OUT threshold integer, OUT win interval, OUT quiet interval, OUT event_type text, OUT severity text) FROM PUBLIC;
+
+
+--
+-- Name: FUNCTION fn_linux_rules_apply(p_collection bigint); Type: ACL; Schema: public; Owner: -
+--
+
+REVOKE ALL ON FUNCTION public.fn_linux_rules_apply(p_collection bigint) FROM PUBLIC;
+
+
+--
+-- Name: FUNCTION fn_linux_within(a jsonb, b jsonb, p_limit interval); Type: ACL; Schema: public; Owner: -
+--
+
+REVOKE ALL ON FUNCTION public.fn_linux_within(a jsonb, b jsonb, p_limit interval) FROM PUBLIC;
+
+
+--
 -- Name: FUNCTION fn_login_alert_claim(); Type: ACL; Schema: public; Owner: -
 --
 
@@ -9514,6 +10789,14 @@ GRANT ALL ON FUNCTION public.fn_purge_auth_events(p_retention interval) TO svc_m
 
 REVOKE ALL ON FUNCTION public.fn_purge_job_runs(p_retention interval) FROM PUBLIC;
 GRANT ALL ON FUNCTION public.fn_purge_job_runs(p_retention interval) TO svc_maintenance;
+
+
+--
+-- Name: FUNCTION fn_purge_linux_log(p_retention interval); Type: ACL; Schema: public; Owner: -
+--
+
+REVOKE ALL ON FUNCTION public.fn_purge_linux_log(p_retention interval) FROM PUBLIC;
+GRANT ALL ON FUNCTION public.fn_purge_linux_log(p_retention interval) TO svc_maintenance;
 
 
 --
@@ -10936,6 +12219,17 @@ GRANT INSERT(source_code) ON TABLE public.assets TO svc_kisa_import;
 
 
 --
+-- Name: COLUMN assets.is_lab; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(is_lab) ON TABLE public.assets TO svc_api;
+GRANT SELECT(is_lab) ON TABLE public.assets TO svc_alertpoll;
+GRANT SELECT(is_lab) ON TABLE public.assets TO dept_infra;
+GRANT SELECT(is_lab) ON TABLE public.assets TO dept_dev;
+GRANT SELECT(is_lab) ON TABLE public.assets TO dept_sales;
+
+
+--
 -- Name: SEQUENCE assets_asset_id_seq; Type: ACL; Schema: public; Owner: -
 --
 
@@ -11371,6 +12665,257 @@ GRANT SELECT(message) ON TABLE public.job_runs TO svc_healthcheck;
 --
 
 GRANT USAGE ON SEQUENCE public.job_runs_run_id_seq TO svc_jobmon;
+
+
+--
+-- Name: TABLE linux_auth_event_lines; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT ON TABLE public.linux_auth_event_lines TO security_admin;
+GRANT SELECT ON TABLE public.linux_auth_event_lines TO security_analyst;
+GRANT SELECT ON TABLE public.linux_auth_event_lines TO security_manager;
+GRANT SELECT ON TABLE public.linux_auth_event_lines TO svc_api;
+
+
+--
+-- Name: TABLE linux_auth_events; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT ON TABLE public.linux_auth_events TO security_admin;
+GRANT SELECT ON TABLE public.linux_auth_events TO security_analyst;
+GRANT SELECT ON TABLE public.linux_auth_events TO security_manager;
+GRANT SELECT ON TABLE public.linux_auth_events TO svc_api;
+
+
+--
+-- Name: COLUMN linux_auth_events.event_id; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(event_id) ON TABLE public.linux_auth_events TO svc_alertpoll;
+
+
+--
+-- Name: COLUMN linux_auth_events.rule; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(rule) ON TABLE public.linux_auth_events TO svc_alertpoll;
+
+
+--
+-- Name: COLUMN linux_auth_events.time_uncertain; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(time_uncertain) ON TABLE public.linux_auth_events TO svc_alertpoll;
+
+
+--
+-- Name: TABLE linux_auth_lines; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT ON TABLE public.linux_auth_lines TO security_admin;
+GRANT SELECT ON TABLE public.linux_auth_lines TO security_analyst;
+GRANT SELECT ON TABLE public.linux_auth_lines TO security_manager;
+GRANT SELECT ON TABLE public.linux_auth_lines TO svc_api;
+
+
+--
+-- Name: TABLE linux_log_collections; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT ON TABLE public.linux_log_collections TO security_admin;
+GRANT SELECT ON TABLE public.linux_log_collections TO security_analyst;
+GRANT SELECT ON TABLE public.linux_log_collections TO security_manager;
+
+
+--
+-- Name: COLUMN linux_log_collections.collection_id; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(collection_id) ON TABLE public.linux_log_collections TO svc_api;
+
+
+--
+-- Name: COLUMN linux_log_collections.host; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(host) ON TABLE public.linux_log_collections TO svc_api;
+
+
+--
+-- Name: COLUMN linux_log_collections.received_at; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(received_at) ON TABLE public.linux_log_collections TO svc_api;
+
+
+--
+-- Name: COLUMN linux_log_collections.clock_offset_sec; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(clock_offset_sec) ON TABLE public.linux_log_collections TO svc_api;
+
+
+--
+-- Name: COLUMN linux_log_collections.truncated; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(truncated) ON TABLE public.linux_log_collections TO svc_api;
+
+
+--
+-- Name: COLUMN linux_log_collections.baseline; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(baseline) ON TABLE public.linux_log_collections TO svc_api;
+
+
+--
+-- Name: COLUMN linux_log_collections.n_lines; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(n_lines) ON TABLE public.linux_log_collections TO svc_api;
+
+
+--
+-- Name: COLUMN linux_log_collections.n_stored; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(n_stored) ON TABLE public.linux_log_collections TO svc_api;
+
+
+--
+-- Name: COLUMN linux_log_collections.n_ignored; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(n_ignored) ON TABLE public.linux_log_collections TO svc_api;
+
+
+--
+-- Name: COLUMN linux_log_collections.n_own; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(n_own) ON TABLE public.linux_log_collections TO svc_api;
+
+
+--
+-- Name: COLUMN linux_log_collections.n_forged; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(n_forged) ON TABLE public.linux_log_collections TO svc_api;
+
+
+--
+-- Name: COLUMN linux_log_collections.n_dropped; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(n_dropped) ON TABLE public.linux_log_collections TO svc_api;
+
+
+--
+-- Name: COLUMN linux_log_collections.n_seen; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(n_seen) ON TABLE public.linux_log_collections TO svc_api;
+
+
+--
+-- Name: TABLE linux_log_gaps; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT ON TABLE public.linux_log_gaps TO security_admin;
+GRANT SELECT ON TABLE public.linux_log_gaps TO security_analyst;
+GRANT SELECT ON TABLE public.linux_log_gaps TO security_manager;
+GRANT SELECT ON TABLE public.linux_log_gaps TO svc_api;
+
+
+--
+-- Name: TABLE linux_log_sources; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT ON TABLE public.linux_log_sources TO security_admin;
+GRANT SELECT ON TABLE public.linux_log_sources TO security_analyst;
+GRANT SELECT ON TABLE public.linux_log_sources TO security_manager;
+GRANT SELECT ON TABLE public.linux_log_sources TO svc_api;
+
+
+--
+-- Name: COLUMN linux_log_state.host; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(host) ON TABLE public.linux_log_state TO svc_api;
+GRANT SELECT(host) ON TABLE public.linux_log_state TO svc_healthcheck;
+
+
+--
+-- Name: COLUMN linux_log_state.started_at; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(started_at) ON TABLE public.linux_log_state TO svc_api;
+GRANT SELECT(started_at) ON TABLE public.linux_log_state TO svc_healthcheck;
+
+
+--
+-- Name: COLUMN linux_log_state.last_collection_id; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(last_collection_id) ON TABLE public.linux_log_state TO svc_api;
+GRANT SELECT(last_collection_id) ON TABLE public.linux_log_state TO svc_healthcheck;
+
+
+--
+-- Name: COLUMN linux_log_state.last_ok_at; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(last_ok_at) ON TABLE public.linux_log_state TO svc_api;
+GRANT SELECT(last_ok_at) ON TABLE public.linux_log_state TO svc_healthcheck;
+
+
+--
+-- Name: COLUMN linux_log_state.clock_offset_sec; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(clock_offset_sec) ON TABLE public.linux_log_state TO svc_api;
+GRANT SELECT(clock_offset_sec) ON TABLE public.linux_log_state TO svc_healthcheck;
+
+
+--
+-- Name: COLUMN linux_log_state.behind; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(behind) ON TABLE public.linux_log_state TO svc_api;
+GRANT SELECT(behind) ON TABLE public.linux_log_state TO svc_healthcheck;
+
+
+--
+-- Name: COLUMN linux_log_state.last_attempt_at; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(last_attempt_at) ON TABLE public.linux_log_state TO svc_api;
+GRANT SELECT(last_attempt_at) ON TABLE public.linux_log_state TO svc_healthcheck;
+
+
+--
+-- Name: COLUMN linux_log_state.status; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(status) ON TABLE public.linux_log_state TO svc_api;
+GRANT SELECT(status) ON TABLE public.linux_log_state TO svc_healthcheck;
+
+
+--
+-- Name: COLUMN linux_log_state.status_reason; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(status_reason) ON TABLE public.linux_log_state TO svc_api;
+GRANT SELECT(status_reason) ON TABLE public.linux_log_state TO svc_healthcheck;
+
+
+--
+-- Name: COLUMN linux_log_state.status_since; Type: ACL; Schema: public; Owner: -
+--
+
+GRANT SELECT(status_since) ON TABLE public.linux_log_state TO svc_api;
+GRANT SELECT(status_since) ON TABLE public.linux_log_state TO svc_healthcheck;
 
 
 --
@@ -11981,6 +13526,7 @@ GRANT SELECT(source_code) ON TABLE public.security_events TO svc_dashboard;
 --
 
 GRANT SELECT(ingested_at) ON TABLE public.security_events TO svc_healthcheck;
+GRANT SELECT(ingested_at) ON TABLE public.security_events TO svc_alertpoll;
 
 
 --
@@ -12299,5 +13845,5 @@ GRANT SELECT ON TABLE public.vw_priority_vulnerabilities TO svc_dashboard;
 -- PostgreSQL database dump complete
 --
 
-\unrestrict zm8SYGudjUjdamp7QccB5UwEClDLITjkDdzXvbMOhLr0tCSbXLKvq15CCFHFUrc
+\unrestrict whVBY12vmaZ8gXZnkxXD7cO2T4J2z75hTmWHMGBjS2H84eROvSC2TWIArXMAIkX
 

@@ -59,6 +59,8 @@ FAIL = "password check failed for user (user1)"
 
 @pytest.mark.parametrize("kw,ok", [
     (dict(uid=0, gid=1000, exe=None), True),                       # 금방 끝난 진짜
+    (dict(uid=0, gid=1000, exe=None, _COMM=None), True),            # 더 빨리 끝나 이름까지 빈 진짜(3-4B 운영에서 버려졌던 줄)
+    (dict(uid=1001, gid=1001, exe=None, _COMM=None), False),        # 같은 모양이라도 root 가 보낸 것이 아니면 가짜
     (dict(uid=0, gid=1000), True),
     (dict(uid=1001, gid=1001, exe=None, comm="unix_chkpwd"), False),    # logger 를 unix_chkpwd 로 이름만 바꿔 실행
     (dict(uid=1001, gid=1001), False),                             # 일반 사용자가 진짜 unix_chkpwd 를 직접 실행(컨테이너에서 _UID=자기 번호 확인)
@@ -67,6 +69,11 @@ FAIL = "password check failed for user (user1)"
 def test_chkpwd_real_or_forged(kw, ok):
     b = one("unix_chkpwd", FAIL, **kw)
     assert (len(b["lines"]), b["n_forged"]) == ((1, 0) if ok else (0, 1))
+
+
+def test_sudo_line_without_name_and_path_is_still_refused():
+    """sudo·su 는 _UID 로 가릴 수 없다 — 이름·경로가 모두 비면 받지 않는다."""
+    assert one("sudo", "user1 : TTY=pts/0 ; PWD=/ ; USER=root ; COMMAND=/usr/bin/id", uid=1001, gid=1001, exe=None, _COMM=None)["n_forged"] == 1
 
 
 @pytest.mark.parametrize("ident,msg", [

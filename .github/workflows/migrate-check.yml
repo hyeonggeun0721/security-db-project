@@ -57,6 +57,12 @@ jobs:
           docker compose build scheduler
           bash scripts/ci_worker_smoke.sh "$(grep -E '^    image: security-db/worker:' compose.yaml | head -1 | awk '{print $2}')"
 
+      - name: 백업 이미지 빌드 + 스크립트 확인 (deploy/backup/Dockerfile, 3-4B)
+        run: |
+          docker compose build backup
+          docker run --rm --network none --user postgres --entrypoint sh security-db-backup:3-4 -c \
+            'supercronic -test /deploy/backup/crontab && for f in /deploy/scripts/*.sh /deploy/backup/entrypoint.sh; do test -x "$f" && bash -n "$f"; done && test -r /deploy/scripts/catchup_plan.sql'
+
       - name: API 이미지 빌드 (deploy/api/Dockerfile — 해시 검증 설치, 비root)
         run: docker compose build api
 

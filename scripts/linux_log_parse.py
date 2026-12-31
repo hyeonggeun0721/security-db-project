@@ -8,6 +8,7 @@ linux_log_parse.py — logread(deploy/linux_vm/logread) 출력 → fn_linux_log_
 진짜 줄 가리기 — journald 가 커널에서 받아 붙이는 칸만 믿는다(이름 _COMM 은 누구나 바꿀 수 있다):
   sshd · unix_chkpwd · 계정 변경   _UID 가 0 이어야 한다. root 가 아닌 사용자는 이 값을 0 으로 만들 수 없다.
                                    _EXE 가 있으면 진짜 경로여야 하고, 비었으면(금방 끝난 프로그램) _COMM 만 맞아도 받되 '확인 안 됨'.
+                                   더 빨리 끝나면 _COMM 까지 빈다(3-4B 에서 실제로 봄) — _UID 는 보낼 때 커널이 붙인 값이라 이때도 믿고 받는다.
   sudo · su                        _UID 가 실행한 사람 번호라 위 방법을 못 쓴다. _EXE 가 진짜 경로인지만 본다. 그런데 사용자가 su 를
                                    설정한 권한 없이(no_new_privs) 띄워 자기 코드를 끼우면 _EXE 까지 진짜와 같은 가짜를 쓸 수 있다
                                    → 이 줄은 **규칙에서 세지 않고** 참고로만 저장한다.
@@ -106,7 +107,8 @@ def genuine(family: str, row: dict) -> bool | None:
         return None
     if exe:
         return True if str(exe).removesuffix(" (deleted)") in paths else None      # 업데이트 직후에는 ' (deleted)' 가 붙는다
-    return False if row.get("_COMM") in names else None
+    comm = row.get("_COMM")
+    return False if comm in names or (comm is None and as_root) else None
 
 
 def _message(v) -> str | None:

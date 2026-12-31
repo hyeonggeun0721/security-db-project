@@ -9,7 +9,7 @@
 
 ## 현재 상태
 
-_최종 갱신: 2026-12-31 01:29 KST — **3-4B 준비 끝, 운영 적용 직전에 멈춤**(PR #3 을 main 에 합침 `bf356fd`, 백업·예행연습·새 이미지 빌드 완료). **운영은 아직 V066 과 옛 이미지 그대로. 다음은 사용자 답을 받은 뒤 V067 적용**(순서 `sql/RUN_ORDER.md` 「리눅스 로그인 로그 (3-4)」). 이미지 태그 `api:2-2`·`worker:3-2c` 는 이미 새 이미지를 가리키므로 **적용 전에 `docker compose up` 을 하지 않는다**. 아래 운영 값은 12-30 01:25 기준_
+_최종 갱신: 2026-12-31 (3-4B 끝) KST — **3-4B 운영 적용·공격 실습 끝**: V067 적용(12:40), 리눅스 로그 5분 자동 수집, 이벤트 6건 모두 사용자가 종료. **저장소에는 있으나 운영에 아직 안 넣은 것**: ① db·backup 의 폴더 연결과 `security-db-backup:3-4` 이미지 ② 헬스체크 거짓 알림 고침(worker 새 빌드 `3-2c`). **사용자 승인 뒤 적용**(순서 `sql/RUN_ORDER.md` 「컨테이너에 파일 연결하기」). 그전에는 `docker compose up` 을 하지 않고, `scripts/{run_job,catchup,pitr_drill}.sh`·`catchup_plan.sql`·`deploy/postgres/*.conf` 를 고치거나 브랜치를 바꾸지 않는다(지금 도는 컨테이너가 아직 파일 하나씩 연결). 3-5 는 시작하지 않음_
 
 ### 1. 위치 · 환경
 - 경로 **`~/security_db_project/`**. GitHub **공개(PUBLIC)** 저장소 `origin` → `github.com/hyeonggeun0721/security-db-project`. 비밀번호·키·인증서·덤프는 절대 커밋 금지(`.gitignore`: `.env*`, `secrets/`, `deploy/certs/`, `db_backups/`, `logs/`, `*.dump`, `reports/private/` 등). 매 라운드 commit + push.
@@ -17,13 +17,13 @@ _최종 갱신: 2026-12-31 01:29 KST — **3-4B 준비 끝, 운영 적용 직전
   | 서비스 | 이미지 | 하는 일 |
   |---|---|---|
   | `db` (`security-db-postgres`) | 자체 `security-db/postgres:15.20-pgvector0.8.0-pgbackrest2.60.2-3-2c`(gosu 대신 setpriv 스크립트, supercronic 직접 빌드) | **PostgreSQL 15.20** + **pgvector 0.8.0**, `127.0.0.1:5434`, WAL 보관 |
-  | `scheduler` | `security-db/worker:3-2c` (python 3.11, supercronic 직접 빌드, setuptools·wheel 없음) | 잡 15개(3-1 에서 synth 뺌) + 밀린 잡 확인, 비root(uid 10001). 12-30 01:16 3-3 이미지로 다시 만듦(같은 태그, 새 빌드) |
-  | `backup` | DB 이미지와 같음 | pgBackRest, 네트워크 없음, pgdata 읽기 전용 |
-  | `api` (`security-db-api`) | `security-db/api:2-2` (python 3.11-slim, 해시 검증 lock, setuptools·wheel 없음) | FastAPI 웹 화면 + JSON, **`https://localhost:8443`**, `python -m app.serve`(받기 시한 10초·처리 중 요청 64개·해시 경로 16개), uid 10001·읽기 전용 FS·cap_drop ALL. DB 가 비밀번호·2단계를 직접 확인(V065). 12-30 01:16 3-3 이미지로 다시 만듦(같은 태그, 새 빌드). **앱 사용자 4명(활성 3·비활성 1, 모두 사용자가 만든 계정 — 손대지 않음)** |
+  | `scheduler` | `security-db/worker:3-2c` (python 3.11, supercronic 직접 빌드, setuptools·wheel 없음) | 잡 16개(3-4 `purge_linux_log` 더함) + 밀린 잡 확인, 비root(uid 10001). 12-31 12:40 3-4 이미지로 다시 만듦(같은 태그, 새 빌드) |
+  | `backup` | DB 이미지와 같음(적용 대기: `security-db-backup:3-4` = DB 이미지 + 스크립트). 12-31 12:48 다시 만듦 | pgBackRest, 네트워크 없음, pgdata 읽기 전용 |
+  | `api` (`security-db-api`) | `security-db/api:2-2` (python 3.11-slim, 해시 검증 lock, setuptools·wheel 없음) | FastAPI 웹 화면 + JSON, **`https://localhost:8443`**, `python -m app.serve`(받기 시한 10초·처리 중 요청 64개·해시 경로 16개), uid 10001·읽기 전용 FS·cap_drop ALL. DB 가 비밀번호·2단계를 직접 확인(V065). 12-31 12:40 3-4 이미지로 다시 만듦(같은 태그, 새 빌드). **앱 사용자 4명(활성 3·비활성 1, 모두 사용자가 만든 계정 — 손대지 않음)** |
   | `dashboard` | `security-db/worker:3-2c` | Streamlit, **평소 꺼 둠**(profile `dashboard`, 2-6B). 켜면 `127.0.0.1:8501`, 8시간 뒤 스스로 멈춤 |
-- 되돌리기용 옛 이미지 태그(지우지 않음): `security-db/postgres:…pgbackrest2.60.2-pre3-2c` · `security-db/worker:2-2-pre3-2c`(「이미지 고치기 (3-2C-2)」), **`security-db/api:2-2-pre3-4` · `security-db/worker:3-2c-pre3-4`**(3-4 직전 = 지금 운영에서 도는 것) · **`security-db/api:2-2-pre3-3` · `security-db/worker:3-2c-pre3-3`**(3-3 직전, 「로그인 구조 (3-3)」 되돌리기 — V065 는 거꾸로 못 돌리므로 적용 직전 덤프 `security_db_20261230_011536.dump` 와 함께).
+- 되돌리기용 옛 이미지 태그(지우지 않음): `security-db/postgres:…pgbackrest2.60.2-pre3-2c` · `security-db/worker:2-2-pre3-2c`(「이미지 고치기 (3-2C-2)」), **`security-db/api:2-2-pre3-4` · `security-db/worker:3-2c-pre3-4`**(3-4 직전) · **`security-db/worker:3-2c-pre3-4b`**(= 지금 운영에서 도는 worker) · **`security-db/api:2-2-pre3-3` · `security-db/worker:3-2c-pre3-3`**(3-3 직전, 「로그인 구조 (3-3)」 되돌리기 — V065 는 거꾸로 못 돌리므로 적용 직전 덤프 `security_db_20261230_011536.dump` 와 함께).
 - 대시보드 켜기 `docker compose --profile dashboard up -d dashboard` · 끄기 `docker compose --profile dashboard stop dashboard`.
-- 맥 launchd: **바깥 감시 `com.security-db.dockerwatch`**(5분, 알림만) + **이미지 점검 `com.security-db.imagescan`**(3-2B, 매일 12:40 깨어나 마지막 성공이 7일 지났을 때만 Trivy 검사·가져오기). 첫 자동 검사는 2027-01-05 12:40. 옛 launchd 7종은 `~/Library/LaunchAgents/disabled_security_db/`(지우지 않음).
+- 맥 launchd: **바깥 감시 `com.security-db.dockerwatch`**(5분, 알림만) + **이미지 점검 `com.security-db.imagescan`**(3-2B, 매일 12:40 깨어나 마지막 성공이 7일 지났을 때만 Trivy 검사·가져오기). 첫 자동 검사는 2027-01-05 12:40. + **리눅스 로그 수집 `com.security-db.linuxlog`**(3-4B, 5분, 저장소의 스크립트를 바로 실행하므로 고치면 바로 운영에 적용됨). 옛 launchd 7종은 `~/Library/LaunchAgents/disabled_security_db/`(지우지 않음).
 - **Homebrew PostgreSQL 15.20(5432)**: 같은 서버에 다른 DB 가 있어 계속 돈다. 이 프로젝트의 `security_db` 는 `default_transaction_read_only=on` 으로 잠금(되돌리기용).
 - 포트: 5434 운영 · 8443 API · 8501 대시보드(켤 때만) · 5432 Homebrew(잠금) · 5435 `db-test`(pytest·공격 시험 전용, 평소 없음) · 5433 다른 프로젝트(접속 금지). **설정 없이 스크립트를 돌리면 5432 로 붙는다** — 접속법은 `sql/RUN_ORDER.md` 맨 앞.
 - 호스트 도구: 프로젝트 전용 **`.venv`**(Homebrew `python@3.11`) + `requirements.lock` + `api/requirements.lock`. `brew pin`: `postgresql@15`, `python@3.11`. **cosign 3.1.7**(Homebrew, 3-2B — Trivy 이미지 서명 확인용).
@@ -32,14 +32,13 @@ _최종 갱신: 2026-12-31 01:29 KST — **3-4B 준비 끝, 운영 적용 직전
 - 맥 디스크 여유 약 65 GB(12-29 00:30, `df`).
 
 ### 2. 스키마
-- `migrate.py status`(컨테이너 5434) → **적용됨 66 · 미적용 0 · drift 0**. 최신 **`V066__admin_login_alert.sql`**(3-3, 12-30 01:16). `sql/schema_dump.sql` 은 컨테이너 기준(12-30 01:18).
+- `migrate.py status`(컨테이너 5434) → **적용됨 67 · 미적용 0 · drift 0**. 최신 **`V067`**(리눅스 로그인 로그, 12-31 12:40). `sql/schema_dump.sql` 은 컨테이너 기준(12-31, V067 포함).
 - 2단계 마이그레이션: V045~V047 사용자·세션·RLS·감사(2-1) · V048~V052 로그인·2단계·잠금·사용자 관리(2-2A) · V053 API 조회(2-2B) · V054 이벤트 처리(2-3) · V055 취약점 처리·기한(2-4) · V056 회차 기준·잠금 순서, V057 관리 재확인(2-5) · **V058 직원 고르기(2-6A) · V059 로그인 이상 알림(2-6B) · V060 정리 함수 보존 하한(2-6C)**. 3단계: **V061 데이터 출처(3-1) · V062 예시 취약점 번호 · V063 이미지 점검(3-2) · V064 프로그램 위치(3-2C-1) · V065 DB 가 비밀번호·2단계 직접 확인 · V066 관리자 로그인 알림(3-3)**.
-- 운영은 V001~V066. **V067(리눅스 로그인 로그, 3-4A)은 저장소에만 있고 운영에는 3-4B 에서 적용한다.** `sql/schema_dump.sql` 도 V066 기준(3-4B 에서 갱신).
 - **forward-only**: 적용된 `V###` 는 불변(sha256 drift), 변경은 새 `V###` 로만. 새 테이블·시퀀스는 필요한 role 에만 명시적으로 GRANT(`RUN_ORDER.md` 「마이그레이션 작성 방법」).
 - 업무 표: 이벤트·처리 건(`event_cases`·이력)·조치, 자산·취약점·처리 건(`vuln_cases`·이력·응답), 기한 정책, 위협 보고서·매칭, NVD·EPSS, 앱 사용자·세션·2단계·인증 기록, 감사 로그(+보관), `job_runs`·`alert_log`. 구조 설명은 `RUN_ORDER.md` 각 단계 절.
-- **데이터 출처(V061 `data_sources`)**: 수집(실제) `kisa_u_scan`·`trivy_image_scan`(V063) · 예시 `example_seed` · 합성 `synthetic_generator`. 이벤트·자산은 `source_code` 칸(비울 수 없음·바꿀 수 없음·넣는 계정은 자기 출처로만), 자산×취약점은 `scan_run_id` 유무로 구분.
+- **데이터 출처(V061 `data_sources`)**: 수집(실제) `kisa_u_scan`·`trivy_image_scan`(V063)·`linux_auth_log`(V067, 실습 VM) · 예시 `example_seed` · 합성 `synthetic_generator`. 이벤트·자산은 `source_code` 칸(비울 수 없음·바꿀 수 없음·넣는 계정은 자기 출처로만), 자산×취약점은 `scan_run_id` 유무로 구분.
 - **이미지 점검(V063)**: `image_scan_targets`(받는 이미지 3개) · `image_scans`(점검 1회) · `image_findings`(이미지 × 번호 × 패키지 × 프로그램 위치(언어 패키지만, V064), 높음·긴급만). 가져오기는 `svc_image_scan` 이 `fn_image_scan_import` 로만. 처리 건은 고친 버전이 있는 것만.
-- 데이터(12-29 00:25): **실제 수집 이벤트 0건, 손으로 쓴 예시 42건, 합성 3,881건**(합성 생성은 3-1 부터 멈춤) · 이벤트 처리 건 3,923(신규 2,733 · 조치 중 590 · 종료 600) · **첫 실제 데이터 = 이 노트북의 이미지 3개(api·postgres·worker) Trivy 결과**(12-28 15:08 UTC 점검): 발견 329줄(V064 로 프로그램 위치를 채워 325 → 329, 12-29), 처리 건 38(긴급 1·높음 37, 기한 2027-01-05·01-28), 수정본 없음 109 · 자산 18(예시 14, KISA 점검 대상 1 — 노트북의 시험용 Ubuntu 컨테이너를 2026-09-07 한 번 점검, 이미지 3) · 자산×취약점 79(예시 27, KISA 14, 이미지 38) · 취약점 처리 건 신규 71·종료 8 · 취약점 61(예시 12건은 `EXAMPLE-01`~`12`, V062 · Trivy 33) · 위협 보고서 8 · 매칭 11,835 · 조치 1,183 · 감사 로그 9,398(12-30 01:25, 해시체인 이상 0) · DB 81 MB.
+- 데이터(이벤트·자산·감사 로그는 12-31 14:2x, 나머지는 12-29): **수집 이벤트 6건(모두 직접 한 공격 실습), 손으로 쓴 예시 42건, 합성 3,881건**(합성 생성은 3-1 부터 멈춤) · 이벤트 처리 건 3,929(신규 2,733 · 조치 중 590 · 종료 606) · 리눅스 로그 128줄(첫 수집 98) · **첫 실제 데이터 = 이 노트북의 이미지 3개(api·postgres·worker) Trivy 결과**(12-28 15:08 UTC 점검): 발견 329줄(V064 로 프로그램 위치를 채워 325 → 329, 12-29), 처리 건 38(긴급 1·높음 37, 기한 2027-01-05·01-28), 수정본 없음 109 · 자산 19(예시 14, 실습 VM 1, KISA 점검 대상 1 — 노트북의 시험용 Ubuntu 컨테이너를 2026-09-07 한 번 점검, 이미지 3) · 자산×취약점 79(예시 27, KISA 14, 이미지 38) · 취약점 처리 건 신규 71·종료 8 · 취약점 61(예시 12건은 `EXAMPLE-01`~`12`, V062 · Trivy 33) · 위협 보고서 8 · 매칭 11,835 · 조치 1,183 · 감사 로그 9,458(해시체인 이상 0) · DB 82 MB.
 
 ### 3. 자동 실행 잡 (`scheduler` 컨테이너, TZ=Asia/Seoul, 결과는 `job_runs`)
 | 잡 | 주기 | DB role |
@@ -51,7 +50,7 @@ _최종 갱신: 2026-12-31 01:29 KST — **3-4B 준비 끝, 운영 적용 직전
 | healthcheck | 30분 | svc_healthcheck |
 | refresh_risk | 매시 05분 | svc_maintenance |
 | deadline_refresh | 매시 35분 | svc_deadline |
-| archive_audit · purge_job_runs · purge_auth_events | 03:00 · 03:10 · 03:20 | svc_maintenance (V060: 보존 1년·90일 미만 거부) |
+| archive_audit · purge_job_runs · purge_auth_events · purge_linux_log | 03:00 · 03:10 · 03:20 · 03:25 | svc_maintenance (V060: 보존 1년·90일 미만 거부) |
 | backup (pg_dump → `db_backups/container/`) | 03:30 | svc_backup |
 | auditverify | 04:00 | svc_auditverify |
 | nvd_sync · epss · nvd_watch | 04:30 · 05:00 · 05:15 | svc_nvd · svc_epss · svc_nvd |
@@ -65,7 +64,7 @@ _최종 갱신: 2026-12-31 01:29 KST — **3-4B 준비 끝, 운영 적용 직전
 
 ### 4. 안전장치
 - **인증·전송**: 컨테이너 `pg_hba` 는 `local`·`hostssl` 만 scram-sha-256, `ssl=on`, 클라이언트 `verify-full`(개발용 CA). superuser 는 `postgres` 하나.
-- **최소권한**: 로그인 가능한 서비스 role **18개**(3-2 `svc_image_scan` — 비밀번호는 맥 `secrets/pgpass` 에만)(잡마다 다름, `svc_api`·`svc_auth` 포함). 비밀번호는 compose `secrets:` 파일로만(이미지·`docker inspect` 에 없음 — 2-6C 확인). API role 은 superuser·BYPASSRLS·표 소유자 아님.
+- **최소권한**: 로그인 가능한 서비스 role **19개**(3-4 `svc_linux_log` — 함수 3개만, 맥 `secrets/pgpass`)(3-2 `svc_image_scan` — 비밀번호는 맥 `secrets/pgpass` 에만)(잡마다 다름, `svc_api`·`svc_auth` 포함). 비밀번호는 compose `secrets:` 파일로만(이미지·`docker inspect` 에 없음 — 2-6C 확인). API role 은 superuser·BYPASSRLS·표 소유자 아님.
 - **앱 사용자**: **DB 가 비밀번호(sha256(argon2id 결과값)만 저장)와 2단계 코드(RFC 6238 을 DB 가 계산)를 직접 확인**(V065). 시도와 결과는 다른 트랜잭션, 결과를 받지 않은 시도도 한도에 듦. `svc_auth` 는 `app_users` 를 읽지 못함, pgcrypto 는 전용 스키마 `secdb_crypto`. DB 로그에 바인드 인자 없음(`log_parameter_max_length`·`_on_error` = 0, 운영 확인). 토큰은 sha256 만 저장, DB 가 세션 → 사용자 → RLS 를 정한다. 미사용 30분·최대 8시간, 2단계(ADMIN·ANALYST 필수), 계정별 5회 실패 → 15분 잠금, 인증 기록 1년. 관리 동작은 현재 비밀번호 재확인(5분·1회), 자기 자신에게 위험한 동작 거부, 마지막 관리자 보호.
 - **API 서버**: argon2id, 쿠키 `__Host-sid`(Secure·HttpOnly·SameSite=Strict), CSRF(HMAC + Origin), 허용 Host 하나, 본문 64 KiB, CSP(JS 없음)·no-store. 2-6C: 로그의 제어 문자 이스케이프, NUL·범위 밖 값 400·404(500 없음), 느린 연결 시한, 처리 중 요청 상한.
 - **처리 규칙**: 이벤트·취약점 상태는 DB 함수로만 바뀐다. HIGH·CRITICAL 은 조치한 사람이 아닌 사람이 종료(이번 회차 기준), 위험 수용은 ADMIN 만·90일 안 만료. 고치지 않은 취약점을 PATCHED 로 둘 수 없다. 기한은 줄어들기만.
@@ -114,10 +113,13 @@ _최종 갱신: 2026-12-31 01:29 KST — **3-4B 준비 끝, 운영 적용 직전
 - ~~로그인 대량 시도를 아무도 모름~~ → 로그인 이상 알림(2-6B).
 - ~~합성 이벤트를 `[SIM]` 제목 글자로만 구분, 예시 42건을 "실제 이벤트"라고 부름~~ → 출처 칸(V061), 넣는 계정은 자기 출처로만, 화면 기본은 수집만(3-1).
 - ~~취약점 1~12 가 지어낸 내용에 실제 CVE 번호를 씀~~ → `EXAMPLE-01`~`12`, 옛 번호·NVD·EPSS 는 보관 표로(V062, 처리 기록 그대로).
-- ~~실제 데이터 없음(이벤트·취약점 모두)~~ → 첫 실제 데이터: 이미지 3개 Trivy 결과(3-2). 이벤트는 아직 0건.
+- ~~실제 데이터 없음(이벤트·취약점 모두)~~ → 첫 실제 데이터: 이미지 3개 Trivy 결과(3-2), 첫 수집 이벤트: 직접 한 공격 실습 6건(3-4B).
 - ~~처리 화면에서 Go stdlib 가 gosu·supercronic 중 어느 것의 것인지 구분 안 됨~~ → 프로그램 위치 칸·화면 표시·거르기(V064, 3-2C-1).
 - ~~`svc_auth` 비밀번호가 새면 어떤 계정으로든 세션을 만들 수 있음(R-1)~~ → DB 가 비밀번호·2단계를 직접 확인(V065, 3-3, 12-30 운영 적용).
 - ~~느린 연결 64개로 전체 503, 로그인 대량 시도가 다른 사용자까지 막음, 정리용 role 로 인증 기록 전체 삭제 가능, 로그 주입, NUL 500, 세션이 끊기면 500, 옛 덤프 다른 사용자 읽기 가능~~ → 2-6C 수정(C-1~C-8).
+
+- ~~깨어 있을 때 멀쩡한 매시간 잡이 거짓 FAIL 알림~~ → 깨어 있던 시간으로 판정(3-4B, **운영 적용 대기**). ~~파일 하나씩 연결해 컨테이너가 옛 파일을 봄~~ → 이미지·폴더 연결(3-4B, **운영 적용 대기**).
+- ~~진짜 `unix_chkpwd` 줄을 이름·경로가 비었다고 버림~~ → 고침(3-4B, 바로 적용).
 
 **남은 것**
 - **API 컨테이너 전체가 뚫리면 막지 못함** — 그때 로그인하는 사람의 비밀번호를 볼 수 있고 2단계 비밀키도 풀 수 있다(R-1 을 고친 뒤 남는 부분, 3-3). `svc_auth` 를 쥔 사람이 일부러 틀려 계정을 잠그는 것(서비스 방해)도 막지 못한다. 3-3 적용 전 백업·WAL 에는 옛 형식 비밀번호 해시가 남는다.
@@ -137,7 +139,7 @@ _최종 갱신: 2026-12-31 01:29 KST — **3-4B 준비 끝, 운영 적용 직전
 - **백업·키가 같은 맥에 있음** — pgBackRest 저장소·덤프·`secrets/pgbackrest_cipher`·`secrets/api_mfa_key`. → 원격 저장소(repo2), 사용자가 비밀번호 관리자에 사본.
 - **`secrets/roles_*.txt` 평문 5개 남음** — 사용자가 비밀번호 관리자로 옮긴 뒤 지운다(Claude 는 지우지 않음).
 - **옛 V016 role 비밀번호** — 2026-12-22(1-2 C) 운영 컨테이너 클러스터에서 6개 role 모두 거부 확인, 그 뒤 pytest 는 운영과 분리. 2-6 에서는 다시 확인하지 않음(2-7 정정).
-- **실제 이벤트 수집 없음** — 실제 수집 이벤트 0건(예시 42·합성 3,881). 실제 데이터는 이미지 취약점(3-2)과 KISA 1회뿐. 여러 사람이 실제 업무에 써 본 적 없음. → **3단계**(Linux VM 로그 → edr-agent)
+- **수집한 이벤트는 직접 한 공격 실습 6건뿐**(예시 42·합성 3,881) — 진짜 침입 데이터가 아니고 공격한 사람과 처리한 사람이 같다. 받는 서버 1대. 여러 사람이 실제 업무에 써 본 적 없음. → 3-5 edr-agent
 - **리눅스 로그 규칙(3-4A)의 한계** — 권한 없는 sudo 는 로그에 남지 않아 못 잡음. 주소를 바꾸거나 천천히 시도하면 규칙 1을 피함. VM 의 root 를 빼앗기면 로그를 지우거나 꾸밀 수 있음. `/etc/group` 을 직접 고치거나 `useradd -g sudo` 처럼 기본 그룹으로 주면 안 보임. 규칙 3 은 `passwd`·화면 잠금 같은 다른 프로그램의 비밀번호 틀림도 셀 수 있고, `newgrp` 로 그룹을 바꾸면 나뉘어 세어짐. 콘솔 로그인 실패는 세지 않음. 한 번에 5,000줄 넘게 밀리면 "시각 불확실"이 더 붙음. → 3-5 에서 auditd 로 일부 보완
 - **예시 이벤트는 기본 화면에서 숨김** — 시연은 데이터 종류 '예시'에서 고른다(`docs/DEMO.md`).
 - **`ingested_at` 은 V061 이전 행에 적용 시각이 들어 있음**(진짜 입력 시각 아님).
@@ -155,7 +157,7 @@ _최종 갱신: 2026-12-31 01:29 KST — **3-4B 준비 끝, 운영 적용 직전
 - ~~`svc_auth` 구조(R-1)~~ → 3-3. 스케줄러 비밀번호 나누기, 실제 수집 경로의 인증.
 - **사람용 DB 계정(`security_analyst`·`security_admin`·`security_manager`)을 NOLOGIN 으로 바꿀지** — 지금 운영에서 로그인하는 곳은 없고, 남은 곳은 대시보드 직접 실행 기본값·옛 문서 예시·비밀번호 교체 스크립트(2-7 조사).
 
-**실습 VM 읽기 길**(3-4준비): edr-victim 의 `secdb-logread` 계정, 맥 키 `secrets/linux_vm_logread_ed25519`, 고정한 호스트 키 `secrets/linux_vm_known_hosts`. 되돌리기 `deploy/linux_vm/uninstall_logread.sh`, 파일만 바꾸기 `scripts/vm_update_logread.sh`. 자동 수집은 아직 없다(수집기 코드는 3-4A, 등록은 3-4B).
+**실습 VM 읽기 길**(3-4준비): edr-victim 의 `secdb-logread` 계정, 맥 키 `secrets/linux_vm_logread_ed25519`, 고정한 호스트 키 `secrets/linux_vm_known_hosts`. 되돌리기 `deploy/linux_vm/uninstall_logread.sh`, 파일만 바꾸기 `scripts/vm_update_logread.sh`. 자동 수집은 12-31 12:41 부터(launchd 5분).
 
 **3-4A 에 넘길 메모** (3-4준비, 읽기 프로그램 `deploy/linux_vm/logread`)
 - **끝 줄(`secdb_logread_end`)이 없거나 `status` 가 `ok` 가 아니면 커서를 옮기지 말 것.** 종료 코드 0 정상 · 2 입력 거부 · 3 읽기 실패 · 4 시간 초과. `truncated` 가 있으면 정상이고 뒤에 더 있다는 뜻.
@@ -178,12 +180,43 @@ _최종 갱신: 2026-12-31 01:29 KST — **3-4B 준비 끝, 운영 적용 직전
 |---|---|
 | 1. 운영 기반 | ✅ 완료(2026-12-25) |
 | 2. API·사용자 | ✅ 완료(2026-12-28) — 2-1 · 2-2A · 2-2B · 2-3 · 2-4 · 2-5 · 2-6. 계획 `reports/prompts/2-0_2단계_계획.md` |
-| 3. 실제 데이터 수집 | 진행 중 — ✅ 3-1 데이터 출처 · ✅ 3-2 이미지 취약점(첫 실제 데이터) · ✅ 3-2C-1 화면 준비 · ✅ 3-2C-2 이미지 고치기 · ✅ 38건 종료(사례 `docs/CASE_IMAGE_VULNS.md`) · ✅ 3-3 로그인 구조(12-30) · ✅ 3-4준비 로그 표본(12-30) · ✅ 3-4A 코드·시험(12-31, 운영 미적용). 다음 3-4B(맥), 그 뒤 3-5 edr-agent. 계획 `reports/prompts/3-0_3단계_계획.md` |
+| 3. 실제 데이터 수집 | 진행 중 — ✅ 3-1 데이터 출처 · ✅ 3-2 이미지 취약점(첫 실제 데이터) · ✅ 3-2C-1 화면 준비 · ✅ 3-2C-2 이미지 고치기 · ✅ 38건 종료(사례 `docs/CASE_IMAGE_VULNS.md`) · ✅ 3-3 로그인 구조(12-30) · ✅ 3-4준비 로그 표본(12-30) · ✅ 3-4A 코드·시험(12-31) · ✅ 3-4B 운영 적용·공격 실습(12-31, 사례 `docs/CASE_LINUX_ATTACK.md`). 다음 3-5 edr-agent. 계획 `reports/prompts/3-0_3단계_계획.md` |
 | 4. 규모·품질 | 대용량 부하 테스트, 파티셔닝 재설계, RLS 성능, 테스트 확대, **확인 대기 건마다 `fn_case_can`을 부르는 구조를 한 번에 판정하도록 바꾸고 CI 기준도 1초로 되돌리기** |
 
 ---
 
 ## 히스토리
+
+### 2026-12-31 KST — 3단계(3-4B): 리눅스 로그 운영 적용 · 공격 실습 · 백업 연결 방식 · 거짓 알림 고침
+
+지시서 `reports/prompts/3-4_리눅스로그.md` 의 3-4B 와 사용자 추가 요청. 3-5 는 시작하지 않았다. 공격 실습·웹 로그인·이벤트 처리는 사용자가 했다.
+
+**운영 적용 (사용자 승인, 12:40~12:46)**
+- 직전 덤프 `security_db_20261231_124019.dump`(끝까지 읽힘) → V067 0.085초, 67·0·0, 적용 전후 데이터 스냅샷 같음 → `svc_linux_log` 비밀번호 → api·scheduler 교체 6초 → `purge_linux_log` 손으로 1번 → 헬스체크 FAIL 없음.
+- 수집 `--dry-run` 492줄 중 쓸 것 98·가짜 6·수집기 접속 34, 일회용 DB 에서 새 이벤트 0건 확인 → 실제 첫 수집 98줄(전부 첫 수집분), 이벤트 0건 → 두 번째 정상 → launchd 등록, 자동 실행 2번 확인.
+
+**공격 실습** (사례 `docs/CASE_LINUX_ATTACK.md`)
+- 이벤트 6건이 예상대로(무차별대입 1, 침입시도 긴급 1, sudo 반복 1, 계정 생성 2, 관리자 그룹 1). 공격 전 정상 로그인은 이벤트 없음. 긴급은 12:58:00 Discord(`[실습]`, 사용자 확인).
+- 사용자가 14:03~14:09 배정부터 종료까지. 6건 모두 기한 안, 조치한 계정 ≠ 종료한 계정(DB 확인).
+- VM 끄기 14:00 → 14:01 "꺼져 있음 — 고장 아님" → 14:06 접속 실패(부팅 중으로 보임, 자리 유지) → 14:11 이어 읽기 31줄, 저장 7, 빠진 구간 0, 새 이벤트 0. 그보다 앞서 UTM 에서 껐다 켠 때도 시계 차이 0.1초, 빠진 줄 없음.
+
+**찾은 문제와 고친 것**
+1. **수집기가 진짜 줄을 버림**(내 3-4A 코드): 13:59:46 `unix_chkpwd` 실패 줄에 `_COMM`·`_EXE` 가 둘 다 없어(`_UID=0`, `_GID=1000`) 가짜로 버렸다. root 줄이면 "확인 안 됨"으로 받게 고침. 실제 로그 전체를 옛·새 코드로 비교해 그 한 줄만 달라짐. 이미 지나간 줄은 다시 넣지 않음. **수집기는 저장소에서 바로 돌아 이 고침은 바로 운영에 적용됐다.**
+2. **backup 컨테이너가 옛 파일을 봄**(01:20~12:48 pgBackRest 잡 멈춤): 내가 `catchup.sh` 를 고치고 main 으로 바꾸면서 파일이 새로 만들어진 것이 원인. 12:48 사용자 승인으로 다시 만들고 점검·증분 백업 정상, 밀린 잡 없음. 처음에 root 로 돌려 거부된 실패 기록 2건이 `job_runs` 에 남음(내 실수).
+   - 다시 안 생기게: 스크립트·crontab 은 백업 전용 이미지 `security-db-backup:3-4`(DB 이미지 + 파일 복사만), 설정 3개는 폴더 연결, 파일 하나 연결을 막는 시험, CI 에 이미지 빌드·확인. 일회용 컨테이너로 파일을 바꿔치기해 파일 연결은 "No such file", 폴더 연결은 새 내용이 보이는 것을 확인.
+   - 지시와 다르게: 설정만 담은 새 폴더로 옮기지 않고 지금 폴더(`deploy/postgres`)를 연결. 옮기면 지금 도는 컨테이너의 연결이 끊기기 때문. 같은 폴더의 Dockerfile 등도 보이지만 비밀은 없음. 이미지 이름에 `security-db/` 를 쓰지 않은 것은 Trivy 점검이 그 이름의 이미지를 정확히 3개로 보기 때문(내용은 점검하는 DB 이미지와 같음).
+3. **13:30 `deadline_refresh` 거짓 FAIL**: 잡은 멀쩡했다. 오전 내내 맥이 자다 깨다를 되풀이해 11:35 회차가 빠졌고, 12:35 회차는 12:40 에 내가 scheduler 를 다시 만들면서 함께 사라졌다. 공백이 짧아 '깨어난 뒤 60분' 유예도 일찍 끝났다. → 주기 1시간 이하 잡은 **깨어 있던 시간**으로 판정(`scripts/awake_clock.py`). 자세한 방식은 `sql/RUN_ORDER.md` 「밀린 잡 자동 실행」.
+   - 실제 기록 다시 돌려 보기(`job_runs` 4,409줄 + 맥 잠자기 기록, 헬스체크 129번): FAIL 18 → 3, 남은 3은 진짜 실패(12-26 `nvd_sync`). 고장을 일부러 넣으면 모두 잡힘(alertpoll·threatlink·loginwatch 는 예전과 같은 때, 매시간 잡은 깨어 있던 시간 2시간~2시간 반 뒤).
+   - 처음 생각(긴 공백만 빼기)은 헬스체크만 살아 있는 고장을 못 잡아 버림.
+
+**시험**
+- `bash scripts/run_tests.sh` **934 통과**(db-test 를 새 폴더 연결로 띄움). 새 시험: 깨어 있던 시간·헬스체크, 이름·경로 없는 줄, 파일 연결 금지, 백업 이미지.
+- 일회용 예행연습(`scripts/image_rehearsal.sh`): **옛 파일 연결 → 새 방식**으로 운영 덤프(12:40)를 담은 볼륨 재시작 — 데이터 지문 같음, 증분 백업·점검·시점 복구 드릴 성공(RTO 2.1초), WAL 실패 0. 빈 볼륨 처음 시작도 통과. 워커 이미지 점검 통과.
+
+**확인하지 못한 것 · 남은 일**
+- **2(연결 방식)와 3(거짓 알림)은 운영에 아직 넣지 않았다.** db 를 다시 만들면 웹이 잠깐 끊겨 사용자 승인 뒤에 한다. 그전까지 비슷한 거짓 알림이 또 올 수 있다.
+- 새 판정이 실제로 자고 깬 맥에서 도는 모습은 적용 뒤에야 볼 수 있다(지금까지는 기록으로 다시 돌려 본 것).
+- `sql/schema_dump.sql` 을 운영 기준(V067)으로 갱신. README·DEMO 의 숫자를 운영 DB 조회값으로 고침.
 
 ### 2026-12-31 01:29 KST — 3단계(3-4B) 준비: 밀린 잡 고침 · main 병합 · 백업 · 예행연습 · 새 이미지 (운영 적용 전)
 

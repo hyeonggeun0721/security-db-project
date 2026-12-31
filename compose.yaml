@@ -62,13 +62,15 @@ services:
       POSTGRES_PASSWORD_FILE: /run/secrets/postgres_password
       POSTGRES_INITDB_ARGS: --auth=scram-sha-256
       TZ: Asia/Seoul
-      PGBACKREST_CONFIG: /etc/pgbackrest/pgbackrest.conf
+      PGBACKREST_CONFIG: /etc/postgresql/conf/pgbackrest.conf
       PGBACKREST_CONFIG_INCLUDE_PATH: /run/pgbackrest/conf.d
     # WAL 보관은 db 에만 — postgresql.conf 는 db-test 와 공유하므로 -c 로 넣는다(1-4)
     command:
       - postgres
       - -c
-      - config_file=/etc/postgresql/postgresql.conf
+      - config_file=/etc/postgresql/conf/postgresql.conf
+      - -c
+      - hba_file=/etc/postgresql/conf/pg_hba.conf      # postgresql.conf 안의 옛 경로보다 이 값이 먼저다
       - -c
       - archive_mode=on
       - -c
@@ -82,9 +84,9 @@ services:
       - pgdata:/var/lib/postgresql/data
       - pgsocket:/var/run/postgresql            # 유닉스 소켓을 backup 컨테이너와 공유(1-4)
       - pgbackrest_repo:/var/lib/pgbackrest     # archive-push 가 WAL 을 저장소에 쓴다
-      - ./deploy/postgres/postgresql.conf:/etc/postgresql/postgresql.conf:ro
-      - ./deploy/postgres/pg_hba.conf:/etc/postgresql/pg_hba.conf:ro
-      - ./deploy/postgres/pgbackrest.conf:/etc/pgbackrest/pgbackrest.conf:ro
+      # 설정은 폴더째 연결한다(3-4B). 파일 하나만 연결하면 git 이 파일을 새로 만들 때 컨테이너가 지워진 옛 파일을 본다.
+      # 폴더 안의 다른 것(Dockerfile 등)에 비밀은 없다. 바뀐 내용은 다시 읽히거나(reload) 재시작할 때 적용된다
+      - ./deploy/postgres:/etc/postgresql/conf:ro
       - ./deploy/certs:/certs-src:ro
     secrets:
       - source: postgres_password
@@ -106,7 +108,7 @@ services:
       POSTGRES_PASSWORD_FILE: /run/secrets/pg_test_password
       POSTGRES_INITDB_ARGS: --auth=scram-sha-256
       TZ: Asia/Seoul
-    command: ["postgres", "-c", "config_file=/etc/postgresql/postgresql.conf", "-c", "cluster_name=security_db_test"]
+    command: ["postgres", "-c", "config_file=/etc/postgresql/conf/postgresql.conf", "-c", "hba_file=/etc/postgresql/conf/pg_hba.conf", "-c", "cluster_name=security_db_test"]
     ports:
       - "127.0.0.1:${PG_TEST_PORT:-5435}:5432"
     secrets:
@@ -115,15 +117,18 @@ services:
     tmpfs:
       - /var/lib/postgresql/data:size=1g
     volumes:
-      - ./deploy/postgres/postgresql.conf:/etc/postgresql/postgresql.conf:ro
-      - ./deploy/postgres/pg_hba.conf:/etc/postgresql/pg_hba.conf:ro
+      - ./deploy/postgres:/etc/postgresql/conf:ro
       - ./deploy/certs:/certs-src:ro
 
-  # 백업 전용 (1-4) — pgBackRest 백업·check·PITR 드릴. db 와 같은 이미지, postgres(비root)로 실행.
+  # 백업 전용 (1-4) — pgBackRest 백업·check·PITR 드릴. db 이미지 + 스크립트·crontab(3-4B, deploy/backup/Dockerfile), postgres(비root)로 실행.
+  # 스크립트나 crontab 을 고쳤으면: docker compose build backup && docker compose up -d --no-deps backup
   # 네트워크 없음(network_mode: none): DB 는 공유 유닉스 소켓으로만, pgdata 는 읽기 전용.
   # 스케줄러에 DB 원본 파일을 열어 주지 않으려고 분리했다(원본 파일이 보이면 권한·RLS 를 거치지 않고 데이터와 비밀번호 해시를 읽을 수 있음).
   backup:
-    image: security-db/postgres:15.20-pgvector0.8.0-pgbackrest2.60.2-3-2c
+    build:
+      context: .
+      dockerfile: deploy/backup/Dockerfile
+    image: security-db-backup:3-4
     container_name: security-db-backup
     restart: unless-stopped
     depends_on:
@@ -138,7 +143,7 @@ services:
       PGPORT: "5432"
       PGDATABASE: security_db
       PGPASSFILE: /run/app/pgpass
-      PGBACKREST_CONFIG: /etc/pgbackrest/pgbackrest.conf
+      PGBACKREST_CONFIG: /etc/postgresql/conf/pgbackrest.conf
       PGBACKREST_CONFIG_INCLUDE_PATH: /run/pgbackrest/conf.d
       APP_DIR: /deploy                 # run_job.sh 가 /deploy/scripts 에서 pitr_drill.sh 를 찾는다
       DRILL_DIR: /drill
@@ -156,13 +161,7 @@ services:
       - pgdata:/var/lib/postgresql/data:ro
       - pgsocket:/var/run/postgresql
       - pgbackrest_repo:/var/lib/pgbackrest
-      - ./deploy/postgres/pgbackrest.conf:/etc/pgbackrest/pgbackrest.conf:ro
-      - ./deploy/backup:/deploy/backup:ro
-      - ./scripts/run_job.sh:/deploy/scripts/run_job.sh:ro
-      - ./scripts/pitr_drill.sh:/deploy/scripts/pitr_drill.sh:ro
-      # 밀린 잡 자동 실행(1-6) — 이 컨테이너의 crontab(/deploy/backup/crontab) 잡만 맡는다
-      - ./scripts/catchup.sh:/deploy/scripts/catchup.sh:ro
-      - ./scripts/catchup_plan.sql:/deploy/scripts/catchup_plan.sql:ro
+      - ./deploy/postgres:/etc/postgresql/conf:ro      # pgbackrest.conf
     logging:
       driver: json-file
       options:

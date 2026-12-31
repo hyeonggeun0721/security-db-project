@@ -806,7 +806,7 @@ bash scripts/scan_images.sh                  # 검사 + 가져오기
 
 ## 리눅스 로그인 로그 (3-4) — V067, `scripts/collect_linux_log.py`
 
-> 2026-12-31 에 코드·시험까지만 만들었다(3-4A). **운영 적용·실제 VM 수집·launchd 등록은 3-4B(맥, 사용자가 자리에 있을 때)** 에서 한다.
+> 코드·시험 3-4A, **운영 적용·launchd 등록·공격 실습 3-4B(2026-12-31 12:40~14:11 KST)**. 사례 `docs/CASE_LINUX_ATTACK.md`. 아래 「운영 적용 순서」는 그때 쓴 순서의 기록이다.
 
 - **흐름**: 맥 launchd 5분 → `fn_linux_log_begin`(저장된 자리) → SSH 강제 명령 `logread`(읽기만) → `linux_log_parse.py` 가 쓰는 줄·쓰는 칸만 고름 → `fn_linux_log_import`(줄 + 자리 + 이벤트, 한 트랜잭션). 못 읽으면 `fn_linux_log_report` 로 이유만 남기고 자리는 그대로.
 - **계정 `svc_linux_log`**: 함수 3개 실행만. 표는 하나도 못 읽고 못 바꾼다. 출처 `linux_auth_log` 는 이 함수로만 넣을 수 있다(V061 규칙).
@@ -829,7 +829,7 @@ bash scripts/scan_images.sh                  # 검사 + 가져오기
   | 4 | 계정 생성 / 관리자 그룹 추가 | 계정 / 계정 + 그룹 | 정책위반, 중간 / 권한상승시도, sudo·lxd·docker 높음·adm 중간 |
 
   이어지는 실패는 한 이벤트로 묶고 30분 조용하면 끝난다. 처리 건이 종료된 뒤 같은 실패가 또 오면 새 이벤트.
-- **진짜 줄**: sshd·`unix_chkpwd`·계정 변경은 `_UID=0` 이어야 한다. `_EXE` 가 다른 프로그램이면 버리고, 비었으면 받되 "확인 안 됨". sudo·su 자신의 줄은 규칙에서 세지 않고 참고로만 잇는다.
+- **진짜 줄**: sshd·`unix_chkpwd`·계정 변경은 `_UID=0` 이어야 한다. `_EXE` 가 다른 프로그램이면 버리고, 비었으면 받되 "확인 안 됨"(`_COMM` 까지 비어도 `_UID=0` 이면 받는다 — 3-4B 에서 진짜 줄이 그렇게 왔다). sudo·su 자신의 줄은 규칙에서 세지 않고 참고로만 잇는다.
 - **겹쳐 세지 않기**: SSH 실패의 `unix_chkpwd` 줄은 `_GID=0` 이라 버린다. sudo·su 실패는 `unix_chkpwd` 줄만 센다.
 - **시각**: 벽시계 차이가 아니라 monotonic 으로 가장 이른 때·늦은 때를 구한다(식은 V067 머리말). 범위가 1분보다 넓은 줄은 확실하지 않은 줄, 이벤트를 만든 줄이 그렇거나 규칙의 간격이 기준을 걸치면 이벤트에 "시각 불확실". 한 번에 5,000줄 넘게 밀렸을 때는 이 표시가 더 붙을 수 있다.
 - **첫 수집**: 쌓여 있던 줄은 `baseline=true` 로 저장만. 규칙은 이 줄을 보지 않는다. 첫 수집이 0줄이면 거부(저널을 못 읽은 것일 수 있음).
@@ -1439,6 +1439,16 @@ docker compose run --rm --no-deps --entrypoint sh -v "$HOME/.cache/huggingface/h
 급할 땐 컨테이너째 `docker compose stop scheduler`(다른 잡도 멈춤). healthcheck 의 `JOB_PERIODS` 에서도 그 잡을 빼야 `jobs` 점검이 FAIL 하지 않는다
 (`tests/test_healthcheck.py::test_job_periods_match_worker_crontab` 가 둘의 불일치를 잡는다).
 
+### 컨테이너에 파일 연결하기 — 3-4B 규칙
+**파일 하나를 연결하지 않는다.** git 이 그 파일을 새로 만들면(브랜치 바꾸기·pull·편집기 저장) 컨테이너는 지워진 옛 파일을 가리킨다. 두 번 겪었다: `postgresql.conf`(3-3), backup 의 `run_job.sh`(12-31, 11시간 반 동안 pgBackRest 잡 멈춤).
+- 스크립트·crontab → **이미지에 넣는다**. 고친 뒤 `docker compose build backup && docker compose up -d --no-deps backup`(scheduler·api 도 같은 방식). DB 이미지 태그를 바꾸면 `deploy/backup/Dockerfile` 의 `PG_IMAGE` 도 바꾼다(시험이 확인).
+- 설정(`deploy/postgres/*.conf`) → **폴더째** `/etc/postgresql/conf` 에 연결. 바뀐 내용은 reload·재시작 때 적용.
+- 비밀 파일(`secrets:`)은 예외 — 값을 바꾸면 그것을 쓰는 컨테이너를 **다시 만든다**(`up -d --force-recreate --no-deps <서비스>`).
+- `tests/test_image_build.py::test_compose_has_no_single_file_mounts` 가 막는다.
+
+**운영에 바꿔 넣는 순서**(웹이 잠깐 끊김): 백업(pg_dump) → `docker compose build backup scheduler` → `docker compose up -d --no-deps db`(healthy 확인, `SHOW config_file`·`hba_file`·`log_parameter_max_length*`) → `up -d --no-deps backup scheduler` → `pgbackrest_check`·`pgbackrest_diff`(`-u postgres`) → healthcheck.
+되돌리기: `git show a1b3957:compose.yaml > logs/old_compose.yaml` 뒤 `docker compose --project-directory . -f logs/old_compose.yaml up -d --no-deps <서비스>` 로 옛 연결 방식을 되살린다(데이터 볼륨은 그대로), worker 는 `3-2c-pre3-4b` 태그.
+
 ### 밀린 잡 자동 실행 — 1-6, 2026-12-25
 supercronic 은 맥이 잠들거나 꺼져 놓친 시각을 채우지 않는다(12-24 재시동·12-25 잠자기로 새벽 백업이 실제로 빠짐). 그래서 `scheduler`·`backup`
 컨테이너가 각각 **10분마다 `scripts/catchup.sh run <자기 crontab>`** 을 돌려 밀린 잡을 1번씩 실행한다. 새벽 일정 자체는 그대로다.
@@ -1460,6 +1470,10 @@ supercronic 은 맥이 잠들거나 꺼져 놓친 시각을 채우지 않는다(
 - **구분**: 밀린 실행은 `job_runs.message` 첫 줄이 `[catchup] 예정 <시각>`, 컨테이너 로그는 `[catchup] …` 줄과 `[잡] 시작 … (밀린 실행, 예정 …)`. 스키마 변경 없음.
 - **헬스체크 유예**: container 모드는 `job_runs` 에서 15분 넘는 공백 뒤 잡이 다시 돌기 시작한 시각을 '재개' 로 보고, **60분 동안** `backup`(덤프 나이)·`jobs`(오래됨)·신선도를
   SKIP 한다. 실패한 실행·기록 없음은 유예 없이 FAIL, 60분이 지나면 오래된 것도 FAIL. 지금도 잡이 멈춰 있으면(공백 진행 중) 유예하지 않는다.
+- **짧은 주기 잡은 '깨어 있던 시간'으로 센다(3-4B)**: 위의 '재개' 판정은 15분 넘는 공백만 본다. 맥이 자다 깨다를 되풀이하면(12-31 새벽~정오) 공백이 짧아 유예가 일찍 끝나고,
+  매시간 잡이 자는 사이 한 번 빠진 것만으로 13:30 에 거짓 FAIL 이 왔다. 그래서 주기 1시간 이하 잡·fresh_match·linux_log 는 `scripts/awake_clock.py` 로 잔 시간을 뺀다.
+  alertpoll(2분)과 healthcheck 가 `logs/awake_clock.tsv` 에 벽시계와 CLOCK_MONOTONIC(Docker VM 이 멈추면 함께 멈춤)을 적는다. 기록이 없는 구간은 예전처럼 벽시계로 센다.
+  일일·주간 잡, 실패한 실행, 기록 없음은 그대로다. 대가: 매시간 잡이 정말 멈추면 벽시계가 아니라 깨어 있던 시간으로 2시간 남짓 뒤에 알린다.
 - **한계**: 잠든 동안의 WAL 보관·알림·짧은 주기 잡 공백은 채워지지 않는다(맥이 깨어 있어야 돈다).
 
 ```
@@ -1545,7 +1559,7 @@ docker compose run --rm --no-deps --entrypoint sh -v security-db_pgdata_restore:
    pgbackrest --stanza=security_db --pg1-path=/restore restore'
 # 2) 검증: 새 볼륨으로 임시 서버(WAL 보관 끔)를 띄워 행 수·fn_verify_audit_chain()·migrate.py status 확인
 docker compose run --rm --no-deps -v security-db_pgdata_restore:/var/lib/postgresql/data db \
-  postgres -c config_file=/etc/postgresql/postgresql.conf -c archive_mode=off      # 다른 셸에서 접속해 확인 후 종료
+  postgres -c config_file=/etc/postgresql/conf/postgresql.conf -c hba_file=/etc/postgresql/conf/pg_hba.conf -c archive_mode=off      # 다른 셸에서 접속해 확인 후 종료
 # 3) 전환: db 정지 → compose.yaml 의 volumes.pgdata 에 `name: security-db_pgdata_restore` 지정 → db 기동
 docker compose stop db && docker compose up -d db
 # 4) 복구 후 첫 full 백업(새 타임라인 기준) → scheduler 재개
