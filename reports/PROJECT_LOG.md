@@ -9,7 +9,7 @@
 
 ## 현재 상태
 
-_최종 갱신: 2026-12-31 (3-4B 끝) KST — **3-4B 운영 적용·공격 실습 끝**: V067 적용(12:40), 리눅스 로그 5분 자동 수집, 이벤트 6건 모두 사용자가 종료. **저장소에는 있으나 운영에 아직 안 넣은 것**: ① db·backup 의 폴더 연결과 `security-db-backup:3-4` 이미지 ② 헬스체크 거짓 알림 고침(worker 새 빌드 `3-2c`). **사용자 승인 뒤 적용**(순서 `sql/RUN_ORDER.md` 「컨테이너에 파일 연결하기」). 그전에는 `docker compose up` 을 하지 않고, `scripts/{run_job,catchup,pitr_drill}.sh`·`catchup_plan.sql`·`deploy/postgres/*.conf` 를 고치거나 브랜치를 바꾸지 않는다(지금 도는 컨테이너가 아직 파일 하나씩 연결). 3-5 는 시작하지 않음_
+_최종 갱신: 2026-12-31 15:01 KST — **3-4B 모두 끝**: V067·리눅스 로그 5분 자동 수집(12:40), 공격 실습 이벤트 6건 모두 사용자가 종료, **설정 폴더 연결·백업 전용 이미지·깨어 있던 시간 판정도 운영에 적용(14:44)**. 저장소와 운영이 같다. 3-5 는 시작하지 않음_
 
 ### 1. 위치 · 환경
 - 경로 **`~/security_db_project/`**. GitHub **공개(PUBLIC)** 저장소 `origin` → `github.com/hyeonggeun0721/security-db-project`. 비밀번호·키·인증서·덤프는 절대 커밋 금지(`.gitignore`: `.env*`, `secrets/`, `deploy/certs/`, `db_backups/`, `logs/`, `*.dump`, `reports/private/` 등). 매 라운드 commit + push.
@@ -17,11 +17,11 @@ _최종 갱신: 2026-12-31 (3-4B 끝) KST — **3-4B 운영 적용·공격 실�
   | 서비스 | 이미지 | 하는 일 |
   |---|---|---|
   | `db` (`security-db-postgres`) | 자체 `security-db/postgres:15.20-pgvector0.8.0-pgbackrest2.60.2-3-2c`(gosu 대신 setpriv 스크립트, supercronic 직접 빌드) | **PostgreSQL 15.20** + **pgvector 0.8.0**, `127.0.0.1:5434`, WAL 보관 |
-  | `scheduler` | `security-db/worker:3-2c` (python 3.11, supercronic 직접 빌드, setuptools·wheel 없음) | 잡 16개(3-4 `purge_linux_log` 더함) + 밀린 잡 확인, 비root(uid 10001). 12-31 12:40 3-4 이미지로 다시 만듦(같은 태그, 새 빌드) |
-  | `backup` | DB 이미지와 같음(적용 대기: `security-db-backup:3-4` = DB 이미지 + 스크립트). 12-31 12:48 다시 만듦 | pgBackRest, 네트워크 없음, pgdata 읽기 전용 |
+  | `scheduler` | `security-db/worker:3-2c` (python 3.11, supercronic 직접 빌드, setuptools·wheel 없음) | 잡 16개(3-4 `purge_linux_log` 더함) + 밀린 잡 확인, 비root(uid 10001). 12-31 14:44 다시 만듦(같은 태그, 새 빌드) |
+  | `backup` | `security-db-backup:3-4`(DB 이미지 + 스크립트·crontab, 12-31 14:44) | pgBackRest, 네트워크 없음, pgdata 읽기 전용 |
   | `api` (`security-db-api`) | `security-db/api:2-2` (python 3.11-slim, 해시 검증 lock, setuptools·wheel 없음) | FastAPI 웹 화면 + JSON, **`https://localhost:8443`**, `python -m app.serve`(받기 시한 10초·처리 중 요청 64개·해시 경로 16개), uid 10001·읽기 전용 FS·cap_drop ALL. DB 가 비밀번호·2단계를 직접 확인(V065). 12-31 12:40 3-4 이미지로 다시 만듦(같은 태그, 새 빌드). **앱 사용자 4명(활성 3·비활성 1, 모두 사용자가 만든 계정 — 손대지 않음)** |
   | `dashboard` | `security-db/worker:3-2c` | Streamlit, **평소 꺼 둠**(profile `dashboard`, 2-6B). 켜면 `127.0.0.1:8501`, 8시간 뒤 스스로 멈춤 |
-- 되돌리기용 옛 이미지 태그(지우지 않음): `security-db/postgres:…pgbackrest2.60.2-pre3-2c` · `security-db/worker:2-2-pre3-2c`(「이미지 고치기 (3-2C-2)」), **`security-db/api:2-2-pre3-4` · `security-db/worker:3-2c-pre3-4`**(3-4 직전) · **`security-db/worker:3-2c-pre3-4b`**(= 지금 운영에서 도는 worker) · **`security-db/api:2-2-pre3-3` · `security-db/worker:3-2c-pre3-3`**(3-3 직전, 「로그인 구조 (3-3)」 되돌리기 — V065 는 거꾸로 못 돌리므로 적용 직전 덤프 `security_db_20261230_011536.dump` 와 함께).
+- 되돌리기용 옛 이미지 태그(지우지 않음): `security-db/postgres:…pgbackrest2.60.2-pre3-2c` · `security-db/worker:2-2-pre3-2c`(「이미지 고치기 (3-2C-2)」), **`security-db/api:2-2-pre3-4` · `security-db/worker:3-2c-pre3-4`**(3-4 직전) · **`security-db/worker:3-2c-pre3-4b`**(12-31 14:44 직전) · **`security-db/api:2-2-pre3-3` · `security-db/worker:3-2c-pre3-3`**(3-3 직전, 「로그인 구조 (3-3)」 되돌리기 — V065 는 거꾸로 못 돌리므로 적용 직전 덤프 `security_db_20261230_011536.dump` 와 함께).
 - 대시보드 켜기 `docker compose --profile dashboard up -d dashboard` · 끄기 `docker compose --profile dashboard stop dashboard`.
 - 맥 launchd: **바깥 감시 `com.security-db.dockerwatch`**(5분, 알림만) + **이미지 점검 `com.security-db.imagescan`**(3-2B, 매일 12:40 깨어나 마지막 성공이 7일 지났을 때만 Trivy 검사·가져오기). 첫 자동 검사는 2027-01-05 12:40. + **리눅스 로그 수집 `com.security-db.linuxlog`**(3-4B, 5분, 저장소의 스크립트를 바로 실행하므로 고치면 바로 운영에 적용됨). 옛 launchd 7종은 `~/Library/LaunchAgents/disabled_security_db/`(지우지 않음).
 - **Homebrew PostgreSQL 15.20(5432)**: 같은 서버에 다른 DB 가 있어 계속 돈다. 이 프로젝트의 `security_db` 는 `default_transaction_read_only=on` 으로 잠금(되돌리기용).
@@ -118,7 +118,7 @@ _최종 갱신: 2026-12-31 (3-4B 끝) KST — **3-4B 운영 적용·공격 실�
 - ~~`svc_auth` 비밀번호가 새면 어떤 계정으로든 세션을 만들 수 있음(R-1)~~ → DB 가 비밀번호·2단계를 직접 확인(V065, 3-3, 12-30 운영 적용).
 - ~~느린 연결 64개로 전체 503, 로그인 대량 시도가 다른 사용자까지 막음, 정리용 role 로 인증 기록 전체 삭제 가능, 로그 주입, NUL 500, 세션이 끊기면 500, 옛 덤프 다른 사용자 읽기 가능~~ → 2-6C 수정(C-1~C-8).
 
-- ~~깨어 있을 때 멀쩡한 매시간 잡이 거짓 FAIL 알림~~ → 깨어 있던 시간으로 판정(3-4B, **운영 적용 대기**). ~~파일 하나씩 연결해 컨테이너가 옛 파일을 봄~~ → 이미지·폴더 연결(3-4B, **운영 적용 대기**).
+- ~~깨어 있을 때 멀쩡한 매시간 잡이 거짓 FAIL 알림~~ → 깨어 있던 시간으로 판정(3-4B, 12-31 14:44 운영 적용). ~~파일 하나씩 연결해 컨테이너가 옛 파일을 봄~~ → 이미지·폴더 연결(3-4B, 12-31 14:44 운영 적용).
 - ~~진짜 `unix_chkpwd` 줄을 이름·경로가 비었다고 버림~~ → 고침(3-4B, 바로 적용).
 
 **남은 것**
@@ -186,6 +186,21 @@ _최종 갱신: 2026-12-31 (3-4B 끝) KST — **3-4B 운영 적용·공격 실�
 ---
 
 ## 히스토리
+
+### 2026-12-31 15:01 KST — 3단계(3-4B) 이어서: 설정 폴더 연결 · 백업 이미지 · 깨어 있던 시간 판정 운영 적용
+
+사용자 승인 뒤 백업 → 컨테이너 교체 → 백업 점검 → 헬스체크 순서로 했다. 3-5 는 시작하지 않았다. 운영에 로그인하지 않았고 계정·처리 건은 건드리지 않았다.
+
+- 적용 전: 새 이미지 2개 안의 파일이 저장소와 같음(sha256). 덤프 `security_db_20261231_144419.dump`(32,287,155 bytes, 끝까지 읽힘).
+- **db**(14:44:31~38 에 healthy): 볼륨 3개 그대로, `config_file`·`hba_file` 이 새 폴더, `log_parameter_max_length`·`_on_error` 0, `pg_hba` 오류 0, 재시작 대기 설정 0. 마이그레이션 67, 이벤트·처리 건·취약점 처리 건·사용자 수·로그 줄·감사 로그가 적용 전후 같음(해시체인 이상 0). DB 가 다시 뜨는 동안(수 초) 웹이 끊겼을 수 있음(끊긴 시간은 따로 재지 않음).
+- **backup·scheduler**(14:44:48): 파일 하나 연결은 비밀 파일만 남음. `pgbackrest_check` 정상, 증분 백업 `20261231-011842F_20261231-144452D`, 밀린 잡 없음.
+- **헬스체크** 9개 모두 OK(손으로 14:44:54). 바깥 감시(맥)도 OK.
+- **웹**: `/login` 200, `/healthz` 200(DB 접속 포함). 로그인은 하지 않음.
+- **리눅스 로그 수집**: 14:46:49 자동 수집 정상(새 줄 0, 새 이벤트 0).
+- **새 판정**: alertpoll 이 2분마다 시계를 `/app/logs/awake_clock.tsv`(`workerstate` 볼륨이라 컨테이너를 다시 만들어도 남음)에 적고, 운영 컨테이너에서 읽어 계산이 맞음(깨어 있던 117초 = 벽시계 117초). 기록이 없는 과거는 벽시계로 셈. 15:00 자동 헬스체크도 9개 모두 OK, 알림 0.
+
+**확인하지 못한 것**
+- 맥이 실제로 자다 깬 뒤 거짓 알림이 안 오는지는 다음에 맥이 잠든 뒤에 확인할 수 있다. 시계 기록이 14:44:55 부터라 그 전 구간은 예전 방식으로 센다.
 
 ### 2026-12-31 KST — 3단계(3-4B): 리눅스 로그 운영 적용 · 공격 실습 · 백업 연결 방식 · 거짓 알림 고침
 
